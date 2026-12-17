@@ -15,11 +15,11 @@ if command -v shellcheck >/dev/null 2>&1; then
 fi
 
 # Python syntax
-for f in $(find . -path ./.git -prune -o -name '*.py' -print | sort); do
+for f in $(find . \( -name .git -o -name node_modules -o -name .venv -o -name dist -o -name build -o -name target -o -name .astro -o -name .wrangler -o -name .cloudflare -o -name .serena \) -prune -o -name '*.py' -print | sort); do
     python3 -m py_compile "$f" || { echo "lint: python syntax: $f"; bad=1; }
 done
 # remove __pycache__ left by py_compile in source trees
-find . -path ./.git -prune -o -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+find . \( -name .git -o -name node_modules -o -name .venv -o -name dist -o -name build -o -name target -o -name .astro -o -name .wrangler -o -name .cloudflare -o -name .serena \) -prune -o -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 
 # generated agent files must match the role source
 if [ -f scripts/agents/render.py ]; then
