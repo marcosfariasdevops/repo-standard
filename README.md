@@ -2,7 +2,7 @@
 
 Standalone standard for GitHub repositories: one workflow, formal checks, automatic review tiers and GitHub configuration as code. It has no dependency on `claude-dev-skills` or any other repository. It works with any coding agent and with plain `git`/`gh`.
 
-- `AGENTS.md` is the portable rule file. `CLAUDE.md` imports it for Claude Code. Codex, Antigravity and other agents use `AGENTS.md` and the generated role files.
+- `AGENTS.md` is the portable rule file. `CLAUDE.md` imports it for Claude Code. Codex and other tools read `AGENTS.md` and the generated role files configured in `.standard.toml`.
 - `standard.py` creates, syncs and checks repositories. A repo consumes the standard through managed files and blocks, not by importing this project.
 - Every adopted repo gets git hooks, CI checks, a required `review` status, scripts for issues/worktrees/PRs/merge/cleanup, and a forge setup/audit script for GitHub.
 
@@ -43,8 +43,8 @@ python3 /path/to/repo-standard/standard.py check /path/to/repo
 
 CI requires `check` and `review` on protected branches:
 
-- `check`: Conventional Commits, `Refs #n` and `Co-Authored-By: <model> <noreply@vendor>` trailers, PR branch/base/body policy, secret scan, docs links, shell/Python lint, generated-agent drift, `.standard.lock` and `scripts/check/stack.sh`.
-- `review`: a verdict on the current head at the tier `review_tier.py` computes from the diff. Light, standard and deep roles come from `.agents/roles/` and are rendered for Claude Code, Codex and Antigravity.
+- `check`: Conventional Commits, `Refs #n`, optional `Co-Authored-By` / tool attribution (`require_attribution`), PR branch/base/body policy, secret scan, docs links, shell/Python lint, generated-agent drift, `.standard.lock` and `scripts/check/stack.sh`.
+- `review`: a verdict on the current head at the tier `scripts/check/review_tier.py` computes from the diff. Light, standard and deep roles come from `.agents/roles/` and are rendered for the configured `agents` targets.
 
 ## GitHub protection
 

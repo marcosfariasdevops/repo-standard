@@ -21,7 +21,7 @@ Hooks in `scripts/hooks/` run the equivalent fast checks on commit and push. `gi
 
 ## Review tiers
 
-`python3 scripts/dev/review_tier.py --pr <n>` prints `tier=`, `agent=`, `reason=`, `review=` and `since=`. It labels the pull request `review:<tier>`:
+`python3 scripts/check/review_tier.py --pr <n>` prints `tier=`, `agent=`, `reason=`, `review=` and `since=`. It labels the pull request `review:<tier>`:
 
 | Tier | Agent | Scope |
 | --- | --- | --- |
@@ -29,6 +29,6 @@ Hooks in `scripts/hooks/` run the equivalent fast checks on commit and push. `gi
 | standard | `reviewer-standard` | application code and scripts |
 | deep | `reviewer-deep` | security, schemas, data formats, public API, build, CI, hooks, agent and forge scripts |
 
-Paths match `.standard.toml` `[review]` arrays first; a path above the request's tier wins. Unknown paths count as standard. After a verdict names a commit, the next round reviews only the diff since that commit at the tier of what changed, at least light. `skip` is available only when a repo configures `[review] skip`; it is off by default.
+Paths match `.standard.toml` `[review]` arrays first; a path above the request's tier wins. Unknown paths count as standard. After an approving verdict names a commit, the next round reviews only the diff since that commit at the tier of what changed, at least light. `skip` is available only when a repo configures `[review] skip`; it is off by default.
 
 The gate posts a commit status `review` for the current head. A new push needs a new verdict. `scripts/dev/finish.sh` checks the same state before queuing auto-merge; branch protection enforces `check` and `review` on GitHub.

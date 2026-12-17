@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Renders portable role prompts in .agents/roles to Claude Code, Codex and Antigravity agents.
+"""Renders harness-neutral role prompts in .agents/roles to configured tool targets.
 
 Usage: python3 scripts/agents/render.py --write | --check
 The role files are the source of truth. Generated files carry a header and are never edited by hand.
@@ -8,11 +8,55 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sys
+import tomllib
 from pathlib import Path
 
-SKIP = {".git", ".claude", ".codex", ".agents", "node_modules", "build", "target", "__pycache__", ".gradle", ".kotlin", ".venv"}
+SKIP = {
+    ".git",
+    ".claude",
+    ".codex",
+    ".agents",
+    "templates",
+    "node_modules",
+    "build",
+    "target",
+    "__pycache__",
+    ".gradle",
+    ".kotlin",
+    ".venv",
+}
+VALID_TARGETS = {"claude", "codex", "antigravity"}
+DEFAULT_TARGETS = ["claude", "codex"]
+TIER_DEFAULTS = {
+    "claude": {
+        "light": {"tools": "Read, Grep, Glob, Bash, Write", "model": "haiku", "effort": "low"},
+        "standard": {"tools": "Read, Grep, Glob, Bash, Write", "model": "sonnet", "effort": "high"},
+        "deep": {"tools": "Read, Grep, Glob, Bash, Write", "model": "opus", "effort": "xhigh"},
+    },
+    "codex": {
+        "light": {"effort": "low"},
+        "standard": {"effort": "medium"},
+        "deep": {"effort": "high"},
+    },
+    "antigravity": {
+        "light": {"tools": "read_file, write_file, run_command, send_message", "model": "flash"},
+        "standard": {"tools": "read_file, write_file, run_command, send_message"},
+        "deep": {"tools": "read_file, write_file, run_command, send_message"},
+    },
+}
+MANAGED_GLOBS = (
+    ".claude/agents/*.md",
+    ".codex/agents/*.toml",
+    ".agents/agents/*.md",
+    ".agents/rules/*.md",
+)
+MANAGED_DIRS = (
+    ".claude/agents",
+    ".codex/agents",
+    ".agents/agents",
+    ".agents/rules",
+)
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], list[dict[str, str]], str]:
@@ -75,11 +119,48 @@ def yaml_quote(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def claude_text(entry: dict[str, str]) -> str:
+def load_agent_settings(root: Path) -> tuple[list[str], dict]:
+    cfg_path = root / ".standard.toml"
+    if not cfg_path.is_file():
+        return list(DEFAULT_TARGETS), {}
+    cfg = tomllib.loads(cfg_path.read_text())
+    raw_agents = cfg.get("agents")
+    if raw_agents is None:
+        targets = list(DEFAULT_TARGETS)
+        adapters = cfg.get("agent_adapters", {})
+    elif isinstance(raw_agents, list):
+        targets = [str(x) for x in raw_agents]
+        adapters = cfg.get("agent_adapters", {})
+    elif isinstance(raw_agents, dict):
+        raw_targets = raw_agents.get("targets", DEFAULT_TARGETS)
+        targets = [str(x) for x in raw_targets]
+        adapters = raw_agents
+    else:
+        raise ValueError(".standard.toml: agents must be an array or table")
+    unknown = [t for t in targets if t not in VALID_TARGETS]
+    if unknown:
+        raise ValueError(f".standard.toml: unknown agent target(s): {', '.join(unknown)}")
+    return targets, adapters if isinstance(adapters, dict) else {}
+
+
+def adapter_value(entry: dict[str, str], target: str, key: str, adapters: dict, fallback: str = "") -> str:
+    explicit = entry.get(f"{target}_{key}") or entry.get(key)
+    if explicit:
+        return explicit
+    tier = entry.get("tier", "standard")
+    target_cfg = adapters.get(target, {})
+    if isinstance(target_cfg, dict):
+        tier_cfg = target_cfg.get(tier, {})
+        if isinstance(tier_cfg, dict) and key in tier_cfg:
+            return str(tier_cfg[key])
+    return TIER_DEFAULTS.get(target, {}).get(tier, {}).get(key, fallback)
+
+
+def claude_text(entry: dict[str, str], adapters: dict) -> str:
     lines = ["---", f"name: {entry['name']}", f"description: {yaml_quote(description_for(entry))}"]
-    tools = entry.get("claude_tools") or entry.get("tools")
-    model = entry.get("claude_model") or entry.get("model")
-    effort = entry.get("claude_effort") or entry.get("effort")
+    tools = adapter_value(entry, "claude", "tools", adapters, "Read, Grep, Glob, Bash, Write")
+    model = adapter_value(entry, "claude", "model", adapters)
+    effort = adapter_value(entry, "claude", "effort", adapters)
     if tools:
         lines.append(f"tools: {tools}")
     if model:
@@ -92,9 +173,9 @@ def claude_text(entry: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def codex_text(entry: dict[str, str]) -> str:
+def codex_text(entry: dict[str, str], adapters: dict) -> str:
     desc = description_for(entry).replace("\\", "\\\\").replace('"', '\\"')
-    effort = entry.get("codex_effort") or entry.get("claude_effort") or entry.get("effort")
+    effort = adapter_value(entry, "codex", "effort", adapters)
     lines = [
         f"# Generated from .agents/roles/{entry['role_file']} by scripts/agents/render.py: edit the role, never this file.",
         f'name = "{entry["name"]}"',
@@ -108,10 +189,10 @@ def codex_text(entry: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def antigravity_text(entry: dict[str, str]) -> str:
-    tools = entry.get("antigravity_tools", "read_file, write_file, run_command, send_message")
+def antigravity_text(entry: dict[str, str], adapters: dict) -> str:
+    tools = adapter_value(entry, "antigravity", "tools", adapters, "read_file, write_file, run_command, send_message")
     lines = ["---", f"name: {entry['name']}", f"description: {yaml_quote(description_for(entry))}"]
-    model = entry.get("antigravity_model") or entry.get("antigravity")
+    model = adapter_value(entry, "antigravity", "model", adapters)
     if model:
         lines.append(f"model: {model}")
     lines.append(f"tools: [{tools}]")
@@ -126,32 +207,45 @@ def rule_name(path: str) -> str:
 
 
 def expected_files(root: Path) -> dict[str, str]:
+    targets, adapters = load_agent_settings(root)
+    target_set = set(targets)
     out: dict[str, str] = {}
     roles = sorted((root / ".agents" / "roles").glob("*.md"))
     for role in roles:
         for entry in role_agents(role):
             name = entry["name"]
-            out[f".claude/agents/{name}.md"] = claude_text(entry)
-            out[f".codex/agents/{name}.toml"] = codex_text(entry)
-            out[f".agents/agents/{name}.md"] = antigravity_text(entry)
-    nested: list[str] = []
-    for path in sorted(root.rglob("AGENTS.md")):
-        rel = path.relative_to(root).as_posix()
-        if rel == "AGENTS.md" or any(part in SKIP for part in path.relative_to(root).parts[:-1]):
-            continue
-        nested.append(rel)
-    for rel in sorted(nested):
-        dirname = rel[: -len("/AGENTS.md")]
-        name = rule_name(rel)
-        out[f".agents/rules/{name}.md"] = (
-            "---\n"
-            "trigger: glob\n"
-            f'globs: "{dirname}/**"\n'
-            "---\n"
-            f"<!-- Generated from {rel} by scripts/agents/render.py: edit that file, never this one. -->\n"
-            f"@[{rel}](../../{rel})\n"
-        )
+            if "claude" in target_set:
+                out[f".claude/agents/{name}.md"] = claude_text(entry, adapters)
+            if "codex" in target_set:
+                out[f".codex/agents/{name}.toml"] = codex_text(entry, adapters)
+            if "antigravity" in target_set:
+                out[f".agents/agents/{name}.md"] = antigravity_text(entry, adapters)
+    if "antigravity" in target_set:
+        nested: list[str] = []
+        for path in sorted(root.rglob("AGENTS.md")):
+            rel = path.relative_to(root).as_posix()
+            if rel == "AGENTS.md" or any(part in SKIP for part in path.relative_to(root).parts[:-1]):
+                continue
+            nested.append(rel)
+        for rel in sorted(nested):
+            dirname = rel[: -len("/AGENTS.md")]
+            name = rule_name(rel)
+            out[f".agents/rules/{name}.md"] = (
+                "---\n"
+                "trigger: glob\n"
+                f'globs: "{dirname}/**"\n'
+                "---\n"
+                f"<!-- Generated from {rel} by scripts/agents/render.py: edit that file, never this one. -->\n"
+                f"@[{rel}](../../{rel})\n"
+            )
     return out
+
+
+def prune_empty_dirs(root: Path) -> None:
+    for rel_dir in MANAGED_DIRS:
+        path = root / rel_dir
+        if path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
 
 
 def main() -> int:
@@ -164,10 +258,11 @@ def main() -> int:
     root = Path(__file__).resolve().parents[2]
     expected = expected_files(root)
     if args.write:
-        for pattern in (".claude/agents/*.md", ".codex/agents/*.toml", ".agents/agents/*.md", ".agents/rules/*.md"):
+        for pattern in MANAGED_GLOBS:
             for path in root.glob(pattern):
                 if path.relative_to(root).as_posix() not in expected:
                     path.unlink()
+        prune_empty_dirs(root)
         for rel, text in expected.items():
             target = root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -181,7 +276,7 @@ def main() -> int:
             problems.append(f"missing {rel}; run: python3 scripts/agents/render.py --write")
         elif target.read_text() != text:
             problems.append(f"out of step: {rel}; edit .agents/roles or AGENTS.md and run: python3 scripts/agents/render.py --write")
-    for pattern in (".claude/agents/*.md", ".codex/agents/*.toml", ".agents/agents/*.md", ".agents/rules/*.md"):
+    for pattern in MANAGED_GLOBS:
         for path in root.glob(pattern):
             rel = path.relative_to(root).as_posix()
             if rel not in expected:
