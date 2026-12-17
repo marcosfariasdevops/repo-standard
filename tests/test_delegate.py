@@ -1,0 +1,564 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STANDARD = ROOT / "standard.py"
+DELEGATE_SCRIPTS = ROOT / "skills" / "delegate" / "scripts"
+INSTALL_SH = ROOT / "scripts" / "skills" / "install.sh"
+
+sys.path.insert(0, str(DELEGATE_SCRIPTS))
+import delegate  # noqa: E402
+import engines  # noqa: E402
+import history  # noqa: E402
+import jobs  # noqa: E402
+import ledger  # noqa: E402
+import run_check_mcp  # noqa: E402
+import scope as scoping  # noqa: E402
+
+
+def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and not k.startswith("DELEGATE_")}
+    env.setdefault("DELEGATE_ROUTING", "/nonexistent/delegate/routing.toml")
+    env.setdefault("DELEGATE_TIERS", "/nonexistent/delegate/tiers.json")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    use_env = clean_git_env() if env is None else env
+    return subprocess.run(cmd, cwd=cwd, env=use_env, capture_output=True, text=True)
+
+
+def init_git_repo(repo: Path, branch: str = "dev") -> None:
+    run(["git", "init", "-q", "-b", branch], cwd=repo)
+    run(["git", "config", "user.email", "test@example.com"], cwd=repo)
+    run(["git", "config", "user.name", "Tester"], cwd=repo)
+
+
+class EnginesAdapterTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="delegate-engines-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo)
+        (self.repo / "src").mkdir()
+        (self.repo / "docs").mkdir()
+        (self.repo / "src/a.py").write_text("x = 1\n")
+        (self.repo / "docs/note.md").write_text("hi\n")
+        run(["git", "add", "."], cwd=self.repo)
+        run(["git", "commit", "-q", "-m", "chore: init"], cwd=self.repo)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_opencode_bwrap_protects_git_with_and_without_scope(self) -> None:
+        spec = {"model": "opencode/hy4-flash-free", "effort": None}
+        # Without scope: cwd is writable, .git must still be bound read-only *after* cwd bind.
+        unscoped = engines.opencode_command("opencode", spec, "do it", str(self.repo), write=True, plan=None)
+        cwd_bind_idx = unscoped.index("--bind")
+        ro_git_idx = max(i for i, tok in enumerate(unscoped) if tok == "--ro-bind" and ".git" in unscoped[i + 1])
+        self.assertGreater(ro_git_idx, cwd_bind_idx)
+
+        # With scope: only write path is bound writable, .git is ro-bound, docs is masked.
+        plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"]))
+        scoped = engines.opencode_command("opencode", spec, "do it", str(self.repo), write=True, plan=plan)
+        self.assertIn(str(self.repo / "src"), scoped)
+        self.assertIn("--tmpfs", scoped)
+        self.assertIn(str(self.repo / "docs"), scoped)
+        ro_git = [scoped[i + 1] for i, tok in enumerate(scoped) if tok == "--ro-bind" and ".git" in scoped[i + 1]]
+        self.assertTrue(ro_git)
+
+        parsed = engines.parse_opencode_events(
+            "\n".join(
+                [
+                    json.dumps({"type": "tool_use", "sessionID": "ses_1"}),
+                    json.dumps({"type": "text", "sessionID": "ses_1", "part": {"text": "done"}}),
+                    json.dumps(
+                        {
+                            "type": "step_finish",
+                            "sessionID": "ses_1",
+                            "part": {"cost": 0.0, "tokens": {"input": 10, "output": 5, "reasoning": 2, "cache": {"read": 3}}},
+                        }
+                    ),
+                ]
+            )
+        )
+        self.assertEqual(parsed["session_id"], "ses_1")
+        self.assertEqual(parsed["input_tokens"], 10)
+        self.assertEqual(parsed["cached_tokens"], 3)
+        self.assertEqual(parsed["output_tokens"], 7)
+        self.assertEqual(parsed["tool_calls"], 1)
+        self.assertEqual(parsed["text"], "done")
+
+    def test_codex_command_resume_and_parser(self) -> None:
+        spec = {"model": "gpt-6.2-sol", "effort": "medium"}
+        plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"], read=["docs"]))
+        cmd = engines.codex_command(
+            "codex", spec, "build it", str(self.repo), write=True, plan=plan, check="pytest -q", schema="/tmp/s.json"
+        )
+        self.assertEqual(cmd[:2], ["codex", "exec"])
+        self.assertIn("default_permissions=\"delegate\"", cmd)
+        self.assertTrue(any("mcp_servers.delegate_check.command=" in x for x in cmd))
+        self.assertIn("--output-schema", cmd)
+
+        resumed = engines.codex_resume(cmd, "thr_9", "fix it")
+        self.assertEqual(resumed[:3], ["codex", "exec", "resume"])
+        self.assertEqual(resumed[-2:], ["thr_9", "fix it"])
+
+        parsed = engines.parse_codex_events(
+            "\n".join(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": "thr_9"}),
+                    json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}),
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}),
+                    json.dumps(
+                        {
+                            "type": "turn.completed",
+                            "usage": {"input_tokens": 20, "cached_input_tokens": 4, "output_tokens": 8},
+                        }
+                    ),
+                ]
+            )
+        )
+        self.assertEqual(parsed["session_id"], "thr_9")
+        self.assertEqual(parsed["tool_calls"], 1)
+        self.assertEqual(parsed["text"], "ok")
+
+    def test_claude_command_sandbox_and_parser(self) -> None:
+        spec = {"model": "claude-opus-5-5", "effort": "xhigh"}
+        plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"], read=["docs"]))
+        cmd = engines.claude_command(
+            "claude",
+            spec,
+            "implement",
+            str(self.repo),
+            write=True,
+            mode="auto",
+            plan=plan,
+            domains=["pypi.org"],
+            check="pytest",
+            budget=2.5,
+            session="cs_1",
+        )
+        self.assertIn("--permission-mode", cmd)
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
+        self.assertIn("--mcp-config", cmd)
+        self.assertIn("--max-budget-usd", cmd)
+        self.assertIn("--resume", cmd)
+        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        self.assertTrue(settings["sandbox"]["failIfUnavailable"])
+        self.assertFalse(settings["sandbox"]["allowUnsandboxedCommands"])
+        self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], ["pypi.org"])
+        self.assertIn(engines.CLAUDE_CHECK_TOOL, settings["permissions"]["allow"])
+        self.assertIn("Bash(git commit *)", settings["permissions"]["deny"])
+
+        ro_cmd = engines.claude_command("claude", spec, "review", str(self.repo), write=False)
+        self.assertEqual(ro_cmd[ro_cmd.index("--permission-mode") + 1], "plan")
+
+        parsed = engines.parse_claude_events(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "message": {"content": [{"type": "tool_use", "name": "Edit"}]},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "result",
+                            "session_id": "cs_2",
+                            "total_cost_usd": 0.12,
+                            "num_turns": 3,
+                            "result": "implemented",
+                            "is_error": False,
+                            "usage": {
+                                "input_tokens": 100,
+                                "cache_creation_input_tokens": 50,
+                                "cache_read_input_tokens": 25,
+                                "output_tokens": 40,
+                            },
+                        }
+                    ),
+                ]
+            )
+        )
+        self.assertEqual(parsed["session_id"], "cs_2")
+        self.assertEqual(parsed["input_tokens"], 175)
+        self.assertEqual(parsed["cached_tokens"], 25)
+        self.assertEqual(parsed["output_tokens"], 40)
+        self.assertEqual(parsed["cost_usd"], 0.12)
+        self.assertEqual(parsed["tool_calls"], 1)
+        self.assertEqual(parsed["text"], "implemented")
+
+
+class DelegateFlowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="delegate-flow-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo, branch="dev")
+        (self.repo / "src").mkdir()
+        (self.repo / "src/app.py").write_text("VALUE = 1\n")
+        run(["git", "add", "."], cwd=self.repo)
+        run(["git", "commit", "-q", "-m", "chore: init"], cwd=self.repo)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_fake_opencode(self, script_body: str) -> Path:
+        fake = self.tmp / "fake-opencode"
+        fake.write_text("#!/usr/bin/env python3\n" + script_body)
+        fake.chmod(0o755)
+        return fake
+
+    def test_routing_billing_and_co_author(self) -> None:
+        routing = self.tmp / "routing.toml"
+        routing.write_text(
+            'active = "paid"\n'
+            '[providers.metered-prov]\n'
+            'engine = "opencode"\n'
+            'billing = "metered"\n'
+            'co_author = "Bot <bot@example.com>"\n'
+            '[providers.sub-claude]\n'
+            'engine = "claude"\n'
+            'billing = "flat"\n'
+            '[profiles.paid]\n'
+            'easy = ["metered-prov:org/model-a", "metered-prov:org/model-b"]\n'
+            '[profiles.claude]\n'
+            'easy = [{ provider = "sub-claude", model = "claude-sonnet-5-5", effort = "low" }]\n'
+        )
+        name, tiers = delegate.load_routing(str(routing))
+        self.assertEqual(name, "paid")
+        self.assertEqual(tiers["easy"]["co_author"], "Bot <bot@example.com>")
+        with self.assertRaises(ValueError):
+            delegate.check_billing(tiers["easy"], allow_paid=False)
+        delegate.check_billing(tiers["easy"], allow_paid=True)
+
+        cname, ctiers = delegate.load_routing(str(routing), plan="claude")
+        self.assertEqual(cname, "claude")
+        self.assertEqual(ctiers["easy"]["engine"], "claude")
+        self.assertEqual(ctiers["easy"]["effort"], "low")
+
+    def test_anti_recursion_and_protected_branches(self) -> None:
+        prompt = self.tmp / "p.md"
+        prompt.write_text("Task\n")
+        proc = run(
+            [sys.executable, str(DELEGATE_SCRIPTS / "delegate.py"), "easy", "--prompt-file", str(prompt), "--dry-run"],
+            cwd=self.repo,
+            env=clean_git_env({"DELEGATE_DEPTH": "1"}),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("refusing nested delegation", proc.stderr)
+
+        allowed = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--allow-nested",
+                "--dry-run",
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"DELEGATE_DEPTH": "1"}),
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+        (self.repo / ".standard.toml").write_text('integration_branch = "trunk"\nrelease_branch = "prod"\n')
+        self.assertTrue(delegate.is_protected_branch("trunk", str(self.repo)))
+        self.assertTrue(delegate.is_protected_branch("prod", str(self.repo)))
+        self.assertTrue(delegate.is_protected_branch("milestone/1-core", str(self.repo)))
+        self.assertFalse(delegate.is_protected_branch("feat/12-demo", str(self.repo)))
+
+    def test_check_fix_loop_review_and_replay(self) -> None:
+        run(["git", "checkout", "-q", "-b", "feat/5-work"], cwd=self.repo)
+        state_file = self.tmp / "calls.txt"
+        fake = self._make_fake_opencode(
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "prompt = args[-1]\n"
+            "sf = os.environ['TEST_STATE']\n"
+            "count = int(open(sf).read()) + 1 if os.path.exists(sf) else 1\n"
+            "open(sf, 'w').write(str(count))\n"
+            "if 'Review a delegated change' in prompt:\n"
+            "    print(json.dumps({'type': 'text', 'sessionID': 'rev_1', 'part': {'text': json.dumps({'verdict': 'pass', 'findings': [], 'notes': 'ok'})}}))\n"
+            "    sys.exit(0)\n"
+            "if count == 1:\n"
+            "    open('src/app.py', 'w').write('VALUE = 0\\n')\n"
+            "else:\n"
+            "    open('src/app.py', 'w').write('VALUE = 42\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 'ses_work', 'part': {'text': 'updated'}}))\n"
+            "print(json.dumps({'type': 'step_finish', 'sessionID': 'ses_work', 'part': {'cost': 0.0, 'tokens': {'input': 5, 'output': 3, 'cache': {'read': 1}}}}))\n"
+        )
+        prompt = self.tmp / "handoff.md"
+        prompt.write_text("Set VALUE to 42.\n")
+        env = clean_git_env({"OPENCODE_BIN": str(fake), "TEST_STATE": str(state_file)})
+        proc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--write",
+                "src",
+                "--check",
+                "python3 -c 'import sys; sys.path.insert(0, \"src\"); import app; assert app.VALUE == 42'",
+                "--review",
+                "always",
+                "--no-sandbox",
+                "--json",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["status"], "passed")
+        self.assertEqual(data["attempts"], 2)
+        self.assertEqual(data["review"]["verdict"], "pass")
+        self.assertTrue(data["check_passed"])
+
+        # Ledger stats use needs_orchestrator
+        stats = ledger.stats(ledger.entries(str(self.repo)))
+        self.assertEqual(stats[0]["needs_orchestrator"], 0)
+        self.assertEqual(stats[0]["passed"], 1)
+
+        # Replay at base commit in a temporary worktree
+        replay = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "--replay",
+                data["id"],
+                "--cwd",
+                str(self.repo),
+                "--no-sandbox",
+                "--json",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        rdata = json.loads(replay.stdout)
+        self.assertEqual(rdata["replay_of"], data["id"])
+
+    def test_scope_breach_and_unit_escalation_and_batch(self) -> None:
+        run(["git", "checkout", "-q", "-b", "feat/6-unit"], cwd=self.repo)
+        (self.repo / "other.txt").write_text("base\n")
+        run(["git", "add", "other.txt"], cwd=self.repo)
+        run(["git", "commit", "-q", "-m", "chore: other"], cwd=self.repo)
+
+        breach_bin = self._make_fake_opencode(
+            "import json\n"
+            "open('other.txt', 'w').write('oops\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 's1', 'part': {'text': 'done'}}))\n"
+        )
+        prompt = self.tmp / "p.md"
+        prompt.write_text("Edit src only.\n")
+        breach = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--write",
+                "src",
+                "--no-sandbox",
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"OPENCODE_BIN": str(breach_bin)}),
+        )
+        self.assertEqual(breach.returncode, 4)
+        run(["git", "checkout", "--", "other.txt"], cwd=self.repo)
+
+        # Unit escalation easy -> medium with on_fail = "next-tier"
+        esc_bin = self._make_fake_opencode(
+            "import json, sys\n"
+            "model = sys.argv[sys.argv.index('-m') + 1]\n"
+            "if 'hy4-flash-free' in model:\n"
+            "    open('src/app.py', 'w').write('VALUE = 1\\n')\n"
+            "else:\n"
+            "    open('src/app.py', 'w').write('VALUE = 99\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 's2', 'part': {'text': 'ok'}}))\n"
+        )
+        unit = self.tmp / "unit.toml"
+        unit.write_text(
+            'id = "u1"\n'
+            'tier = "easy"\n'
+            'handoff = "Set VALUE to 99."\n'
+            'write = ["src"]\n'
+            'check = "python3 -c \'import sys; sys.path.insert(0, \\"src\\"); import app; assert app.VALUE == 99\'"\n'
+            'max_attempts = 1\n'
+            'on_fail = "next-tier"\n'
+        )
+        esc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "--unit",
+                str(unit),
+                "--cwd",
+                str(self.repo),
+                "--no-sandbox",
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"OPENCODE_BIN": str(esc_bin)}),
+        )
+        self.assertEqual(esc.returncode, 0, esc.stderr)
+        entries = ledger.entries(str(self.repo))
+        self.assertEqual([e["tier"] for e in entries[-2:]], ["easy", "medium"])
+
+        # Batch dependency order & clash check
+        u_a = self.tmp / "a.toml"
+        u_b = self.tmp / "b.toml"
+        u_a.write_text('id = "a"\ntier = "easy"\nhandoff = "A"\nwrite = ["src/a"]\n')
+        u_b.write_text('id = "b"\ntier = "easy"\nhandoff = "B"\nwrite = ["src/b"]\ndepends_on = ["a"]\n')
+        units, order = delegate.batch_plan([str(u_b), str(u_a)], str(self.repo))
+        self.assertEqual(order, ["a", "b"])
+        self.assertTrue(delegate.clash(units["a"], units["b"]))  # same tree
+
+
+class ToolsAndIntegrationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="delegate-int-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_run_check_mcp_and_jobs(self) -> None:
+        init = run_check_mcp.handle({"method": "initialize", "id": 1, "params": {}}, str(self.tmp), "echo hi")
+        self.assertEqual(init["serverInfo"]["name"], "delegate-check")
+        lst = run_check_mcp.handle({"method": "tools/list", "id": 2}, str(self.tmp), "echo hi")
+        self.assertEqual(lst["tools"][0]["name"], "run_check")
+        res = run_check_mcp.handle(
+            {"method": "tools/call", "id": 3, "params": {"name": "run_check"}}, str(self.tmp), "echo ok"
+        )
+        self.assertFalse(res["isError"])
+        self.assertIn("ok", res["content"][0]["text"])
+
+        repo = self.tmp / "jobrepo"
+        repo.mkdir()
+        init_git_repo(repo)
+        jobs.write(str(repo), "20261217T000000-abcd", status="done", exit=0, label="easy")
+        tbl = jobs.table(jobs.jobs(str(repo)))
+        self.assertIn("20261217T000000-abcd", tbl)
+        self.assertIn("done", tbl)
+
+    def test_install_script_links_prunes_and_skips(self) -> None:
+        agents_home = self.tmp / "agents_home"
+        claude_home = self.tmp / "claude_home"
+        (agents_home / "skills").mkdir(parents=True)
+        (claude_home / "skills").mkdir(parents=True)
+
+        # Existing non-symlink in claude_home should be skipped, stale symlink into ROOT pruned
+        (claude_home / "skills/delegate").mkdir()
+        stale = agents_home / "skills/removed-skill"
+        stale.symlink_to(ROOT / "skills/does-not-exist")
+
+        proc = run(
+            ["sh", str(INSTALL_SH)],
+            cwd=ROOT,
+            env=clean_git_env({"AGENTS_HOME": str(agents_home), "CLAUDE_HOME": str(claude_home)}),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((agents_home / "skills/delegate").is_symlink())
+        self.assertEqual((agents_home / "skills/delegate").resolve(), (ROOT / "skills/delegate").resolve())
+        self.assertFalse(stale.exists() or stale.is_symlink())
+        self.assertIn("skipped", proc.stderr)
+        self.assertFalse((claude_home / "skills/delegate").is_symlink())
+
+    def test_end_to_end_repo_standard_integration(self) -> None:
+        repo = self.tmp / "consumer"
+        proc = run([sys.executable, str(STANDARD), "new", str(repo), "--name", "consumer"], cwd=ROOT)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        init_git_repo(repo, branch="dev")
+        run(["git", "config", "core.hooksPath", "scripts/hooks"], cwd=repo)
+        (repo / "src").mkdir()
+        (repo / "src/mod.py").write_text("x = 1\n")
+        run(["git", "add", "."], cwd=repo)
+        run(["git", "commit", "-q", "-m", "chore: initial"], cwd=repo)
+        run(["git", "checkout", "-q", "-b", "feat/42-demo"], cwd=repo)
+
+        fake_opencode = self.tmp / "fake-opencode"
+        fake_opencode.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "open('src/mod.py', 'w').write('x = 2\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 's42', 'part': {'text': 'done'}}))\n"
+        )
+        fake_opencode.chmod(0o755)
+
+        # Prompt includes a broken relative markdown link to prove docs.py skips committed handoffs.
+        prompt = self.tmp / "handoff.md"
+        prompt.write_text("Update `src/mod.py` ([broken-ref](nonexistent.md)).\n")
+        del_proc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(repo),
+                "--write",
+                "src",
+                "--check",
+                "python3 -c 'import sys; sys.path.insert(0, \"src\"); import mod; assert mod.x == 2'",
+                "--commit",
+                "feat(mod): set x to 2",
+                "--co-author",
+                "DeepSeek <noreply@opencode.ai>",
+                "--orchestrator",
+                "antigravity/gemini",
+                "--no-sandbox",
+            ],
+            cwd=repo,
+            env=clean_git_env({"OPENCODE_BIN": str(fake_opencode)}),
+        )
+        self.assertEqual(del_proc.returncode, 0, del_proc.stdout + del_proc.stderr)
+        self.assertIn("commit:", del_proc.stdout)
+
+        # 1) commit-msg injected Refs #42 and kept Co-Authored-By + AI-* trailers
+        msg = run(["git", "log", "-1", "--format=%B"], cwd=repo).stdout
+        self.assertIn("Refs #42", msg)
+        self.assertIn("Co-Authored-By: DeepSeek <noreply@opencode.ai>", msg)
+        self.assertIn("AI-Delegation-ID:", msg)
+
+        # 2) commits.sh passes
+        commits_chk = run(["sh", "scripts/check/commits.sh", "dev..HEAD"], cwd=repo)
+        self.assertEqual(commits_chk.returncode, 0, commits_chk.stdout + commits_chk.stderr)
+
+        # 3) docs.py passes despite broken link in committed .agent-delegate/handoffs/<sha>.md
+        docs_chk = run([sys.executable, "scripts/check/docs.py"], cwd=repo)
+        self.assertEqual(docs_chk.returncode, 0, docs_chk.stdout)
+
+        # 4) review_tier.py classifies .agent-delegate/* as light
+        tier_chk = run([sys.executable, "scripts/check/review_tier.py", "--files", ".agent-delegate/ledger.jsonl"], cwd=repo)
+        self.assertIn("tier=light", tier_chk.stdout)
+
+        # 5) history.py joins delegation trailer with git log cleanly
+        h_stats = history.stats(ledger.entries(str(repo)), history.rework(history.commits(str(repo))))
+        self.assertEqual(h_stats[0]["landed"], 1)
+        self.assertEqual(h_stats[0]["needs_orchestrator"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

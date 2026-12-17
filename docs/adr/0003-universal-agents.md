@@ -1,4 +1,4 @@
-# ADR 0003: One portable agent source
+# ADR 0003: Universal agent setup and delegation
 
 ## Status
 
@@ -6,14 +6,19 @@ Accepted.
 
 ## Context
 
-Projects may be edited from Claude Code, Codex, Antigravity and other agents. Duplicating prompts and rule files per tool drifts. Some tools read `AGENTS.md`, Claude Code reads `CLAUDE.md`, and Antigravity needs subagent and glob-rule files.
+Projects may be operated from Antigravity, OpenCode, Codex, Claude Code, and other agents. Duplicating prompts and workflow rules per tool drifts, while duplicating git workflow, commit authorship, and PR gating inside external skills creates competing sources of truth.
 
 ## Decision
 
-`AGENTS.md` is the canonical rule file. `CLAUDE.md` imports it for Claude Code. Agent roles live in `.agents/roles/*.md` as harness- and model-neutral prompts using only abstract `tier` hints. `scripts/agents/render.py` maps tiers to tool adapters (with optional `.standard.toml` overrides) and generates only the targets listed in `.standard.toml` `agents` (`.claude/agents/`, `.codex/agents/`, and optional Antigravity `.agents/agents/` and `.agents/rules/`), and `--check` runs in CI. The workflow gate lives in scripts and GitHub, not in agent-specific hooks, so it holds whichever tool or human edits the repo.
+1. **Canonical rules and portable roles**: `AGENTS.md` is the canonical rule file (imported by `CLAUDE.md` for Claude Code and read directly by OpenCode, Codex, and Antigravity). Role prompts live in `.agents/roles/*.md` with abstract `tier` hints; `scripts/agents/render.py` generates tool targets configured in `.standard.toml` (`claude`, `codex`, optional `antigravity`) and `--check` fails on drift in CI.
+2. **Complementary delegation skill (`skills/delegate/`)**: bounded implementation tasks can be delegated by any orchestrator (Antigravity, OpenCode, Codex, Claude Code, or CLI) to an implementer engine (`opencode`, `codex`, or `claude`) under strict file scopes and sandboxes.
+3. **Clear split of responsibilities**:
+   - `skills/delegate/` owns engine adapters, sandboxing (`bwrap` / Codex permission profile / Claude sandbox settings), check/fix loops, anti-recursion (`DELEGATE_DEPTH`), and `.agent-delegate/` ledger/handoff metrics.
+   - `repo-standard` owns branches/worktrees (`scripts/dev/start.sh`), `Refs #n` and `Co-Authored-By:` validation (`scripts/hooks/commit-msg`, `scripts/check/commits.sh`), PR policy (`scripts/dev/pr.sh`), review tiers (`scripts/check/review_tier.py`), and merge gating (`scripts/dev/finish.sh`).
+   - `.standard.toml` defines protected branches (`integration_branch`, `release_branch`), `.agent-scopes.toml` defines optional unit scopes, `docs.py` skips `.agent-delegate/`, and `review_tier.py` classifies `.agent-delegate/*` as `light`.
 
 ## Consequences
 
-- Adding a tool means adding a render target, not a second source of truth.
-- Generated files are never edited by hand; CI fails on drift.
-- Agent-specific hooks are optional conveniences; formal guarantees stay in git hooks, CI and branch protection.
+- Adding an orchestrator or implementer engine requires no changes to consumer repositories or `.standard.lock`.
+- Git hooks, CI, and branch protection enforce the same invariants whether code is written by a human, a single agent, or a delegated engine.
+- Generated agent files are never edited by hand; CI fails on drift.

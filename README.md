@@ -10,6 +10,7 @@ Standalone standard for GitHub repositories: one workflow, formal checks, automa
 
 - `standard.py`: CLI (`new`, `sync`, `check`, `profiles`).
 - `templates/base/`: managed files written into a repo: hooks, checks, workflow scripts, GitHub workflows/templates, role prompts and `AGENTS.md` blocks.
+- `skills/`: optional companion Agent Skills kept outside `templates/base/` (starting with `skills/delegate/`), installed globally via `scripts/skills/install.sh`.
 - `profiles/`: stack profiles. `generic` ships no stack check; add `scripts/check/stack.sh` in the repo for its tests/lint/build.
 - `docs/workflow.md`: the flow and invariants.
 - `docs/testing.md`: local checks, hooks, CI gates and review tier scope.
@@ -60,3 +61,13 @@ python3 standard.py check .
 ```
 
 Run `standard.py sync .` after changing templates, then commit the managed files and `.standard.lock` together.
+
+## Companion skills
+
+`skills/delegate/` provides an orchestrator-neutral multi-engine delegation skill (`opencode`, `codex`, `claude`) that complements the repository workflow without being copied into consumer repos or `.standard.lock`. Install it into `~/.agents/skills/` and `~/.claude/skills/` with:
+
+```sh
+sh scripts/skills/install.sh
+```
+
+See [skills/delegate/README.md](skills/delegate/README.md) and [docs/agents.md](docs/agents.md).
