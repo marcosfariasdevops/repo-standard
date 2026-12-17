@@ -1,0 +1,27 @@
+version = "1"
+name = "repo-standard"
+description = "Standalone unified GitHub workflow standard: scripts, review tiers and forge configuration."
+forge = "github"
+integration_branch = "dev"
+release_branch = "main"
+profile = "generic"
+required_checks = ["check", "review"]
+merge_method = "merge"
+auto_merge = true
+delete_head_branch = true
+enforce_admins = true
+own = []
+
+[review]
+deep = [
+  "standard.py",
+  "templates/base/scripts/check/*",
+  "templates/base/scripts/hooks/*",
+  "templates/base/scripts/dev/*",
+  "templates/base/scripts/forge/*",
+  "templates/base/scripts/agents/*",
+  "templates/base/.github/workflows/*",
+  "templates/base/.agents/roles/*",
+]
+light = []
+skip = []

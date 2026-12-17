@@ -1,0 +1,24 @@
+#!/bin/sh
+# Rejects a commit whose header is not Conventional Commits, and adds `Refs #n` from a <type>/<n>-<slug> branch.
+set -eu
+root=$(git rev-parse --show-toplevel)
+sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" | sed -n '/[^[:space:]]/{p;q;}' | sh "$root/scripts/check/commit_header.sh"
+issue=$(git symbolic-ref --short -q HEAD | sed -n 's|^[a-z]*/\([0-9][0-9]*\)-.*|\1|p')
+[ -n "$issue" ] || exit 0
+sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" | grep -Eq '(^|[^[:alnum:]])#[0-9]+([^[:alnum:]_]|$)' && exit 0
+case $(sed -n '1p' "$1") in 'Merge '* | 'Revert "'* | 'fixup! '* | 'squash! '* | 'amend! '*) exit 0 ;; esac
+msg=$(mktemp)
+# why: Refs goes before a closing trailer block (Co-Authored-By: ...), so git still reads those lines as trailers
+awk -v ref="Refs #$issue" '
+  /^# -* >8 -*$/ { cut = 1 }
+  { line[++n] = $0; if (!cut && $0 !~ /^#/) { last = n; if ($0 ~ /^[A-Za-z-]+: /) { if (!intrailers) start = n; intrailers = 1 } else if ($0 ~ /^[[:space:]]*$/) { blank = n; intrailers = 0; start = 0 } else { intrailers = 0; start = 0 } } }
+  END {
+    at = (intrailers && start > 1 && blank == start - 1) ? start : last + 1
+    for (i = 1; i <= n; i++) {
+      if (i == at) { if (at == last + 1) print ""; print ref; if (at != last + 1) print "" }
+      print line[i]
+    }
+    if (at > n) { print ""; print ref }
+  }' "$1" > "$msg"
+cat "$msg" > "$1"
+rm -f "$msg"
