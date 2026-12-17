@@ -4,6 +4,28 @@ The flow is deliberately small. Agents own the implementation; scripts and GitHu
 
 ## Flow
 
+```mermaid
+flowchart TD
+    A["Issue exists"] --> B["start.sh: worktree + branch from dev"]
+    B --> C["Commit with hooks"]
+    C --> D["pr.sh: push draft PR + print review tier"]
+    D --> E["CI: check"]
+    D --> F["review_tier.py + reviewer agent"]
+    E --> G{"check and review pass?"}
+    F --> G
+    G -->|No, findings| H["Apply fixes and push"]
+    H --> E
+    H --> F
+    G -->|Yes| I["gh pr ready"]
+    I --> J["finish.sh: queue auto-merge"]
+    J --> K["GitHub merges PR"]
+    K --> L["GitHub deletes remote branch"]
+    K --> M["finish.sh: cleanup local"]
+    M --> N["Remove clean worktree + local branch"]
+    M --> O["Fast-forward local dev"]
+    M --> P["Close linked issue"]
+```
+
 1. File an issue if none exists. Small requests have one issue, one branch and one pull request.
 2. Branch `<type>/<n>-<slug>` from `dev`. Use `sh scripts/dev/start.sh <n>` (or `--new "<title>" --body-file <file>`) to create or continue the issue worktree.
 3. Commit by logical step with Conventional Commits, `Refs #n` and a `Co-Authored-By: <model> <noreply@vendor>` trailer like Anthropic's format, for example `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`. The commit-msg hook adds `Refs #n` from the branch and refuses a missing or malformed attribution trailer; CI checks the range. Name the model and vendor that actually wrote the commit.
@@ -13,9 +35,40 @@ The flow is deliberately small. Agents own the implementation; scripts and GitHu
 7. Never merge locally, never push directly to `dev`, `master` or a milestone branch, never force-push one of those branches. On a conflict merge the base into the branch; do not rebase a pushed branch.
 8. Merge `dev` into `master` only by pull request, only when asked.
 
+## Branch and worktree cleanup
+
+```mermaid
+flowchart TD
+    A["PR merged on GitHub"] --> B["GitHub deletes head branch"]
+    B --> C["finish.sh or finish.sh --sweep"]
+    C --> D["git fetch --prune origin"]
+    D --> E{"Protected, main checkout, dirty or unmerged?"}
+    E -->|Yes| F["Keep worktree and branch"]
+    E -->|No| G["Remove worktree + delete local branch"]
+    F --> H["Fast-forward local dev"]
+    G --> H
+    H --> I{"Command"}
+    I -->|pr| J["Close linked issue"]
+    I -->|sweep| K["Done without issue close"]
+```
+
+Remote branch deletion comes from GitHub's `delete_branch_on_merge` setting. `finish.sh` never runs `git push --delete`; `git fetch --prune` removes the stale remote-tracking reference. Local cleanup skips `dev`, `master` and `milestone/*` branches.
+
 ## Milestones
 
 Use a milestone when a request needs more than one pull request, parallel work, or independent parts. A simple request stays a single issue and PR.
+
+```mermaid
+flowchart LR
+    A["dev"] --> B["milestone.sh start: milestone/m-slug"]
+    B --> C["Issue branch A"]
+    B --> D["Issue branch B"]
+    C --> E["PR into milestone/m-slug"]
+    D --> E
+    E --> F["milestone.sh finish: PR into dev"]
+    F --> G["finish.sh checks no open issues"]
+    G --> H["Merge into dev"]
+```
 
 - `sh scripts/dev/milestone.sh start <m>` creates `milestone/<m>-<slug>` from `dev`.
 - Issues in that milestone branch from the milestone branch and open PRs into it.
