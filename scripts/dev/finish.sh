@@ -19,7 +19,14 @@ done
 caller=$(pwd -P)
 main=$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
 cd "$main"
-integration=$(python3 -c 'import tomllib; print(tomllib.load(open(".standard.toml","rb"))["integration_branch"])')
+integration=$(python3 scripts/lib/config.py get integration_branch dev)
+merge_method=$(python3 scripts/lib/config.py get merge_method merge)
+case $merge_method in
+    merge) merge_flag=--merge ;;
+    squash) merge_flag=--squash ;;
+    rebase) merge_flag=--rebase ;;
+    *) echo "finish.sh: unsupported merge_method $merge_method" >&2; exit 1 ;;
+esac
 kept=
 keep() { echo "finish.sh: kept $1" >&2; kept=1; }
 
@@ -107,8 +114,8 @@ if [ "$state" = OPEN ]; then
         exit 1
     fi
     conflict
-    python3 scripts/dev/review_gate.py --pr "$pr" --head "$head" || exit 1
-    gh pr merge "$pr" --auto --merge --match-head-commit "$head"
+    python3 scripts/check/review_gate.py --pr "$pr" --head "$head" || exit 1
+    gh pr merge "$pr" --auto "$merge_flag" --match-head-commit "$head"
     echo "finish.sh: auto-merge queued for #$pr; GitHub merges once check and review pass"
     if [ -z "$wait" ]; then
         echo "finish.sh: run sh scripts/dev/finish.sh $pr again once merged to clean up"

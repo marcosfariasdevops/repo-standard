@@ -10,7 +10,7 @@ Projects may be edited from Claude Code, Codex, Antigravity and other agents. Du
 
 ## Decision
 
-`AGENTS.md` is the canonical rule file. `CLAUDE.md` imports it for Claude Code. Agent roles live in `.agents/roles/*.md` with front matter supporting variants and optional per-tool model/effort hints. `scripts/agents/render.py` generates `.claude/agents/`, `.codex/agents/`, `.agents/agents/` and Antigravity glob rules for nested `AGENTS.md`, and `--check` runs in CI. The workflow gate lives in scripts and GitHub, not in agent-specific hooks, so it holds whichever tool edits the repo.
+`AGENTS.md` is the canonical rule file. `CLAUDE.md` imports it for Claude Code. Agent roles live in `.agents/roles/*.md` as harness- and model-neutral prompts using only abstract `tier` hints. `scripts/agents/render.py` maps tiers to tool adapters (with optional `.standard.toml` overrides) and generates only the targets listed in `.standard.toml` `agents` (`.claude/agents/`, `.codex/agents/`, and optional Antigravity `.agents/agents/` and `.agents/rules/`), and `--check` runs in CI. The workflow gate lives in scripts and GitHub, not in agent-specific hooks, so it holds whichever tool or human edits the repo.
 
 ## Consequences
 

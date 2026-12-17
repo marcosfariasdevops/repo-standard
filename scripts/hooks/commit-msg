@@ -2,16 +2,18 @@
 # Rejects a commit whose header is not Conventional Commits, and adds `Refs #n` from a <type>/<n>-<slug> branch.
 set -eu
 root=$(git rev-parse --show-toplevel)
-sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" | sed -n '/[^[:space:]]/{p;q;}' | sh "$root/scripts/check/commit_header.sh"
-header=$(sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" | sed -n '/[^[:space:]]/{p;q;}')
+body=$(sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1")
+header=$(printf '%s\n' "$body" | sed -n '/[^[:space:]]/{p;q;}')
+printf '%s\n' "$header" | sh "$root/scripts/check/commit_header.sh"
+require_attr=$(python3 "$root/scripts/lib/config.py" get require_attribution false)
 case $header in
     'Merge '* | 'fixup! '* | 'squash! '* | 'amend! '*) ;;
     *)
-        if ! sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" |
-            grep -Eq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then
-            echo "commit message needs a Co-Authored-By trailer naming the model and vendor, like Anthropic's format:" >&2
-            echo "  Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>" >&2
-            exit 1
+        if printf '%s\n' "$body" | grep -Eiq '^Co-Authored-By:' || [ "$require_attr" = true ]; then
+            if ! printf '%s\n' "$body" | grep -Eq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then
+                echo "commit message needs a valid Co-Authored-By trailer: Co-Authored-By: <Model> <noreply@vendor.com>" >&2
+                exit 1
+            fi
         fi
         ;;
 esac

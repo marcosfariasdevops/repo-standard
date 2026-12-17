@@ -26,14 +26,14 @@ sh scripts/forge/github.sh setup
 
 It applies, idempotently, through `gh api`:
 
-- repository settings: auto-merge allowed, delete head branch on merge, merge commits only (no squash/rebase), default branch `master`, created from `dev` if missing;
+- repository settings derived from `.standard.toml`: `auto_merge`, `delete_head_branch`, `merge_method` (`merge`, `squash` or `rebase`), default branch `release_branch` (created from `integration_branch` if missing);
 - labels `review:light`, `review:standard`, `review:deep`, `bug`, `enhancement`, `documentation`;
-- ruleset `repo-standard` for `dev`, `master` and `milestone/*`:
+- ruleset `repo-standard` for `integration_branch`, `release_branch` and `milestone/*`:
   - require pull requests;
-  - required status checks `check` and `review`;
+  - required status checks from `required_checks`;
   - resolved review threads;
   - block deletion and non-fast-forward (force) pushes;
-  - empty `bypass_actors`, so repository administrators are subject to the ruleset too.
+  - empty `bypass_actors` when `enforce_admins = true`.
 
 PR templates and issue templates are managed files copied by `standard.py sync`, not API calls.
 
@@ -47,4 +47,4 @@ It compares repository settings, labels and the `repo-standard` ruleset with `.s
 
 ## What GitHub cannot enforce alone
 
-Rulesets cannot check branch names or PR body text. The required `check` job runs `scripts/check/pr_policy.py` for the branch pattern, base branch, `Closes #n` and the generated-by line. Commit headers and `Refs #n` are checked by `scripts/check/commits.sh`. The `review` status is published by `.github/workflows/review.yml` from the base commit's copy of the tier logic.
+Rulesets cannot check branch names or PR body text. The required `check` job runs `scripts/check/pr_policy.py` for the branch pattern, base branch, `Closes #n` and optional tool attribution. Commit headers and `Refs #n` are checked by `scripts/check/commits.sh`. The `review` status is published by `.github/workflows/review.yml` from the base commit's copy of the tier logic.

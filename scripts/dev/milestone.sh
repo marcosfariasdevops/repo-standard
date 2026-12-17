@@ -17,7 +17,8 @@ while [ $# -gt 0 ]; do
 done
 case $cmd in start | sync | finish) ;; *) echo "$usage" >&2; exit 2 ;; esac
 case $m in '' | *[!0-9]*) echo "$usage" >&2; exit 2 ;; esac
-integration=$(python3 -c 'import tomllib; print(tomllib.load(open(".standard.toml","rb"))["integration_branch"])')
+top=$(git rev-parse --show-toplevel)
+integration=$(python3 "$top/scripts/lib/config.py" get integration_branch dev)
 branch=$(git ls-remote --heads origin "refs/heads/milestone/$m-*" | sed -n '1s|.*refs/heads/||p')
 if [ "$cmd" = start ]; then
     if [ -n "$branch" ]; then
@@ -27,8 +28,8 @@ if [ "$cmd" = start ]; then
     fi
     milestone=$(gh api "repos/{owner}/{repo}/milestones/$m")
     [ "$(printf '%s' "$milestone" | jq -r .state)" = open ] || { echo "milestone.sh: milestone $m is not open" >&2; exit 1; }
-    slug=$(printf '%s' "$milestone" | jq -r .title | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9' '\n' |
-        grep -vxE 'a|an|the|to|of|and|or|for|in|on|by|with|it|its|is|from|into|at|as' | head -n 4 | paste -sd - -)
+    title_m=$(printf '%s' "$milestone" | jq -r .title)
+    slug=$(python3 "$top/scripts/lib/config.py" slug "$title_m")
     [ -n "$slug" ] || { echo "milestone.sh: title leaves no word for the branch" >&2; exit 1; }
     branch=milestone/$m-$slug
     git fetch -q origin "$integration"

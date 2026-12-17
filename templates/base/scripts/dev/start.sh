@@ -32,9 +32,6 @@ cd "$main"
 git fetch -q --prune origin
 gh pr list --state open --json number,headRefName,url | jq -r --arg n "$n" '.[] | select(.headRefName | test("^[a-z]+/" + $n + "-")) | "start.sh: open pull request \(.url) (\(.headRefName))"' >&2
 
-copy_local_properties() {
-    [ ! -f "$main/local.properties" ] || [ -f "$path/local.properties" ] || cp "$main/local.properties" "$path/"
-}
 worktree_of() {
     git worktree list --porcelain | awk -v ref="branch refs/heads/$1" '/^worktree / { p = substr($0, 10) } $0 == ref { print p }'
 }
@@ -44,7 +41,6 @@ if [ -n "$branch" ]; then
     path=$(worktree_of "$branch")
     if [ -n "$path" ]; then
         echo "start.sh: #$n continues in $path ($branch)" >&2
-        copy_local_properties
         echo "$path"
         exit 0
     fi
@@ -70,12 +66,11 @@ else
             esac
         fi
         words=$(printf '%s' "$title" | sed 's/^[a-z][a-z]*\(([^()]*)\)\{0,1\}!\{0,1\}: //')
-        slug=$(printf '%s' "$words" | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9' '\n' |
-            grep -vxE 'a|an|the|to|of|and|or|for|in|on|by|with|it|its|is|from|into|at|as' | head -n 4 | paste -sd - -)
+        slug=$(python3 "$main/scripts/lib/config.py" slug "$words")
         [ -n "$slug" ] || { echo "start.sh: title of #$n leaves no word for the branch" >&2; exit 1; }
         branch=$type/$n-$slug
         path=$root/$(printf '%s' "$branch" | tr / -)
-        integration=$(python3 -c 'import tomllib; print(tomllib.load(open(".standard.toml","rb"))["integration_branch"])' 2>/dev/null || echo dev)
+        integration=$(python3 "$main/scripts/lib/config.py" get integration_branch dev)
         base=origin/$integration
         milestone=$(printf '%s' "$issue" | jq -r '.milestone.number // empty')
         if [ -n "$milestone" ]; then
@@ -90,5 +85,4 @@ else
         echo "start.sh: #$n starts on $branch from $base" >&2
     fi
 fi
-copy_local_properties
 echo "$path"

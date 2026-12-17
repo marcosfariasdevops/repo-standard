@@ -2,10 +2,10 @@
 """Chooses the review tier of a change from the paths it touches.
 
 Usage:
-  python3 scripts/dev/review_tier.py --pr <n> [--head <sha>] [--no-label]
-  python3 scripts/dev/review_tier.py --files <path>...
-  python3 scripts/dev/review_tier.py <git range>
-  python3 scripts/dev/review_tier.py -   (unified diff on stdin)
+  python3 scripts/check/review_tier.py --pr <n> [--head <sha>] [--no-label]
+  python3 scripts/check/review_tier.py --files <path>...
+  python3 scripts/check/review_tier.py <git range>
+  python3 scripts/check/review_tier.py -   (unified diff on stdin)
 
 Output: tier=, agent=, reason=, review= and since= when a later round is needed.
 """
@@ -22,6 +22,7 @@ from pathlib import Path
 
 RANKS = {"skip": 0, "light": 1, "standard": 2, "deep": 3}
 AGENTS = {"light": "reviewer-light", "standard": "reviewer-standard", "deep": "reviewer-deep", "skip": ""}
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 DEFAULT_DEEP = [
     ".github/workflows/*",
     ".github/actions/*",
@@ -29,6 +30,7 @@ DEFAULT_DEEP = [
     "scripts/hooks/*",
     "scripts/forge/*",
     "scripts/dev/*",
+    "scripts/lib/*",
     "scripts/agents/*",
     "scripts/release/*",
     "scripts/ci/*",
@@ -43,7 +45,24 @@ DEFAULT_DEEP = [
     ".standard.toml",
     ".standard.lock",
     "*secret*",
-    "*auth*",
+    "auth/*",
+    "*/auth/*",
+    "auth.*",
+    "*/auth.*",
+    "*_auth*",
+    "*auth_*",
+    "*-auth*",
+    "*auth-*",
+    "oauth/*",
+    "*/oauth/*",
+    "oauth.*",
+    "*/oauth.*",
+    "*_oauth*",
+    "*oauth_*",
+    "*-oauth*",
+    "*oauth-*",
+    "*authn*",
+    "*authz*",
     "*permission*",
     "*migration*",
     "*.sql",
@@ -172,6 +191,12 @@ def parse_verdict(body: str) -> tuple[str, str, str] | None:
     return match.group(1).lower(), match.group(2).lower(), match.group(3).lower()
 
 
+def is_trusted_reviewer(review: dict, pr_author: str) -> bool:
+    login = (review.get("author") or {}).get("login")
+    assoc = review.get("authorAssociation")
+    return bool((pr_author and login == pr_author) or assoc in TRUSTED_ASSOCIATIONS)
+
+
 def compute_files(files: list[str], cfg: dict) -> dict:
     result = classify(files, cfg)
     result["agent"] = AGENTS[result["tier"]]
@@ -182,7 +207,7 @@ def compute_files(files: list[str], cfg: dict) -> dict:
 
 def compute_pr(n: str, cfg: dict, root: Path, head: str | None = None) -> dict:
     info = json.loads(
-        run_gh("pr", "view", n, "--json", "baseRefName,headRefOid,author,reviews")
+        run_gh("pr", "view", n, "--json", "baseRefName,headRefOid,author,reviews,labels")
     )
     head_sha = head or info["headRefOid"]
     files_out = run_gh("api", f"repos/{{owner}}/{{repo}}/pulls/{n}/files", "--paginate", "--jq", ".[].filename")
@@ -192,13 +217,13 @@ def compute_pr(n: str, cfg: dict, root: Path, head: str | None = None) -> dict:
     base_rank = RANKS[result["tier"]]
     previous = None
     for review in info.get("reviews", []):
-        if (review.get("author") or {}).get("login") != author:
+        if not is_trusted_reviewer(review, author):
             continue
         body = review.get("body") or ""
         parsed = parse_verdict(body)
         if parsed:
             verdict, vtier, commit = parsed
-            if RANKS.get(vtier, 0) >= base_rank:
+            if verdict == "approve" and RANKS.get(vtier, 0) >= base_rank:
                 previous = (verdict, vtier, commit)
     if previous and result["tier"] != "skip":
         commit = previous[2]
@@ -219,10 +244,20 @@ def compute_pr(n: str, cfg: dict, root: Path, head: str | None = None) -> dict:
             if RANKS[need] < 1:
                 need = "light"
             result["review"] = need
+            result["agent"] = AGENTS[need]
             result["since"] = commit
         except RuntimeError:
             pass
-    result.update({"head": head_sha, "base": info.get("baseRefName", ""), "author": author, "reviews": info.get("reviews", [])})
+    labels = [lbl.get("name", "") for lbl in info.get("labels", []) if lbl.get("name")]
+    result.update(
+        {
+            "head": head_sha,
+            "base": info.get("baseRefName", ""),
+            "author": author,
+            "reviews": info.get("reviews", []),
+            "labels": labels,
+        }
+    )
     return result
 
 
@@ -263,12 +298,20 @@ def main() -> int:
             print(f"review_tier: {exc}", file=sys.stderr)
             return 2
         if not args.no_label and result["tier"]:
-            label = f"review:{result['tier']}"
-            subprocess.run(
-                ["gh", "pr", "edit", args.pr, "--add-label", label],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            want_label = f"review:{result['tier']}"
+            existing_labels = set(result.get("labels", []))
+            cmd = ["gh", "pr", "edit", args.pr]
+            for existing in sorted(existing_labels):
+                if existing.startswith("review:") and existing != want_label:
+                    cmd.extend(["--remove-label", existing])
+            if want_label not in existing_labels:
+                cmd.extend(["--add-label", want_label])
+            if len(cmd) > 4:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
         emit(result, args.json)
         return 0
     if args.source == "-":
