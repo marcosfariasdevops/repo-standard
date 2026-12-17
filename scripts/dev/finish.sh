@@ -79,6 +79,13 @@ conflict() {
     echo "finish.sh: #$pr conflicts with $base; merge $base into the branch and push" >&2
     exit 1
 }
+checks_failed() {
+    sha=$1
+    runs=$(gh api "repos/{owner}/{repo}/commits/$sha/check-runs?filter=latest" \
+        --jq '[.check_runs[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] | length' 2>/dev/null || echo 0)
+    st=$(gh api "repos/{owner}/{repo}/commits/$sha/status" --jq .state 2>/dev/null || echo pending)
+    [ "${runs:-0}" != 0 ] || [ "$st" = failure ]
+}
 json=$(view)
 state=$(printf '%s' "$json" | jq -r .state)
 base=$(printf '%s' "$json" | jq -r .baseRefName)
@@ -109,7 +116,7 @@ if [ "$state" = OPEN ]; then
     fi
     waited=0
     while [ "$state" = OPEN ]; do
-        if printf '%s' "$json" | jq -e '[.statusCheckRollup[]? | .conclusion // .state] | any(. == "FAILURE" or . == "CANCELLED" or . == "ERROR")' >/dev/null 2>&1; then
+        if checks_failed "$head"; then
             echo "finish.sh: a check of #$pr failed; see sh scripts/dev/ci.sh $pr" >&2
             exit 1
         fi
