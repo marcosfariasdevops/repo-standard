@@ -86,7 +86,12 @@ if [ "$cmd" = setup ]; then
         -F allow_merge_commit=true \
         -F allow_squash_merge=false \
         -F allow_rebase_merge=false >/dev/null
-    gh api --method PATCH "repos/$repo" -f default_branch="$integration" >/dev/null 2>&1 || true
+    if ! gh api "repos/$repo/branches/$release" >/dev/null 2>&1; then
+        base_sha=$(gh api "repos/$repo/git/ref/heads/$integration" --jq .object.sha)
+        gh api --method POST "repos/$repo/git/refs" -f ref="refs/heads/$release" -f sha="$base_sha" >/dev/null
+        echo "github.sh: created branch $release from $integration"
+    fi
+    gh api --method PATCH "repos/$repo" -f default_branch="$release" >/dev/null
     ensure_label review:light ede7f6 "Light review tier"
     ensure_label review:standard fbca04 "Standard review tier"
     ensure_label review:deep b60205 "Deep review tier"
@@ -124,7 +129,7 @@ check_bool allow_merge_commit true
 check_bool allow_squash_merge false
 check_bool allow_rebase_merge false
 got_default=$(printf '%s' "$settings" | jq -r .default_branch)
-[ "$got_default" = "$integration" ] || bad "default_branch is $got_default, want $integration"
+[ "$got_default" = "$release" ] || bad "default_branch is $got_default, want $release"
 for l in $labels; do
     gh label list --limit 100 --json name --jq '.[].name' | grep -qx "$l" || bad "missing label $l"
 done

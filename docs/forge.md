@@ -10,9 +10,9 @@ sh scripts/forge/github.sh setup
 
 It applies, idempotently, through `gh api`:
 
-- repository settings: auto-merge allowed, delete head branch on merge, merge commits only (no squash/rebase), default branch `dev`;
+- repository settings: auto-merge allowed, delete head branch on merge, merge commits only (no squash/rebase), default branch `master`, created from `dev` if missing;
 - labels `review:light`, `review:standard`, `review:deep`, `bug`, `enhancement`, `documentation`;
-- ruleset `repo-standard` for `dev`, `main` and `milestone/*`:
+- ruleset `repo-standard` for `dev`, `master` and `milestone/*`:
   - require pull requests;
   - required status checks `check` and `review`;
   - resolved review threads;

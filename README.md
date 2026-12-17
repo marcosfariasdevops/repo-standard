@@ -48,7 +48,7 @@ CI requires `check` and `review` on protected branches:
 
 ## GitHub protection
 
-`sh scripts/forge/github.sh setup` applies repo settings, labels and a ruleset for `dev`, `main` and `milestone/*`: pull requests required, no direct push, no force-push, no deletion, required `check` and `review`, resolved conversations, no bypass actors. `audit` compares GitHub with `.standard.toml` and exits non-zero on divergence. See [docs/forge.md](docs/forge.md).
+`sh scripts/forge/github.sh setup` applies repo settings, labels and a ruleset for `dev`, `master` and `milestone/*`: pull requests required, no direct push, no force-push, no deletion, required `check` and `review`, resolved conversations, no bypass actors. `audit` compares GitHub with `.standard.toml` and exits non-zero on divergence. See [docs/forge.md](docs/forge.md).
 
 ## Development
 

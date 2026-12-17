@@ -75,7 +75,7 @@ def config_text(
     description: str,
     profile: str,
     integration: str = "dev",
-    release: str = "main",
+    release: str = "master",
 ) -> str:
     return (
         f'version = {toml_str(VERSION)}\n'
@@ -333,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     p_new.add_argument("--description", default="")
     p_new.add_argument("--profile", default="generic")
     p_new.add_argument("--integration", default="dev")
-    p_new.add_argument("--release", default="main")
+    p_new.add_argument("--release", default="master")
     p_new.set_defaults(func=new_repo)
 
     p_sync = sub.add_parser("sync", help="update managed files and blocks in a repo")
