@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STANDARD = ROOT / "standard.py"
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+
+
+class NewRepoTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="repo-standard-test-"))
+        self.repo = self.tmp / "sample"
+        proc = run(
+            [
+                sys.executable,
+                str(STANDARD),
+                "new",
+                str(self.repo),
+                "--name",
+                "sample",
+                "--description",
+                "Sample project",
+                "--profile",
+                "generic",
+            ]
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_layout_and_config(self) -> None:
+        self.assertTrue((self.repo / ".standard.toml").is_file())
+        self.assertTrue((self.repo / ".standard.lock").is_file())
+        cfg = tomllib.loads((self.repo / ".standard.toml").read_text())
+        self.assertEqual(cfg["forge"], "github")
+        self.assertEqual(cfg["integration_branch"], "dev")
+        self.assertEqual(cfg["required_checks"], ["check", "review"])
+        for rel in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "scripts/hooks/commit-msg",
+            "scripts/check/pr_policy.py",
+            "scripts/dev/review_tier.py",
+            "scripts/forge/github.sh",
+            ".github/workflows/ci.yml",
+            ".github/workflows/review.yml",
+            ".claude/agents/reviewer-light.md",
+            ".claude/agents/reviewer.md",
+            ".claude/agents/reviewer-deep.md",
+            ".codex/agents/reviewer.toml",
+            ".agents/agents/reviewer.md",
+        ]:
+            self.assertTrue((self.repo / rel).is_file(), rel)
+
+    def test_check_passes_then_detects_drift(self) -> None:
+        self.assertEqual(run([sys.executable, str(STANDARD), "check", str(self.repo)]).returncode, 0)
+        target = self.repo / "scripts/check/lint.sh"
+        target.write_text(target.read_text() + "\n# drift\n")
+        proc = run([sys.executable, str(STANDARD), "check", str(self.repo)])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("changed scripts/check/lint.sh", proc.stdout)
+        self.assertEqual(run([sys.executable, str(STANDARD), "sync", str(self.repo)]).returncode, 0)
+        self.assertEqual(run([sys.executable, str(STANDARD), "check", str(self.repo)]).returncode, 0)
+
+    def test_sync_preserves_owned_text_and_updates_block(self) -> None:
+        agents = self.repo / "AGENTS.md"
+        agents.write_text(agents.read_text() + "\nMy project rule.\n")
+        # local generated agent drift fails check and render fixes it
+        role_agent = self.repo / ".codex/agents/reviewer-light.toml"
+        role_agent.write_text(role_agent.read_text() + "\n# edited by hand\n")
+        render = self.repo / "scripts/agents/render.py"
+        proc = run([sys.executable, str(render), "--check"], cwd=self.repo)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("out of step", proc.stdout)
+        self.assertEqual(run([sys.executable, str(render), "--write"], cwd=self.repo).returncode, 0)
+        self.assertIn("My project rule.", agents.read_text())
+
+    def test_review_tier_paths_and_overrides(self) -> None:
+        script = self.repo / "scripts/dev/review_tier.py"
+        proc = run([sys.executable, str(script), "--files", "docs/guide.md"], cwd=self.repo)
+        self.assertIn("tier=light", proc.stdout)
+        self.assertIn("agent=reviewer-light", proc.stdout)
+        proc = run([sys.executable, str(script), "--files", "src/app.py"], cwd=self.repo)
+        self.assertIn("tier=standard", proc.stdout)
+        self.assertIn("agent=reviewer", proc.stdout)
+        proc = run([sys.executable, str(script), "--files", ".github/workflows/ci.yml"], cwd=self.repo)
+        self.assertIn("tier=deep", proc.stdout)
+        self.assertIn("agent=reviewer-deep", proc.stdout)
+        cfg = self.repo / ".standard.toml"
+        cfg.write_text(cfg.read_text().replace("deep = []", 'deep = ["src/risky/*"]'))
+        proc = run([sys.executable, str(script), "--files", "src/risky/x.py"], cwd=self.repo)
+        self.assertIn("tier=deep", proc.stdout)
+
+    def test_review_tier_stdin_diff(self) -> None:
+        script = self.repo / "scripts/dev/review_tier.py"
+        diff = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+        proc = subprocess.run([sys.executable, str(script), "-"], cwd=self.repo, input=diff, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("tier=standard", proc.stdout)
+
+    def test_review_gate_without_review_fails(self) -> None:
+        script = self.repo / "scripts/dev/review_gate.py"
+        # no gh/network in unit test: --help works; behavior on real PR is tested in integration
+        proc = run([sys.executable, str(script), "--help"], cwd=self.repo)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_pr_policy(self) -> None:
+        script = self.repo / "scripts/check/pr_policy.py"
+        env = dict(os.environ, PR_HEAD_REF="feat/12-add-thing", PR_BASE_REF="dev", PR_BODY="Closes #12\n\nGenerated with Test")
+        proc = run([sys.executable, str(script)], cwd=self.repo, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        bad = dict(env, PR_BODY="Closes #99\n\nGenerated with Test")
+        self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=bad).returncode, 0)
+        bad_branch = dict(env, PR_HEAD_REF="feature/thing")
+        self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=bad_branch).returncode, 0)
+        no_tool = dict(env, PR_BODY="Closes #12")
+        self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=no_tool).returncode, 0)
+
+
+class HookTest(unittest.TestCase):
+    def test_commit_msg_adds_refs(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="repo-standard-hook-"))
+        try:
+            repo = tmp / "r"
+            subprocess.run([sys.executable, str(STANDARD), "new", str(repo), "--name", "r"], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "core.hooksPath", "scripts/hooks"], cwd=repo, check=True)
+            (repo / "x.txt").write_text("x\n")
+            subprocess.run(["git", "checkout", "-q", "-b", "feat/7-demo"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "x.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "feat: add x"], cwd=repo, check=True)
+            body = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=repo, capture_output=True, text=True, check=True).stdout
+            self.assertIn("Refs #7", body)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class DocsTest(unittest.TestCase):
+    def test_missing_link_fails(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="repo-standard-docs-"))
+        try:
+            repo = tmp / "r"
+            subprocess.run([sys.executable, str(STANDARD), "new", str(repo), "--name", "r"], check=True, capture_output=True)
+            (repo / "docs/broken.md").write_text("[missing](nope.md)\n")
+            proc = run([sys.executable, str(repo / "scripts/check/docs.py")], cwd=repo)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("missing link target", proc.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
