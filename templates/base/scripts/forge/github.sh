@@ -86,7 +86,8 @@ if [ "$cmd" = setup ]; then
         -F allow_merge_commit=true \
         -F allow_squash_merge=false \
         -F allow_rebase_merge=false >/dev/null
-    if ! gh api "repos/$repo/branches/$release" >/dev/null 2>&1; then
+    found=$(gh api "repos/$repo/branches/$release" --jq .name 2>/dev/null || true)
+    if [ "$found" != "$release" ]; then
         base_sha=$(gh api "repos/$repo/git/ref/heads/$integration" --jq .object.sha)
         gh api --method POST "repos/$repo/git/refs" -f ref="refs/heads/$release" -f sha="$base_sha" >/dev/null
         echo "github.sh: created branch $release from $integration"

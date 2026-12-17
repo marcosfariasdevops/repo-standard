@@ -118,6 +118,30 @@ class NewRepoTest(unittest.TestCase):
         proc = run([sys.executable, str(script), "--help"], cwd=self.repo)
         self.assertEqual(proc.returncode, 0)
 
+    def test_setup_creates_release_branch_when_api_returns_default(self) -> None:
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        log = self.tmp / "gh.log"
+        gh = fakebin / "gh"
+        gh.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "$GH_LOG"\n'
+            'case "$*" in\n'
+            '  "repo view"*) echo owner/repo ;;\n'
+            '  *"/branches/master"*) echo dev ;;\n'
+            '  *"/git/ref/heads/dev"*) echo 1111111111111111111111111111111111111111 ;;\n'
+            '  "label list"*) printf "review:light\\nreview:standard\\nreview:deep\\nbug\\nenhancement\\ndocumentation\\n" ;;\n'
+            "esac\n"
+        )
+        gh.chmod(0o755)
+        env = dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}", GH_LOG=str(log))
+        proc = run(["sh", "scripts/forge/github.sh", "setup"], cwd=self.repo, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = log.read_text()
+        self.assertIn("branches/master", calls)
+        self.assertIn("POST repos/owner/repo/git/refs -f ref=refs/heads/master", calls)
+        self.assertIn("-f default_branch=master", calls)
+
     def test_pr_policy(self) -> None:
         script = self.repo / "scripts/check/pr_policy.py"
         env = dict(os.environ, PR_HEAD_REF="feat/12-add-thing", PR_BASE_REF="dev", PR_BODY="Closes #12\n\nGenerated with Test")
