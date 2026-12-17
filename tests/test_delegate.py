@@ -408,13 +408,45 @@ class DelegateFlowTest(unittest.TestCase):
         fake = self._make_fake_opencode(
             "import json, os, sys\n"
             "tok = os.environ.get('GH_TOKEN', '')\n"
-            "open('src/app.py', 'w').write('VALUE = 7\\n')\n"
+            "open('src/app.py', 'w').write('TOKEN = ' + repr(tok) + '\\n')\n"
             "print(json.dumps({'type': 'text', 'sessionID': 's_tok', 'part': {'text': 'leaked ' + tok}}))\n"
             "print('err ' + tok, file=sys.stderr)\n"
         )
         prompt = self.tmp / "p.md"
         prompt.write_text("Edit src.\n")
+        args = [
+            sys.executable,
+            str(DELEGATE_SCRIPTS / "delegate.py"),
+            "easy",
+            "--prompt-file",
+            str(prompt),
+            "--cwd",
+            str(self.repo),
+            "--write",
+            "src",
+            "--no-sandbox",
+            "--json",
+        ]
+        env = clean_git_env({"OPENCODE_BIN": str(fake), "GH_TOKEN": "gho_secret_value_123"})
         proc = run(
+            args
+            + [
+                "--check",
+                "python3 -c \"import os; print(os.environ.get('GH_TOKEN', ''))\"",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("gho_secret_value_123", proc.stdout)
+        data = json.loads(proc.stdout)
+        run_dir = self.repo / ".agent-delegate" / "runs" / data["id"]
+        for name in ("report.md", "events.jsonl", "stderr.log", "check.log", "diff.patch"):
+            text = (run_dir / name).read_text()
+            self.assertNotIn("gho_secret_value_123", text)
+            self.assertIn("***", text)
+
+        no_ledger = run(
             [
                 sys.executable,
                 str(DELEGATE_SCRIPTS / "delegate.py"),
@@ -426,19 +458,14 @@ class DelegateFlowTest(unittest.TestCase):
                 "--write",
                 "src",
                 "--no-sandbox",
-                "--json",
+                "--no-ledger",
             ],
             cwd=self.repo,
-            env=clean_git_env({"OPENCODE_BIN": str(fake), "GH_TOKEN": "gho_secret_value_123"}),
+            env=env,
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertNotIn("gho_secret_value_123", proc.stdout)
-        data = json.loads(proc.stdout)
-        run_dir = self.repo / ".agent-delegate" / "runs" / data["id"]
-        for name in ("report.md", "events.jsonl", "stderr.log"):
-            text = (run_dir / name).read_text()
-            self.assertNotIn("gho_secret_value_123", text)
-            self.assertIn("***", text)
+        self.assertEqual(no_ledger.returncode, 0, no_ledger.stderr)
+        self.assertNotIn("gho_secret_value_123", no_ledger.stdout)
+        self.assertIn("***", no_ledger.stdout)
 
     def test_anti_recursion_and_protected_branches(self) -> None:
         prompt = self.tmp / "p.md"

@@ -736,9 +736,11 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
     if a.dry_run:
         print(" ".join(cmd[:-1] + ["<handoff>"]))
         return 0
+    engine_env = child_env()
+    secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
     if ledger_root is None or a.no_ledger:
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=child_env())
-        print(parse(proc.stdout)["text"])
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
+        print(redact(parse(proc.stdout)["text"], secrets))
         return proc.returncode
 
     entry = ledger.new_entry(
@@ -773,8 +775,6 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
     )
     before = scoping.snapshot(cwd)
     started = time.monotonic()
-    engine_env = child_env()
-    secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
     totals = {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "cost_usd": None, "turns": None, "tool_calls": 0}
     events, stderr, check_log, text, seen = [], "", "", "", set()
     fallbacks, current, message, timed_out_once = list(spec.get("fallback") or []), dict(spec), prompt, False

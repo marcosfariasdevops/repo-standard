@@ -38,6 +38,6 @@ check = "./gradlew :androidApp:compileDebugKotlin --offline -q"
 
 - Only `write` paths (and existing toolchain outputs next to `Cargo.toml`, `package.json`, `pyproject.toml`, `build.gradle*`) stay writable.
 - Tracked paths outside `write` and `read` are hidden/denied from reads unless `--no-read-block` is passed; top-level files and `scripts/` stay readable.
-- Engines inherit a host GitHub token (`GH_TOKEN` from the environment or `gh auth token`) so `gh` works inside the sandbox. Set `GH_TOKEN` to a fine-grained read-only token to limit blast radius; token values are redacted from saved run artifacts.
+- Engines inherit a host GitHub token (`GH_TOKEN` from the environment or `gh auth token`) so `gh` can reach GitHub where the engine's network allows it (OpenCode by default; Codex disables network; Claude needs `--allow-domain` for GitHub hosts). Set `GH_TOKEN` to a fine-grained read-only token to limit blast radius; token values are redacted from saved run artifacts and printed reports.
 - After every round, `scope.guard()` verifies the diff; any modification outside `write` fails the run with exit code `4`.
 - `.git` (both the worktree `.git` entry and shared common git directory) is always read-only during execution.
