@@ -23,6 +23,20 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
+      - name: Detect bootstrap adoption
+        id: detect
+        run: |
+          if [ ! -f scripts/check/review_gate.py ] && [ ! -f scripts/dev/review_gate.py ] && [ ! -f .standard.toml ]; then
+            echo "bootstrap=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "bootstrap=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout PR head for bootstrap adoption
+        if: steps.detect.outputs.bootstrap == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
       - name: Evaluate review
         id: gate
         env:
@@ -33,7 +47,7 @@ jobs:
           set +e
           gate=scripts/check/review_gate.py
           [ -f "$gate" ] || gate=scripts/dev/review_gate.py
-          out=$(python3 "$gate" --pr "$PR" --head "$HEAD" 2>&1)
+          out=$(python3 -B "$gate" --pr "$PR" --head "$HEAD" 2>&1)
           code=$?
           printf '%s\n' "$out"
           echo "code=$code" >> "$GITHUB_OUTPUT"

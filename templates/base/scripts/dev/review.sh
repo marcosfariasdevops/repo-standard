@@ -18,7 +18,7 @@ done
 [ -n "$pr" ] || { echo "$usage" >&2; exit 2; }
 top=$(git rev-parse --show-toplevel)
 if [ "$mode" = tier ]; then
-    exec python3 "$top/scripts/check/review_tier.py" --pr "$pr"
+    exec python3 -B "$top/scripts/check/review_tier.py" --pr "$pr"
 fi
 [ -f "$body" ] || { echo "review.sh: --body-file <file> is required" >&2; exit 2; }
 head_oid=$(gh pr view "$pr" --json headRefOid --jq .headRefOid)
@@ -27,7 +27,7 @@ if [ "$local_head" != "$head_oid" ]; then
     echo "review.sh: local HEAD ($local_head) does not match PR #$pr head ($head_oid)" >&2
     exit 1
 fi
-python3 - "$top" "$body" "$head_oid" <<'PY'
+python3 -B - "$top" "$body" "$head_oid" <<'PY'
 import sys
 from pathlib import Path
 
