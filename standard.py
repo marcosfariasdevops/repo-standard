@@ -90,6 +90,8 @@ def config_text(
         "auto_merge = true\n"
         "delete_head_branch = true\n"
         "enforce_admins = true\n"
+        'agents = ["claude", "codex"]\n'
+        "require_attribution = false\n"
         "own = []\n\n"
         "[review]\n"
         "deep = []\n"
@@ -172,6 +174,8 @@ def lock_text(repo: Path, data: dict) -> str:
     own = own_entries(data)
     lines = [LOCK_HEADER]
     for rel, expected in sorted(expected_files(repo, data).items()):
+        if rel in own:
+            continue
         blocks = blocks_in(expected)
         if blocks:
             for block, content, _s, _e in blocks:
@@ -196,20 +200,21 @@ def sync_repo(repo: Path, quiet: bool = False) -> list[str]:
     data = read_config(repo)
     own = own_entries(data)
     changed: list[str] = []
-    files = template_files(data["profile"])
-    for rel in sorted(files):
-        expected = expected_files(repo, data)[rel]
+    expected_map = expected_files(repo, data)
+    for rel in sorted(expected_map):
+        if rel in own:
+            continue
+        expected = expected_map[rel]
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         blocks = blocks_in(expected)
         if blocks:
-            current = target.read_text() if target.is_file() else expected
             if not target.is_file():
-                target.write_text(current)
+                target.write_text(expected)
                 chmod_for(target, rel)
                 changed.append(f"created {rel}")
-                write_lock(repo, data)
                 continue
+            current = target.read_text()
             updated = current
             for block, content, _s, _e in blocks:
                 if f"{rel}:{block}" in own:
@@ -225,8 +230,6 @@ def sync_repo(repo: Path, quiet: bool = False) -> list[str]:
                 chmod_for(target, rel)
                 changed.append(f"{'created' if current is None else 'updated'} {rel}")
         chmod_for(target, rel)
-        if rel == "scripts/check/standard.py":
-            chmod_for(repo / rel, rel)
     write_lock(repo, data)
     render = repo / "scripts/agents/render.py"
     if render.is_file():
@@ -244,6 +247,8 @@ def check_repo(repo: Path) -> int:
     problems: list[str] = []
     expected = expected_files(repo, data)
     for rel in sorted(expected):
+        if rel in own:
+            continue
         text = expected[rel]
         target = repo / rel
         if not target.is_file():

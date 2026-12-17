@@ -9,8 +9,9 @@ while read -r lref lsha _rest; do
 done
 [ -n "$branch" ] || exit 0
 top=$(git rev-parse --show-toplevel)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 cd "$top"
-base=${PUSH_BASE:-origin/dev}
+base=${PUSH_BASE:-origin/{{integration_branch}}}
 if git rev-parse -q --verify "$base" >/dev/null 2>&1; then
     sh scripts/check/commits.sh "$base..HEAD" || exit 1
     sh scripts/check/secrets.sh "$base..HEAD" || exit 1

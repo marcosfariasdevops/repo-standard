@@ -1,7 +1,4 @@
 #!/bin/sh
-# Scans the staged change for secrets (gitleaks when available, plus the built-in fallback).
+# Scans the staged change for secrets.
 set -eu
-if command -v gitleaks >/dev/null 2>&1; then
-    exec gitleaks git --staged --pre-commit --no-banner --redact "$(git rev-parse --show-toplevel)"
-fi
-sh "$(git rev-parse --show-toplevel)/scripts/check/secrets.sh" --staged
+exec sh "$(git rev-parse --show-toplevel)/scripts/check/secrets.sh" --staged

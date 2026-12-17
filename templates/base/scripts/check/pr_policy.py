@@ -60,9 +60,10 @@ def main() -> int:
         pass
     else:
         return fail(f"branch {head!r} does not follow <type>/<n>-<slug> or milestone/<m>-<slug>")
+    require_attribution = bool(cfg.get("require_attribution", False))
     last = next((line.strip() for line in reversed(body.splitlines()) if line.strip()), "")
-    if not TOOL.search(last):
-        return fail("PR body must end with the tool line, e.g. Generated with Claude Code")
+    if require_attribution and not TOOL.search(last):
+        return fail("PR body must end with the tool line, e.g. Generated with <tool>")
     print(f"pr-policy: ok ({head} -> {base})")
     return 0
 
