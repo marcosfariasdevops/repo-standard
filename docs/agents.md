@@ -18,7 +18,7 @@ Nested `AGENTS.md` files are picked up by tools that walk the tree (Codex/OpenCo
 
 `.agents/roles/reviewer.md` yields `reviewer-light`, `reviewer` and `reviewer-deep`. The prompt fixes the verdict line, the findings format and the rule that a verdict only applies to the commit it names. Models are hints per tool; a reviewer reports the model it actually runs as.
 
-The generated agents remain portable prompts in every tool; no agent-specific hook is required for the gate. Hooks in `scripts/hooks/` and workflows in `.github/workflows/` enforce the repository rules regardless of which agent wrote the change.
+The generated agents remain portable prompts in every tool; no agent-specific hook is required for the gate. Hooks in `scripts/hooks/` and workflows in `.github/workflows/` enforce the repository rules regardless of which agent wrote the change. Every non-merge commit must carry `Co-Authored-By: <model> <noreply@vendor>` naming the model and vendor that wrote it; use the vendor's noreply address (Anthropic uses `Claude Sonnet 5.5 <noreply@anthropic.com>`).
 
 ## Adding a role
 
