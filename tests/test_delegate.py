@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 STANDARD = ROOT / "standard.py"
@@ -100,6 +101,127 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(parsed["tool_calls"], 1)
         self.assertEqual(parsed["text"], "done")
 
+    def test_opencode_bwrap_isolates_home_and_binary_binds(self) -> None:
+        home = self.tmp / "home"
+        (home / ".ssh").mkdir(parents=True)
+        (home / ".ssh/id_ed25519").write_text("secret\n")
+        oc_share = home / ".local/share/opencode"
+        oc_share.mkdir(parents=True)
+        oc_pkg = home / ".local/lib/node_modules/@opencode/cli"
+        (oc_pkg / "bin").mkdir(parents=True)
+        oc_exe = oc_pkg / "bin/opencode.exe"
+        oc_exe.write_text("#!/bin/sh\n")
+        oc_exe.chmod(0o755)
+        oc_bin_dir = home / ".local/bin"
+        oc_bin_dir.mkdir(parents=True)
+        oc_bin = oc_bin_dir / "opencode"
+        oc_bin.symlink_to("../lib/node_modules/@opencode/cli/bin/opencode.exe")
+
+        main_repo = home / "Projects/repo"
+        main_repo.mkdir(parents=True)
+        init_git_repo(main_repo)
+        (main_repo / "README.md").write_text("repo\n")
+        run(["git", "add", "."], cwd=main_repo)
+        run(["git", "commit", "-q", "-m", "chore: init"], cwd=main_repo)
+
+        wt = home / "Projects/repo.worktrees/wt"
+        wt.parent.mkdir(parents=True)
+        run(["git", "worktree", "add", "-q", "-b", "feat/1-wt", str(wt)], cwd=main_repo)
+        (wt / "src").mkdir()
+        (wt / "docs").mkdir()
+        (wt / "src/a.py").write_text("x = 1\n")
+        (wt / "docs/note.md").write_text("hi\n")
+        run(["git", "add", "."], cwd=wt)
+        run(["git", "commit", "-q", "-m", "feat: add files"], cwd=wt)
+
+        spec = {"model": "opencode/hy4-flash-free", "effort": None}
+
+        def pairs(cmd: list[str], flag: str) -> list[tuple[int, str]]:
+            out = []
+            i = 0
+            while i < len(cmd):
+                if cmd[i] == flag and i + 1 < len(cmd):
+                    out.append((i, cmd[i + 1]))
+                    i += 3 if flag in ("--bind", "--ro-bind") else 2
+                else:
+                    i += 1
+            return out
+
+        # Scoped write run in linked worktree inside $HOME.
+        plan = scoping.plan(str(wt), scoping.Scope(write=["src"]))
+        scoped = engines.opencode_command(str(oc_bin), spec, "do it", str(wt), write=True, plan=plan, home=str(home))
+        tmpfs_paths = pairs(scoped, "--tmpfs")
+        ro_paths = pairs(scoped, "--ro-bind")
+        rw_paths = pairs(scoped, "--bind")
+
+        home_tmpfs_idx = next(i for i, p in tmpfs_paths if p == str(home))
+        for expected_ro in (str(oc_bin_dir), str(oc_pkg), str(wt)):
+            idx = next(i for i, p in ro_paths if p == expected_ro)
+            self.assertGreater(idx, home_tmpfs_idx)
+        share_rw_idx = next(i for i, p in rw_paths if p == str(oc_share))
+        self.assertGreater(share_rw_idx, home_tmpfs_idx)
+        self.assertTrue(all(".ssh" not in tok for tok in scoped))
+
+        last_rw_idx = max(i for i, _ in rw_paths)
+        wt_git_idx = next(i for i, p in ro_paths if p == str(wt / ".git"))
+        common_git_idx = next(i for i, p in ro_paths if p == os.path.realpath(main_repo / ".git"))
+        self.assertGreater(wt_git_idx, last_rw_idx)
+        self.assertGreater(common_git_idx, last_rw_idx)
+        self.assertIn((str(wt / "docs")), [p for _, p in tmpfs_paths])
+
+        # Unscoped writable run: cwd is --bind'ed (no redundant --ro-bind cwd), .git stays ro after --bind.
+        unscoped = engines.opencode_command(str(oc_bin), spec, "do it", str(wt), write=True, plan=None, home=str(home))
+        self.assertIn(str(home), [p for _, p in pairs(unscoped, "--tmpfs")])
+        self.assertIn(str(wt), [p for _, p in pairs(unscoped, "--bind")])
+        self.assertNotIn(str(wt), [p for _, p in pairs(unscoped, "--ro-bind")])
+        unscoped_rw_idx = max(i for i, _ in pairs(unscoped, "--bind"))
+        unscoped_git_idx = max(i for i, p in pairs(unscoped, "--ro-bind") if ".git" in p)
+        self.assertGreater(unscoped_git_idx, unscoped_rw_idx)
+
+        # Read-only run: cwd is --ro-bind'ed and not --bind'ed writable.
+        readonly = engines.opencode_command(str(oc_bin), spec, "read it", str(wt), write=False, plan=None, home=str(home))
+        self.assertIn(str(wt), [p for _, p in pairs(readonly, "--ro-bind")])
+        self.assertNotIn(str(wt), [p for _, p in pairs(readonly, "--bind")])
+
+        # Degenerate: cwd == home or cwd ancestor of home must not mask home with --tmpfs.
+        at_home = engines.sandbox_prefix(str(home), None, write=True, home=str(home), git_dirs=[], binary=str(oc_bin))
+        self.assertNotIn(str(home), [p for _, p in pairs(at_home, "--tmpfs")])
+        above_home = engines.sandbox_prefix(str(home.parent), None, write=True, home=str(home), git_dirs=[], binary=str(oc_bin))
+        self.assertNotIn(str(home), [p for _, p in pairs(above_home, "--tmpfs")])
+
+        # Degenerate: symlinked cwd inside $HOME pointing outside $HOME is still re-bound.
+        ext_repo = self.tmp / "external-repo"
+        ext_repo.mkdir()
+        link_cwd = home / "linked-repo"
+        link_cwd.symlink_to(ext_repo)
+        link_cmd = engines.sandbox_prefix(str(link_cwd), None, write=False, home=str(home), git_dirs=[], binary=str(oc_bin))
+        self.assertIn(str(home), [p for _, p in pairs(link_cmd, "--tmpfs")])
+        self.assertIn(str(link_cwd), [p for _, p in pairs(link_cmd, "--ro-bind")])
+
+        # Degenerate: binary directly inside $HOME exposes only that file, never $HOME itself.
+        direct_bin = home / "opencode"
+        direct_bin.write_text("#!/bin/sh\n")
+        direct_cmd = engines.sandbox_prefix(str(wt), None, write=True, home=str(home), binary=str(direct_bin))
+        direct_ro = [p for _, p in pairs(direct_cmd, "--ro-bind")]
+        self.assertIn(str(direct_bin), direct_ro)
+        self.assertNotIn(str(home), direct_ro)
+
+        # Degenerate: shebang script `#!/usr/bin/env fake-node` binds interpreter dir inside $HOME.
+        tools_bin = home / "tools/bin"
+        tools_bin.mkdir(parents=True)
+        fake_node = tools_bin / "fake-node"
+        fake_node.write_text("#!/bin/sh\n")
+        fake_node.chmod(0o755)
+        shebang_bin = home / "bin/opencode-wrapper"
+        shebang_bin.parent.mkdir(parents=True)
+        shebang_bin.write_text("#!/usr/bin/env fake-node\n")
+        shebang_bin.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{tools_bin}:{os.environ.get('PATH', '')}"}):
+            shebang_cmd = engines.sandbox_prefix(str(wt), None, write=True, home=str(home), binary=str(shebang_bin))
+        shebang_ro = [p for _, p in pairs(shebang_cmd, "--ro-bind")]
+        self.assertIn(str(shebang_bin.parent), shebang_ro)
+        self.assertIn(str(tools_bin), shebang_ro)
+
     def test_codex_command_resume_and_parser(self) -> None:
         spec = {"model": "gpt-6.2-sol", "effort": "medium"}
         plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"], read=["docs"]))
@@ -108,12 +230,19 @@ class EnginesAdapterTest(unittest.TestCase):
         )
         self.assertEqual(cmd[:2], ["codex", "exec"])
         self.assertIn("default_permissions=\"delegate\"", cmd)
+        self.assertIn("permissions.delegate.network.enabled=false", cmd)
         self.assertTrue(any("mcp_servers.delegate_check.command=" in x for x in cmd))
         self.assertIn("--output-schema", cmd)
 
         resumed = engines.codex_resume(cmd, "thr_9", "fix it")
         self.assertEqual(resumed[:3], ["codex", "exec", "resume"])
+        self.assertIn("permissions.delegate.network.enabled=false", resumed)
         self.assertEqual(resumed[-2:], ["thr_9", "fix it"])
+
+        unscoped = engines.codex_command("codex", spec, "build it", str(self.repo), write=True, plan=None)
+        self.assertNotIn("permissions.delegate.network.enabled=false", unscoped)
+        self.assertIn("-s", unscoped)
+        self.assertEqual(unscoped[unscoped.index("-s") + 1], "workspace-write")
 
         parsed = engines.parse_codex_events(
             "\n".join(

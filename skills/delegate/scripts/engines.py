@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 
@@ -73,6 +75,86 @@ def resolve_git_dirs(cwd: str, git_dirs: tuple[str, ...] | list[str] | None = No
 # --- OpenCode adapter ---
 
 
+def _is_under(path: str, root: str, resolve: bool = True) -> bool:
+    """True when path is inside root (inclusive); resolve=True handles symlinks like /home -> /var/home."""
+    norm = os.path.realpath if resolve else os.path.abspath
+    try:
+        return os.path.commonpath([norm(path), norm(root)]) == norm(root)
+    except ValueError:
+        return False
+
+
+def _node_package_root(path: str) -> str | None:
+    """Nearest node_modules/<pkg> (or @scope/<pkg>) directory enclosing path, if any."""
+    parts = os.path.abspath(path).split(os.sep)
+    if "node_modules" not in parts:
+        return None
+    idx = len(parts) - 1 - parts[::-1].index("node_modules")
+    if idx + 1 >= len(parts):
+        return None
+    end = idx + 3 if parts[idx + 1].startswith("@") else idx + 2
+    if end > len(parts):
+        return None
+    return os.sep.join(parts[:end])
+
+
+def _shebang_interpreter(path: str) -> str | None:
+    """Interpreter binary path from a script's #! line, resolving `env` targets via PATH."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(256)
+    except OSError:
+        return None
+    if not raw.startswith(b"#!"):
+        return None
+    line = raw.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
+    if not line:
+        return None
+    try:
+        tokens = shlex.split(line)
+    except ValueError:
+        tokens = line.split()
+    if not tokens:
+        return None
+    interp = tokens[0]
+    if os.path.basename(interp) == "env":
+        cmd = next((t for t in tokens[1:] if not t.startswith("-")), None)
+        return shutil.which(cmd) if cmd else None
+    return interp
+
+
+def _home_ro_binds(home: str, binary: str | None) -> list[str]:
+    """Minimal read-only paths inside home needed to execute binary and its shebang interpreter."""
+    if not binary:
+        return []
+    resolved = binary if (os.path.isabs(binary) or os.sep in binary) else shutil.which(binary)
+    if not resolved or not os.path.exists(resolved):
+        return []
+    real_bin = os.path.realpath(resolved)
+    candidates = [os.path.abspath(resolved), real_bin]
+    interp = _shebang_interpreter(real_bin)
+    if interp:
+        candidates += [os.path.abspath(interp), os.path.realpath(interp)]
+    home_real = os.path.realpath(home)
+    binds: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        if not _is_under(cand, home_real) or os.path.realpath(cand) == home_real:
+            continue
+        pkg = _node_package_root(cand)
+        if pkg and _is_under(pkg, home_real) and os.path.realpath(pkg) != home_real:
+            target = pkg
+        else:
+            parent = os.path.dirname(cand)
+            target = cand if os.path.realpath(parent) == home_real else parent
+        if target not in seen and os.path.exists(target):
+            seen.add(target)
+            binds.append(target)
+    return binds
+
+
 def sandbox_prefix(
     cwd: str,
     plan: dict | None,
@@ -81,9 +163,10 @@ def sandbox_prefix(
     bwrap: str = "bwrap",
     tmp: bool = True,
     git_dirs: tuple[str, ...] | list[str] | None = None,
+    binary: str | None = None,
 ) -> list[str]:
-    """Bubblewrap argv holding OpenCode to its scope while keeping .git read-only."""
-    home = home or os.path.expanduser("~")
+    """Bubblewrap argv holding OpenCode to its scope while isolating $HOME and keeping .git read-only."""
+    home = os.path.abspath(home or os.path.expanduser("~"))
     cmd = [
         bwrap,
         "--ro-bind",
@@ -98,8 +181,17 @@ def sandbox_prefix(
         "--chdir",
         cwd,
     ]
-    if tmp and not (cwd + os.sep).startswith("/tmp/"):
+    if tmp and not _is_under(cwd, "/tmp"):
         cmd += ["--tmpfs", "/tmp"]
+    home_under_cwd = _is_under(home, cwd) or _is_under(home, cwd, resolve=False)
+    isolate_home = os.path.isdir(home) and os.path.realpath(home) != os.sep and not home_under_cwd
+    if isolate_home:
+        cmd += ["--tmpfs", home]
+        for path in _home_ro_binds(home, binary):
+            cmd += ["--ro-bind", path, path]
+        cwd_under_home = _is_under(cwd, home) or _is_under(cwd, home, resolve=False)
+        if cwd_under_home and not (write and plan is None):
+            cmd += ["--ro-bind", cwd, cwd]
     for rel in (".local/share/opencode", ".local/state/opencode", ".cache/opencode", ".config/opencode"):
         path = os.path.join(home, rel)
         if os.path.isdir(path):
@@ -137,13 +229,14 @@ def opencode_command(
     bwrap: str = "bwrap",
     session: str | None = None,
     git_dirs: tuple[str, ...] | list[str] | None = None,
+    home: str | None = None,
 ) -> list[str]:
     """OpenCode run argv, wrapped in bubblewrap unless --no-sandbox."""
     cmd = [opencode, "run", "--standalone", "--auto", "--format", "json", "--archived", "-m", spec["model"]]
     cmd += (["-s", session] if session else []) + [prompt]
     if not sandbox:
         return cmd
-    return sandbox_prefix(cwd, plan, write, bwrap=bwrap, git_dirs=git_dirs) + cmd
+    return sandbox_prefix(cwd, plan, write, home=home, bwrap=bwrap, git_dirs=git_dirs, binary=opencode) + cmd
 
 
 def parse_opencode_events(stdout: str) -> dict:
@@ -245,6 +338,8 @@ def codex_command(
             f"default_permissions={toml_value(PROFILE)}",
             "-c",
             f"permissions.{PROFILE}.filesystem={toml_value(filesystem_profile(cwd, plan, write))}",
+            "-c",
+            f"permissions.{PROFILE}.network.enabled={toml_value(False)}",
         ]
     if check:
         server = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_check_mcp.py")
