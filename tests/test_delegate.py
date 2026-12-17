@@ -54,8 +54,10 @@ class EnginesAdapterTest(unittest.TestCase):
         init_git_repo(self.repo)
         (self.repo / "src").mkdir()
         (self.repo / "docs").mkdir()
+        (self.repo / "scripts/check").mkdir(parents=True)
         (self.repo / "src/a.py").write_text("x = 1\n")
         (self.repo / "docs/note.md").write_text("hi\n")
+        (self.repo / "scripts/check/fast.sh").write_text("#!/bin/sh\nexit 0\n")
         run(["git", "add", "."], cwd=self.repo)
         run(["git", "commit", "-q", "-m", "chore: init"], cwd=self.repo)
 
@@ -100,6 +102,16 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(parsed["output_tokens"], 7)
         self.assertEqual(parsed["tool_calls"], 1)
         self.assertEqual(parsed["text"], "done")
+
+    def test_scope_keeps_scripts_readable_in_sandbox(self) -> None:
+        spec = {"model": "opencode/hy4-flash-free", "effort": None}
+        plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"]))
+        self.assertNotIn("scripts", plan["deny_read"])
+        self.assertIn("docs", plan["deny_read"])
+        scoped = engines.opencode_command("opencode", spec, "do it", str(self.repo), write=True, plan=plan)
+        masked = {scoped[i + 1] for i, tok in enumerate(scoped) if tok == "--tmpfs"}
+        self.assertNotIn(str(self.repo / "scripts"), masked)
+        self.assertIn(str(self.repo / "docs"), masked)
 
     def test_opencode_bwrap_isolates_home_and_binary_binds(self) -> None:
         home = self.tmp / "home"
@@ -378,6 +390,19 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(cname, "claude")
         self.assertEqual(ctiers["easy"]["engine"], "claude")
         self.assertEqual(ctiers["easy"]["effort"], "low")
+
+    def test_child_env_injects_gh_token_from_cli(self) -> None:
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        gh = fakebin / "gh"
+        gh.write_text("#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] && echo gho_test_token\n")
+        gh.chmod(0o755)
+        env = {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}", "HOME": str(self.tmp)}
+        self.assertEqual(delegate.gh_token(env), "gho_test_token")
+        self.assertEqual(delegate.child_env(env)["GH_TOKEN"], "gho_test_token")
+        kept = delegate.child_env({**env, "GH_TOKEN": "host_token"})
+        self.assertEqual(kept["GH_TOKEN"], "host_token")
+        self.assertNotIn("GH_TOKEN", delegate.child_env({**env, "GITHUB_TOKEN": "github_token"}))
 
     def test_anti_recursion_and_protected_branches(self) -> None:
         prompt = self.tmp / "p.md"

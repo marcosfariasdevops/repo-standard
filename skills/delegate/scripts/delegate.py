@@ -463,6 +463,22 @@ def stop_engine(signum, _frame):
     sys.exit(128 + signum)
 
 
+def gh_token(env=None) -> str | None:
+    """Host GitHub token from the environment or `gh auth token`, for gh inside the sandbox."""
+    env = os.environ if env is None else env
+    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+        if env.get(key):
+            return env[key]
+    try:
+        proc = subprocess.run(
+            ["gh", "auth", "token"], capture_output=True, text=True, env=env, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    token = proc.stdout.strip()
+    return token if proc.returncode == 0 and token else None
+
+
 def child_env(env=None) -> dict[str, str]:
     """Environment for engine subprocesses with anti-recursion depth incremented."""
     base = dict(os.environ if env is None else env)
@@ -472,6 +488,10 @@ def child_env(env=None) -> dict[str, str]:
         depth = 0
     base["DELEGATE_ACTIVE"] = "1"
     base["DELEGATE_DEPTH"] = str(depth + 1)
+    if not (base.get("GH_TOKEN") or base.get("GITHUB_TOKEN")):
+        token = gh_token(base)
+        if token:
+            base["GH_TOKEN"] = token
     return base
 
 
