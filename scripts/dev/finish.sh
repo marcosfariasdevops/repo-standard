@@ -82,7 +82,7 @@ conflict() {
 checks_failed() {
     sha=$1
     runs=$(gh api "repos/{owner}/{repo}/commits/$sha/check-runs?filter=latest" \
-        --jq '[.check_runs[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] | length' 2>/dev/null || echo 0)
+        --jq '[.check_runs | sort_by(.id) | group_by(.name) | map(last) | .[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] | length' 2>/dev/null || echo 0)
     st=$(gh api "repos/{owner}/{repo}/commits/$sha/status" --jq .state 2>/dev/null || echo pending)
     [ "${runs:-0}" != 0 ] || [ "$st" = failure ]
 }

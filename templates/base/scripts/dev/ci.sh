@@ -12,7 +12,7 @@ read_head() { gh pr view "$pr" --json headRefOid --jq .headRefOid; }
 said=
 while :; do
     head=$(read_head)
-    runs=$(gh api "repos/{owner}/{repo}/commits/$head/check-runs?filter=latest" 2>/dev/null || echo '{"check_runs":[]}')
+    runs=$(gh api "repos/{owner}/{repo}/commits/$head/check-runs?filter=latest" --jq '{check_runs: (.check_runs | sort_by(.id) | group_by(.name) | map(last))}' 2>/dev/null || echo '{"check_runs":[]}')
     status=$(gh api "repos/{owner}/{repo}/commits/$head/status" 2>/dev/null || echo '{"state":"pending","statuses":[]}')
     total=$(printf '%s' "$runs" | jq '.check_runs | length')
     stat_total=$(printf '%s' "$status" | jq '.statuses | length')
