@@ -10,7 +10,7 @@ case $header in
     'Merge '* | 'fixup! '* | 'squash! '* | 'amend! '*) ;;
     *)
         if printf '%s\n' "$body" | grep -Eiq '^Co-Authored-By:' || [ "$require_attr" = true ]; then
-            if ! printf '%s\n' "$body" | grep -Eq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then
+            if ! printf '%s\n' "$body" | grep -Eiq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then
                 echo "commit message needs a valid Co-Authored-By trailer: Co-Authored-By: <Model> <noreply@vendor.com>" >&2
                 exit 1
             fi

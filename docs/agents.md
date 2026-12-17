@@ -10,6 +10,17 @@ The standard makes no assumption that a repo is used by one agent.
   - `.codex/agents/<name>.toml` for Codex
   - `.agents/agents/<name>.md` and `.agents/rules/<dir>.md` when `"antigravity"` is enabled (skipping `templates/`)
 
+  OpenCode reads `AGENTS.md` directly and needs no separate render target. `render.py` also accepts `[agents]` as a table with `targets = [...]`:
+
+  ```toml
+  [agents]
+  targets = ["claude", "codex"]
+
+  [agent_adapters.claude.deep]
+  model = "opus"
+  effort = "max"
+  ```
+
 `.agents/roles/` is the canonical generic source. Tool-specific generated files live under `.claude/` and `.codex/` (or `.agents/agents/` and `.agents/rules/` only when Antigravity is configured). `render.py --check` runs in CI and fails on drift. Never edit generated files by hand.
 
 ## Review roles

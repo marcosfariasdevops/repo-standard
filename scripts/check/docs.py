@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
-SKIP_DIRS = {".git", "node_modules", ".venv", "build", "target", "__pycache__", ".gradle", ".kotlin"}
+SKIP_DIRS = {".git", ".agent-delegate", "node_modules", ".venv", "build", "target", "__pycache__", ".gradle", ".kotlin"}
 
 
 def main() -> int:
