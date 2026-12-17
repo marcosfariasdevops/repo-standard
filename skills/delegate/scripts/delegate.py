@@ -463,6 +463,22 @@ def stop_engine(signum, _frame):
     sys.exit(128 + signum)
 
 
+def gh_token(env=None) -> str | None:
+    """Host GitHub token from the environment or `gh auth token`, for gh inside the sandbox."""
+    env = os.environ if env is None else env
+    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+        if env.get(key):
+            return env[key]
+    try:
+        proc = subprocess.run(
+            ["gh", "auth", "token"], capture_output=True, text=True, env=env, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    token = proc.stdout.strip()
+    return token if proc.returncode == 0 and token else None
+
+
 def child_env(env=None) -> dict[str, str]:
     """Environment for engine subprocesses with anti-recursion depth incremented."""
     base = dict(os.environ if env is None else env)
@@ -472,7 +488,19 @@ def child_env(env=None) -> dict[str, str]:
         depth = 0
     base["DELEGATE_ACTIVE"] = "1"
     base["DELEGATE_DEPTH"] = str(depth + 1)
+    if not (base.get("GH_TOKEN") or base.get("GITHUB_TOKEN")):
+        token = gh_token(base)
+        if token:
+            base["GH_TOKEN"] = token
     return base
+
+
+def redact(text: str, secrets=()) -> str:
+    """Replace known secret values with `***` before saving or printing engine output."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
 
 
 def current_depth(env=None) -> int:
@@ -483,7 +511,9 @@ def current_depth(env=None) -> int:
         return 0
 
 
-def run_engine(cmd: list[str], cwd: str, timeout: int | None = None) -> tuple[int, str, str, bool]:
+def run_engine(
+    cmd: list[str], cwd: str, timeout: int | None = None, env: dict | None = None
+) -> tuple[int, str, str, bool]:
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -493,7 +523,7 @@ def run_engine(cmd: list[str], cwd: str, timeout: int | None = None) -> tuple[in
         text=True,
         errors="replace",
         start_new_session=True,
-        env=child_env(),
+        env=env or child_env(),
     )
     ENGINE[:] = [proc]
     try:
@@ -706,9 +736,11 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
     if a.dry_run:
         print(" ".join(cmd[:-1] + ["<handoff>"]))
         return 0
+    engine_env = child_env()
+    secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
     if ledger_root is None or a.no_ledger:
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=child_env())
-        print(parse(proc.stdout)["text"])
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
+        print(redact(parse(proc.stdout)["text"], secrets))
         return proc.returncode
 
     entry = ledger.new_entry(
@@ -766,8 +798,11 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             build_review(review_spec, review_prompt(prompt, check, patch_now, paths)),
             cwd,
             a.timeout or None,
+            env=engine_env,
         )
         r = parse(rout)
+        r["text"] = redact(r["text"], secrets)
+        rerr = redact(rerr, secrets)
         data = parse_report(r["text"])
         verdict, blocking = review_verdict(data if not rcode else None)
         reviews.append(verdict)
@@ -779,7 +814,7 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             "model": review_spec["model"],
             "tokens": (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0),
             "findings": (data or {}).get("findings", [])[:10] if data else [],
-            "error": (r.get("error") or rerr.strip()[-200:]) if rcode else None,
+            "error": redact(r.get("error") or rerr.strip()[-200:], secrets) if rcode else None,
         }
         if verdict == "fail" and session and len(reviews) < MAX_REVIEWS:
             return review_fix_prompt(blocking)
@@ -789,14 +824,17 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
 
     while True:
         entry["rounds"] += 1
-        code, out, err, timed_out = run_engine(cmd, cwd, a.timeout or None)
-        events.append(out)
-        stderr += err
+        code, out, err, timed_out = run_engine(cmd, cwd, a.timeout or None, env=engine_env)
+        events.append(redact(out, secrets))
+        stderr += redact(err, secrets)
         result = parse(out)
-        text, session = result.pop("text") or text, result.get("session_id") or session
+        round_text = result.pop("text")
+        if round_text:
+            text = redact(round_text, secrets)
+        session = result.get("session_id") or session
         error, retry_after = result.pop("error", None), result.pop("retry_after", None)
         entry["error"] = (error or (err.strip().splitlines() or [""])[-1] if code else None) or None
-        entry["error"] = entry["error"][:300] if entry["error"] else None
+        entry["error"] = redact(entry["error"], secrets)[:300] if entry["error"] else None
         add_usage(totals, result)
         entry["guard"] = scoping.guard(cwd, unit_scope, before) if unit_scope else []
         if entry["guard"]:
@@ -842,6 +880,7 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             cmd = build(current, message, session)
             continue
         passed, output = run_check(cwd, check)
+        output = redact(output, secrets)
         check_log += f"$ {check}    # attempt {attempt}\n{output}\n"
         entry["check_passed"] = passed
         if passed:
@@ -868,7 +907,7 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
     entry["result"] = totals
     changed = scoping.run_changed(cwd, before)
     entry["size"] = {"handoff_chars": len(prompt), **ledger.written(cwd, changed)}
-    patch = diff_of(cwd, changed)
+    patch = redact(diff_of(cwd, changed), secrets)
     rid = entry["id"]
     ledger.save_artifact(ledger_root, rid, "events.jsonl", "".join(events))
     ledger.save_artifact(ledger_root, rid, "report.md", text)

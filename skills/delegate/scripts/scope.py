@@ -18,6 +18,8 @@ except ModuleNotFoundError:  # Python < 3.11
 SCOPES_FILE = ".agent-scopes.toml"
 # why: the ledger is written by the delegate script itself, never by the agent, so the guard ignores it
 LEDGER_DIR = ".agent-delegate"
+# why: repo-standard checks and workflow commands live in scripts/, which engines must read to run them
+TOOLING_DIRS = ("scripts",)
 
 TOOLCHAINS = {
     "gradle": {
@@ -177,7 +179,8 @@ def plan(root: str, scope: Scope, read_block: bool = True, files: list[str] | No
     files = tracked_files(root) if files is None else files
     outputs = toolchain_outputs(root, files)
     deny_write = outside(files, scope.write + outputs, keep_root_files=False)
-    deny_read = outside(files, scope.write + scope.read + outputs) if read_block else []
+    readable = scope.write + scope.read + outputs + list(TOOLING_DIRS)
+    deny_read = outside(files, readable) if read_block else []
     return {"write": scope.write, "outputs": outputs, "deny_write": deny_write, "deny_read": deny_read}
 
 
