@@ -719,6 +719,23 @@ class NewRepoTest(unittest.TestCase):
         failed = run(["sh", "scripts/dev/finish.sh", "12"], cwd=self.repo, env=env)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("a check of #12 failed", failed.stderr)
+
+        status_json.write_text(json.dumps({"state": "failure", "total_count": 1, "statuses": []}))
+        state_file.write_text("OPEN\n")
+        failed = run(["sh", "scripts/dev/finish.sh", "12"], cwd=self.repo, env=env)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("a check of #12 failed", failed.stderr)
+
+        status_json.write_text(
+            json.dumps({"state": "pending", "total_count": 1, "statuses": [{"context": "review", "state": "pending"}]})
+        )
+        runs_json.write_text(
+            json.dumps({"check_runs": [{"id": 1, "name": "check", "status": "in_progress", "conclusion": None}]})
+        )
+        state_file.write_text("OPEN\n")
+        pending = run(["sh", "scripts/dev/finish.sh", "12"], cwd=self.repo, env=env)
+        self.assertNotEqual(pending.returncode, 0)
+        self.assertIn("checks still pending for #12", pending.stderr)
         self.assertNotIn("pr merge", log.read_text())
 
     def test_finish_wait_ignores_stale_review_gate_and_review_status_failures(self) -> None:
@@ -826,6 +843,12 @@ class NewRepoTest(unittest.TestCase):
         body.write_text(f"Verdict: approve, reviewed by M, round 1, risk low, tier light, commit {head}\n")
         post = run(["sh", "scripts/dev/review.sh", "10", "--body-file", str(body)], cwd=self.repo, env=env)
         self.assertEqual(post.returncode, 0, post.stderr)
+        self.assertFalse(check_cache.exists())
+        self.assertFalse(lib_cache.exists())
+
+        finish_env = clean_git_env({"PATH": f"{fakebin}:{os.environ['PATH']}", "FAKE_HEAD": head})
+        finish = run(["sh", "scripts/dev/finish.sh", "10"], cwd=self.repo, env=finish_env)
+        self.assertNotEqual(finish.returncode, 0)
         self.assertFalse(check_cache.exists())
         self.assertFalse(lib_cache.exists())
 
