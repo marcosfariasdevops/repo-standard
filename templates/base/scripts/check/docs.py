@@ -8,7 +8,7 @@ from pathlib import Path
 
 LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
-INLINE_CODE = re.compile(r"(`+)(?:(?!\1).)*?\1")
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 SKIP_DIRS = {
     ".git",
     ".agent-delegate",

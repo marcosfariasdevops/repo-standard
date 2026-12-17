@@ -350,14 +350,17 @@ class NewRepoTest(unittest.TestCase):
         self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
 
     def test_docs_skips_inline_code_and_fenced_blocks(self) -> None:
+        (self.repo / ".astro").mkdir()
+        (self.repo / ".astro/ignored.md").write_text("[ignored](missing-astro.md)\n")
         (self.repo / "docs/code.md").write_text(
             "Use `[text](missing-inline.md)` and ``![alt](missing-inline-image.md)``.\n\n"
+            "``foo ```bar`` and `baz`.\n\n"
             "```markdown\n[fenced](missing-fenced.md)\n```\n\n"
             "~~~\n[tilde](missing-tilde.md)\n~~~\n"
         )
         ok = run([sys.executable, str(self.repo / "scripts/check/docs.py")], cwd=self.repo)
         self.assertEqual(ok.returncode, 0, ok.stdout)
-        (self.repo / "docs/broken.md").write_text("See [real](missing-real.md).\n")
+        (self.repo / "docs/broken.md").write_text("``foo ```bar`` and [real](missing-real.md) and `baz`.\n")
         broken = run([sys.executable, str(self.repo / "scripts/check/docs.py")], cwd=self.repo)
         self.assertNotEqual(broken.returncode, 0)
         self.assertIn("missing link target: missing-real.md", broken.stdout)
@@ -414,6 +417,40 @@ class NewRepoTest(unittest.TestCase):
         self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
         self.assertIn("skipping rulesets audit (rulesets = false in .standard.toml)", audit.stdout)
         self.assertNotIn("/rulesets", log.read_text())
+
+    def test_github_rulesets_403_prints_hint(self) -> None:
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        gh = fakebin / "gh"
+        gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['repo', 'view']:\n"
+            "    print('owner/repo')\n"
+            "elif args[:2] == ['label', 'list']:\n"
+            "    for lbl in ['review:light', 'review:standard', 'review:deep', 'bug', 'enhancement', 'documentation']:\n"
+            "        print(lbl)\n"
+            "elif args[:1] == ['api']:\n"
+            "    path = next(a for a in args[1:] if a.startswith('repos/'))\n"
+            "    if path.endswith('/rulesets'):\n"
+            "        print('gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)', file=sys.stderr)\n"
+            "        sys.exit(1)\n"
+            "    if path == 'repos/owner/repo':\n"
+            "        print(json.dumps({\n"
+            "            'allow_auto_merge': True,\n"
+            "            'delete_branch_on_merge': True,\n"
+            "            'allow_merge_commit': True,\n"
+            "            'allow_squash_merge': False,\n"
+            "            'allow_rebase_merge': False,\n"
+            "            'default_branch': 'master',\n"
+            "        }))\n"
+        )
+        gh.chmod(0o755)
+        env = clean_git_env({"PATH": f"{fakebin}:{os.environ['PATH']}"})
+        audit = run(["sh", "scripts/forge/github.sh", "audit"], cwd=self.repo, env=env)
+        self.assertNotEqual(audit.returncode, 0)
+        self.assertIn("set rulesets = false in .standard.toml", audit.stderr)
 
     def test_finish_respects_auto_merge_false(self) -> None:
         cfg = self.repo / ".standard.toml"

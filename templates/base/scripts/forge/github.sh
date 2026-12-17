@@ -164,7 +164,8 @@ done
 if [ "$rulesets" = false ]; then
     echo "github.sh: skipping rulesets audit (rulesets = false in .standard.toml)"
 else
-    rules=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' | head -n 1)
+    out=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' 2>&1) || ruleset_fail "$out"
+    rules=$(printf '%s\n' "$out" | head -n 1)
     if [ -z "$rules" ]; then
         bad "ruleset repo-standard is missing"
     else
