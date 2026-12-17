@@ -183,9 +183,20 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertIn(str(wt), [p for _, p in pairs(readonly, "--ro-bind")])
         self.assertNotIn(str(wt), [p for _, p in pairs(readonly, "--bind")])
 
-        # Degenerate: cwd == home must not mask home with --tmpfs.
+        # Degenerate: cwd == home or cwd ancestor of home must not mask home with --tmpfs.
         at_home = engines.sandbox_prefix(str(home), None, write=True, home=str(home), git_dirs=[], binary=str(oc_bin))
         self.assertNotIn(str(home), [p for _, p in pairs(at_home, "--tmpfs")])
+        above_home = engines.sandbox_prefix(str(home.parent), None, write=True, home=str(home), git_dirs=[], binary=str(oc_bin))
+        self.assertNotIn(str(home), [p for _, p in pairs(above_home, "--tmpfs")])
+
+        # Degenerate: symlinked cwd inside $HOME pointing outside $HOME is still re-bound.
+        ext_repo = self.tmp / "external-repo"
+        ext_repo.mkdir()
+        link_cwd = home / "linked-repo"
+        link_cwd.symlink_to(ext_repo)
+        link_cmd = engines.sandbox_prefix(str(link_cwd), None, write=False, home=str(home), git_dirs=[], binary=str(oc_bin))
+        self.assertIn(str(home), [p for _, p in pairs(link_cmd, "--tmpfs")])
+        self.assertIn(str(link_cwd), [p for _, p in pairs(link_cmd, "--ro-bind")])
 
         # Degenerate: binary directly inside $HOME exposes only that file, never $HOME itself.
         direct_bin = home / "opencode"

@@ -75,10 +75,11 @@ def resolve_git_dirs(cwd: str, git_dirs: tuple[str, ...] | list[str] | None = No
 # --- OpenCode adapter ---
 
 
-def _is_under(path: str, root: str) -> bool:
-    """True when path resolves inside root (inclusive), handling symlinks like /home -> /var/home."""
+def _is_under(path: str, root: str, resolve: bool = True) -> bool:
+    """True when path is inside root (inclusive); resolve=True handles symlinks like /home -> /var/home."""
+    norm = os.path.realpath if resolve else os.path.abspath
     try:
-        return os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) == os.path.realpath(root)
+        return os.path.commonpath([norm(path), norm(root)]) == norm(root)
     except ValueError:
         return False
 
@@ -182,12 +183,14 @@ def sandbox_prefix(
     ]
     if tmp and not _is_under(cwd, "/tmp"):
         cmd += ["--tmpfs", "/tmp"]
-    isolate_home = os.path.isdir(home) and os.path.realpath(home) != os.sep and os.path.realpath(cwd) != os.path.realpath(home)
+    home_under_cwd = _is_under(home, cwd) or _is_under(home, cwd, resolve=False)
+    isolate_home = os.path.isdir(home) and os.path.realpath(home) != os.sep and not home_under_cwd
     if isolate_home:
         cmd += ["--tmpfs", home]
         for path in _home_ro_binds(home, binary):
             cmd += ["--ro-bind", path, path]
-        if _is_under(cwd, home) and not (write and plan is None):
+        cwd_under_home = _is_under(cwd, home) or _is_under(cwd, home, resolve=False)
+        if cwd_under_home and not (write and plan is None):
             cmd += ["--ro-bind", cwd, cwd]
     for rel in (".local/share/opencode", ".local/state/opencode", ".cache/opencode", ".config/opencode"):
         path = os.path.join(home, rel)
