@@ -1,0 +1,1 @@
+description = "Universal profile: no stack-specific gate; add scripts/check/stack.sh for the project's own checks."

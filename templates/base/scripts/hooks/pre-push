@@ -1,0 +1,21 @@
+#!/bin/sh
+# Runs the fast checks before a push so CI does not spend a run on a header, doc link, lint or standard drift.
+# The full gate runs in CI; `git push --no-verify` skips this hook.
+set -eu
+zero=0000000000000000000000000000000000000000
+branch=
+while read -r lref lsha _rest; do
+    case $lref in refs/heads/*) [ "$lsha" = "$zero" ] || branch=1 ;; esac
+done
+[ -n "$branch" ] || exit 0
+top=$(git rev-parse --show-toplevel)
+cd "$top"
+base=${PUSH_BASE:-origin/dev}
+if git rev-parse -q --verify "$base" >/dev/null 2>&1; then
+    sh scripts/check/commits.sh "$base..HEAD" || exit 1
+    sh scripts/check/secrets.sh "$base..HEAD" || exit 1
+fi
+python3 scripts/check/docs.py || exit 1
+sh scripts/check/lint.sh || exit 1
+python3 scripts/check/standard.py || exit 1
+sh scripts/check/gate.sh
