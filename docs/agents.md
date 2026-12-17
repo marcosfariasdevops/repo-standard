@@ -38,3 +38,14 @@ python3 scripts/agents/render.py --write
 ```
 
 CI checks that the generated files match the role source.
+
+## Delegation skill
+
+`skills/delegate/` complements `AGENTS.md` and `.agents/roles/` by letting any orchestrator (Antigravity, OpenCode, Codex, Claude Code, or CLI) delegate bounded implementation units to `opencode`, `codex`, or `claude`. It stays outside `templates/base/` and integrates through repository contracts:
+
+- `.standard.toml`: `delegate --commit` reads `integration_branch` and `release_branch` so it never commits directly on protected branches.
+- `.agent-scopes.toml`: optional named `write`, `read`, and `check` scopes per module.
+- `.agent-delegate/`: committed `ledger.jsonl` and `handoffs/<sha256>.md` (`docs.py` ignores `.agent-delegate/`, and `review_tier.py` classifies `.agent-delegate/*` as `light`).
+- `scripts/hooks/commit-msg` and `scripts/check/commits.sh`: automatically inject `Refs #n` on `<type>/<n>-<slug>` branches and validate `Co-Authored-By:` case-insensitively.
+
+See [skills/delegate/README.md](../skills/delegate/README.md).

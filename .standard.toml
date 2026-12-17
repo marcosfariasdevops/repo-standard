@@ -25,6 +25,8 @@ deep = [
   "templates/base/scripts/agents/*",
   "templates/base/.github/workflows/*",
   "templates/base/.agents/roles/*",
+  "skills/delegate/scripts/*",
+  "scripts/skills/*",
 ]
 light = []
 skip = []

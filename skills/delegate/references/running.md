@@ -1,0 +1,46 @@
+# Running units
+
+Command-line flags, execution loop, background jobs, unit contracts, batches, and commit trailers. See [SKILL.md](../SKILL.md) for the workflow.
+
+## Command reference
+
+```sh
+python3 scripts/delegate.py <easy|medium|hard> --prompt-file <handoff.md> --cwd <worktree> \
+  [--engine opencode|codex|claude] [--plan <profile>] \
+  [--scope <name> | --write <path>... --read <path>...] [--check "<cmd>"] \
+  [--no-read-block] [--model <m>] [--effort <e>] \
+  [--max-attempts <n>] [--timeout <s>] [--max-retries <n>] [--max-wait <s>] \
+  [--read-only | --explore] [--continue <id>] [--review auto|always|never] \
+  [--commit "<subject>" [--commit-body <text>] [--co-author "<Name <email>>"] [--fixes <id>]... [--orchestrator <name>]] \
+  [--allow-domain <host>]... [--permission-mode auto|acceptEdits|dontAsk] [--max-budget-usd <n>] \
+  [--no-sandbox] [--allow-paid] [--allow-nested] \
+  [--submit] [--json] [--full] [--no-ledger] [--no-handoff] [--dry-run]
+
+python3 scripts/delegate.py --unit <contract.toml> [override flags]
+python3 scripts/delegate.py --batch <dir or files> [--parallel N] [--submit]
+python3 scripts/delegate.py --jobs | --wait <job> | --collect <job> | --cancel <job> | --retry <job>
+python3 scripts/delegate.py --show-tiers | --show-models | --next <tier> | --trailers <id>
+python3 scripts/delegate.py --replay <id> [--setup "<cmd>"]
+```
+
+## Execution loop & exit codes
+
+1. **Anti-recursion guard:** `delegate.py` sets `DELEGATE_ACTIVE=1` and increments `DELEGATE_DEPTH` in engine subprocesses. Nested delegation refuses with exit `2` unless `--allow-nested` is passed.
+2. **Guard & check loop:** After each round, changes outside `write` fail immediately (exit `4`). If `--check` is set, the command runs outside the sandbox; failures feed filtered error output back to the same engine session up to `--max-attempts` (default `3`), stopping early (`no_progress`) on duplicate failure signatures (exit `5`).
+3. **Timeouts & transient errors:** Past `--timeout` (default `1800`s), the engine is stopped and resumed once with a wrap-up prompt (exit `124` if still running). Transient network/rate-limit errors retry with backoff (`--max-retries`, `--max-wait`), then fall back to the next model in the routing profile.
+4. **Unit review:** `--review auto` (default for `hard` units) runs a fresh read-only session over the diff (`review_failed` exits `7`).
+5. **Commit:** `--commit` stages the changed files plus `.agent-delegate/ledger.jsonl`, `.agent-delegate/.gitignore`, and `.agent-delegate/handoffs/<sha>.md`. It refuses protected branches (`main`, `master`, `dev`, `develop`, `milestone/*`, and `integration_branch`/`release_branch` from `.standard.toml`) with exit `6`.
+
+## Background jobs and batches
+
+- Add `--submit` to detach long units or batches (`> 2` minutes) and get a job ID immediately, then run `--wait <job>` in a background shell (or inspect with `--collect <job>`, `--jobs`, `--cancel <job>`, `--retry <job>`).
+- `--batch` runs `*.toml` unit contracts ([templates/unit.toml](../templates/unit.toml)) in `depends_on` order, up to `--parallel N` at once, never running two units in the same worktree or with overlapping write paths.
+
+## Repo-standard integration
+
+`delegate.py` does not duplicate repository workflow or PR policy:
+
+- Create worktrees and branches with `sh scripts/dev/start.sh`.
+- Repository `commit-msg` hooks automatically add `Refs #n` from `<type>/<n>-<slug>` branches and validate `Co-Authored-By:` case-insensitively.
+- `scripts/check/docs.py` ignores `.agent-delegate/` and `scripts/check/review_tier.py` classifies `.agent-delegate/*` as `light`.
+- Open PRs with `sh scripts/dev/pr.sh`, run formal PR review at `review_tier.py` tier, and merge with `sh scripts/dev/finish.sh`.

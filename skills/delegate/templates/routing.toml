@@ -1,0 +1,48 @@
+# Routing profiles for delegate: copy to ~/.config/delegate/routing.toml (or set $DELEGATE_ROUTING).
+# Providers define which engine runs a model (opencode, codex, claude) and how it bills:
+#   free     no charge (the account's free models)
+#   flat     a subscription with a usage limit (OpenCode Go, ChatGPT plan, Claude subscription)
+#   metered  billed per token: refused unless --allow-paid
+# Optional `co_author = "Name <email>"` on a provider or entry adds `Co-Authored-By:` on `--commit`.
+# Pick the active profile with `active`, $DELEGATE_PLAN or --plan.
+
+active = "free"
+
+[providers.opencode-zen]
+engine = "opencode"
+billing = "free"
+
+[providers.opencode-go]
+engine = "opencode"
+billing = "flat"
+
+[providers.openai]
+engine = "codex"
+billing = "flat"
+
+[providers.anthropic]
+engine = "claude"
+billing = "flat"
+
+[profiles.free]
+easy = ["opencode-zen:opencode/hy4-flash-free"]
+medium = ["opencode-zen:opencode/deepseek-v4.1-flash-free"]
+hard = ["opencode-zen:opencode/deepseek-v4.1-flash-free"]
+explore = ["opencode-zen:opencode/deepseek-v4.1-flash-free"]
+review = ["opencode-zen:opencode/deepseek-v4.1-flash-free"]
+
+[profiles.go]
+easy = ["opencode-go:<model>", "opencode-zen:opencode/hy4-flash-free"]
+medium = ["opencode-go:<model>", "opencode-zen:opencode/deepseek-v4.1-flash-free"]
+hard = ["opencode-go:<model>", "opencode-zen:opencode/deepseek-v4.1-flash-free"]
+explore = ["opencode-go:<model>", "opencode-zen:opencode/deepseek-v4.1-flash-free"]
+
+[profiles.codex]
+easy = [{ provider = "openai", model = "gpt-6.2-sol", effort = "low" }]
+medium = [{ provider = "openai", model = "gpt-6.2-sol", effort = "medium" }]
+hard = [{ provider = "openai", model = "gpt-6.2-sol", effort = "high" }]
+
+[profiles.claude]
+easy = [{ provider = "anthropic", model = "claude-sonnet-5-5", effort = "low" }]
+medium = [{ provider = "anthropic", model = "claude-opus-5-5", effort = "medium" }]
+hard = [{ provider = "anthropic", model = "claude-opus-5-5", effort = "xhigh" }]
