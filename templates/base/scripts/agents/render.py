@@ -7,6 +7,7 @@ The role files are the source of truth. Generated files carry a header and are n
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -70,14 +71,21 @@ def description_for(entry: dict[str, str]) -> str:
     return desc
 
 
+def yaml_quote(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
 def claude_text(entry: dict[str, str]) -> str:
-    lines = ["---", f"name: {entry['name']}", f"description: {description_for(entry)}"]
-    if entry.get("tools"):
-        lines.append(f"tools: {entry['tools']}")
-    if entry.get("model"):
-        lines.append(f"model: {entry['model']}")
-    if entry.get("effort"):
-        lines.append(f"effort: {entry['effort']}")
+    lines = ["---", f"name: {entry['name']}", f"description: {yaml_quote(description_for(entry))}"]
+    tools = entry.get("claude_tools") or entry.get("tools")
+    model = entry.get("claude_model") or entry.get("model")
+    effort = entry.get("claude_effort") or entry.get("effort")
+    if tools:
+        lines.append(f"tools: {tools}")
+    if model:
+        lines.append(f"model: {model}")
+    if effort:
+        lines.append(f"effort: {effort}")
     lines.append("---")
     lines.append(f"<!-- Generated from .agents/roles/{entry['role_file']} by scripts/agents/render.py: edit the role, never this file. -->")
     lines.append(entry["body"].rstrip())
@@ -86,7 +94,7 @@ def claude_text(entry: dict[str, str]) -> str:
 
 def codex_text(entry: dict[str, str]) -> str:
     desc = description_for(entry).replace("\\", "\\\\").replace('"', '\\"')
-    effort = entry.get("codex_effort") or entry.get("effort")
+    effort = entry.get("codex_effort") or entry.get("claude_effort") or entry.get("effort")
     lines = [
         f"# Generated from .agents/roles/{entry['role_file']} by scripts/agents/render.py: edit the role, never this file.",
         f'name = "{entry["name"]}"',
@@ -101,11 +109,11 @@ def codex_text(entry: dict[str, str]) -> str:
 
 
 def antigravity_text(entry: dict[str, str]) -> str:
-    desc = description_for(entry).replace('"', '\\"')
     tools = entry.get("antigravity_tools", "read_file, write_file, run_command, send_message")
-    lines = ["---", f"name: {entry['name']}", f'description: "{desc}"']
-    if entry.get("antigravity"):
-        lines.append(f"model: {entry['antigravity']}")
+    lines = ["---", f"name: {entry['name']}", f"description: {yaml_quote(description_for(entry))}"]
+    model = entry.get("antigravity_model") or entry.get("antigravity")
+    if model:
+        lines.append(f"model: {model}")
     lines.append(f"tools: [{tools}]")
     lines.append("---")
     lines.append(f"<!-- Generated from .agents/roles/{entry['role_file']} by scripts/agents/render.py: edit the role, never this file. -->")

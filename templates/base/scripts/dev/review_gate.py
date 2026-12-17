@@ -44,7 +44,7 @@ def main() -> int:
         if (review.get("author") or {}).get("login") == author:
             latest = review
     if latest is None:
-        return fail(f"#{args.pr} has no review by its author; run {review_tier.AGENTS.get(need, 'reviewer')} (needs {need})")
+        return fail(f"#{args.pr} has no review by its author; run {review_tier.AGENTS.get(need, 'reviewer-standard')} (needs {need})")
     parsed = review_tier.parse_verdict(latest.get("body") or "")
     if parsed is None:
         return fail(f"#{args.pr}: latest review has no valid verdict first line; needs {need} ({review_tier.AGENTS.get(need, '')})")
