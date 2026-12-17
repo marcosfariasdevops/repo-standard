@@ -26,7 +26,7 @@ Hooks in `scripts/hooks/` run the equivalent fast checks on commit and push. `gi
 | Tier | Agent | Scope |
 | --- | --- | --- |
 | light | `reviewer-light` | docs, tests, templates and low-risk files |
-| standard | `reviewer` | application code and scripts |
+| standard | `reviewer-standard` | application code and scripts |
 | deep | `reviewer-deep` | security, schemas, data formats, public API, build, CI, hooks, agent and forge scripts |
 
 Paths match `.standard.toml` `[review]` arrays first; a path above the request's tier wins. Unknown paths count as standard. After a verdict names a commit, the next round reviews only the diff since that commit at the tier of what changed, at least light. `skip` is available only when a repo configures `[review] skip`; it is off by default.

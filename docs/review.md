@@ -2,10 +2,30 @@
 
 `python3 scripts/dev/review_tier.py --pr <n>` computes the tier from the changed paths and labels the PR `review:<tier>`.
 
+```mermaid
+flowchart TD
+    A["PR opened or pushed"] --> B["review_tier.py: changed paths + labels"]
+    B --> C{"Highest matching tier"}
+    C -->|light| D["reviewer-light"]
+    C -->|standard| E["reviewer-standard"]
+    C -->|deep| F["reviewer-deep"]
+    D --> G["Post verdict on current head"]
+    E --> G
+    F --> G
+    G --> H["review.yml: review_gate.py"]
+    H --> I{"Approve verdict for head?"}
+    I -->|Yes| J["review status = success"]
+    I -->|No| K["review status = failure"]
+    J --> L["finish.sh queues auto-merge"]
+    K --> M["Push fix: new head needs new verdict"]
+    M --> A
+    L --> N["GitHub merges when check + review pass"]
+```
+
 | Tier | Agent | Typical paths |
 | --- | --- | --- |
 | light | `reviewer-light` | docs, tests, templates, low-risk repository files |
-| standard | `reviewer` | application code and ordinary scripts |
+| standard | `reviewer-standard` | application code and ordinary scripts |
 | deep | `reviewer-deep` | security/auth/secrets, schema/migrations, data formats, public API/contracts, build, CI, hooks, agent and forge scripts, release/packaging, infrastructure |
 
 The highest path wins; unknown paths count as standard. Repos extend defaults with `[review] deep`, `light` and optional `skip` arrays in `.standard.toml`. `skip` is off by default.

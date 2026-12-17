@@ -59,12 +59,40 @@ class NewRepoTest(unittest.TestCase):
             ".github/workflows/ci.yml",
             ".github/workflows/review.yml",
             ".claude/agents/reviewer-light.md",
-            ".claude/agents/reviewer.md",
+            ".claude/agents/reviewer-standard.md",
             ".claude/agents/reviewer-deep.md",
-            ".codex/agents/reviewer.toml",
-            ".agents/agents/reviewer.md",
+            ".codex/agents/reviewer-standard.toml",
+            ".agents/agents/reviewer-standard.md",
         ]:
             self.assertTrue((self.repo / rel).is_file(), rel)
+        for old in [
+            ".claude/agents/reviewer.md",
+            ".codex/agents/reviewer.toml",
+            ".agents/agents/reviewer.md",
+            ".agents/roles/reviewer.md",
+        ]:
+            self.assertFalse((self.repo / old).exists(), old)
+
+    def test_generated_agent_yaml_is_valid(self) -> None:
+        for rel in [
+            ".claude/agents/reviewer-light.md",
+            ".claude/agents/reviewer-standard.md",
+            ".claude/agents/reviewer-deep.md",
+            ".agents/agents/reviewer-light.md",
+            ".agents/agents/reviewer-standard.md",
+            ".agents/agents/reviewer-deep.md",
+        ]:
+            lines = (self.repo / rel).read_text().splitlines()
+            self.assertEqual(lines[0], "---", rel)
+            desc = next(line for line in lines if line.startswith("description: "))
+            # JSON strings are valid YAML double-quoted scalars; verify escaping and colons are safe.
+            json.loads(desc.split(": ", 1)[1])
+        for rel in [
+            ".codex/agents/reviewer-light.toml",
+            ".codex/agents/reviewer-standard.toml",
+            ".codex/agents/reviewer-deep.toml",
+        ]:
+            tomllib.loads((self.repo / rel).read_text())
 
     def test_check_passes_then_detects_drift(self) -> None:
         self.assertEqual(run([sys.executable, str(STANDARD), "check", str(self.repo)]).returncode, 0)
@@ -96,7 +124,7 @@ class NewRepoTest(unittest.TestCase):
         self.assertIn("agent=reviewer-light", proc.stdout)
         proc = run([sys.executable, str(script), "--files", "src/app.py"], cwd=self.repo)
         self.assertIn("tier=standard", proc.stdout)
-        self.assertIn("agent=reviewer", proc.stdout)
+        self.assertIn("agent=reviewer-standard", proc.stdout)
         proc = run([sys.executable, str(script), "--files", ".github/workflows/ci.yml"], cwd=self.repo)
         self.assertIn("tier=deep", proc.stdout)
         self.assertIn("agent=reviewer-deep", proc.stdout)
@@ -117,6 +145,30 @@ class NewRepoTest(unittest.TestCase):
         # no gh/network in unit test: --help works; behavior on real PR is tested in integration
         proc = run([sys.executable, str(script), "--help"], cwd=self.repo)
         self.assertEqual(proc.returncode, 0)
+
+    def test_setup_creates_release_branch_when_api_returns_default(self) -> None:
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        log = self.tmp / "gh.log"
+        gh = fakebin / "gh"
+        gh.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "$GH_LOG"\n'
+            'case "$*" in\n'
+            '  "repo view"*) echo owner/repo ;;\n'
+            '  *"/branches/master"*) echo dev ;;\n'
+            '  *"/git/ref/heads/dev"*) echo 1111111111111111111111111111111111111111 ;;\n'
+            '  "label list"*) printf "review:light\\nreview:standard\\nreview:deep\\nbug\\nenhancement\\ndocumentation\\n" ;;\n'
+            "esac\n"
+        )
+        gh.chmod(0o755)
+        env = dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}", GH_LOG=str(log))
+        proc = run(["sh", "scripts/forge/github.sh", "setup"], cwd=self.repo, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = log.read_text()
+        self.assertIn("branches/master", calls)
+        self.assertIn("POST repos/owner/repo/git/refs -f ref=refs/heads/master", calls)
+        self.assertIn("-f default_branch=master", calls)
 
     def test_pr_policy(self) -> None:
         script = self.repo / "scripts/check/pr_policy.py"

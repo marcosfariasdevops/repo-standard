@@ -2,6 +2,22 @@
 
 `scripts/forge/github.sh` treats GitHub settings as code, derived from `.standard.toml`.
 
+```mermaid
+flowchart LR
+    A[".standard.toml"] --> B["github.sh setup"]
+    B --> C["Repository settings"]
+    B --> D["Labels"]
+    B --> E["Ruleset: dev, master, milestone/*"]
+    C --> F["GitHub"]
+    D --> F
+    E --> F
+    A --> G["github.sh audit"]
+    F --> G
+    G --> H{"Matches desired state?"}
+    H -->|Yes| I["exit 0"]
+    H -->|No| J["exit 1"]
+```
+
 ## Setup
 
 ```sh
