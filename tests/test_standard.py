@@ -129,6 +129,10 @@ class NewRepoTest(unittest.TestCase):
         self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=bad_branch).returncode, 0)
         no_tool = dict(env, PR_BODY="Closes #12")
         self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=no_tool).returncode, 0)
+        release = dict(env, PR_HEAD_REF="dev", PR_BASE_REF="master")
+        self.assertEqual(run([sys.executable, str(script)], cwd=self.repo, env=release).returncode, 0)
+        old_release = dict(env, PR_HEAD_REF="dev", PR_BASE_REF="main")
+        self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=old_release).returncode, 0)
 
 
 class HookTest(unittest.TestCase):

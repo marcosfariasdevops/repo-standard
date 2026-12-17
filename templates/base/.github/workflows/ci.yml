@@ -3,7 +3,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [dev, master, 'milestone/**']
+    branches: [{{integration_branch}}, {{release_branch}}, 'milestone/**']
 
 permissions: {}
 
