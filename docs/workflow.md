@@ -42,12 +42,12 @@ flowchart TD
     A["PR merged on GitHub"] --> B["GitHub deletes head branch"]
     B --> C["finish.sh or finish.sh --sweep"]
     C --> D["git fetch --prune origin"]
-    D --> E{"Worktree clean?"}
-    E -->|No| F["Keep worktree and branch"]
-    E -->|Yes| G{"Commits in base branch?"}
-    G -->|No| H["Keep local branch"]
-    G -->|Yes| I["Remove worktree + delete local branch"]
-    I --> J["Fast-forward local dev"]
+    D --> E{"Protected, main checkout, dirty or unmerged?"}
+    E -->|Yes| F["Keep worktree and branch"]
+    E -->|No| G["Remove worktree + delete local branch"]
+    D --> H["Fast-forward local dev"]
+    G --> I["Close linked issue"]
+    H --> I
 ```
 
 Remote branch deletion comes from GitHub's `delete_branch_on_merge` setting. `finish.sh` never runs `git push --delete`; `git fetch --prune` removes the stale remote-tracking reference. Local cleanup skips `dev`, `master` and `milestone/*` branches.
