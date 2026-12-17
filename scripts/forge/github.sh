@@ -11,7 +11,7 @@ cfg() {
 }
 integration=$(cfg integration_branch dev)
 release=$(cfg release_branch master)
-required=$(cfg required_checks | tr '\n' ' ')
+required=$(cfg required_checks "check review" | tr '\n' ' ')
 merge_method=$(cfg merge_method merge)
 auto_merge=$(cfg auto_merge true)
 delete_head_branch=$(cfg delete_head_branch true)

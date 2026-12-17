@@ -39,9 +39,13 @@ if [ -n "$body" ]; then
     text=$body
 else
     tmp=$(mktemp)
+    require_attr=$(python3 "$top/scripts/lib/config.py" get require_attribution false)
     {
         printf '## Release\n\n'
         git log --oneline "origin/$release..origin/$integration" | sed 's/^/- /'
+        if [ "$require_attr" = true ]; then
+            printf '\nGenerated with release.sh\n'
+        fi
     } > "$tmp"
     text=$tmp
 fi

@@ -9,8 +9,10 @@ import argparse
 import os
 import re
 import sys
-import tomllib
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config  # noqa: E402
 
 TYPES = "feat|fix|docs|chore|refactor|test|perf|build|ci|style|revert"
 BRANCH = re.compile(rf"^({TYPES})/([0-9]+)-[a-z0-9][a-z0-9-]*$")
@@ -32,7 +34,7 @@ def main() -> int:
     args = parser.parse_args()
     body = Path(args.body_file).read_text() if args.body_file else os.environ.get("PR_BODY", "")
     root = Path(__file__).resolve().parents[2]
-    cfg = tomllib.loads((root / ".standard.toml").read_text())
+    cfg = config.load_config(root)
     integration = cfg["integration_branch"]
     release = cfg["release_branch"]
 
