@@ -46,6 +46,6 @@ The body lists findings with `path:line`, marks them **blocking** or **nit**, an
 
 ## Formal gate
 
-`.github/workflows/review.yml` runs on `pull_request` and `pull_request_review`, checks out the base commit (so a PR cannot lower its own tier), runs `scripts/check/review_gate.py`, and publishes commit status `review` on the PR head. Branch protection requires `check` and `review`. `finish.sh` runs the same gate before queuing auto-merge. Trusted reviews from the PR author or repository collaborators (`OWNER`, `MEMBER`, `COLLABORATOR`) satisfy the gate; GitHub refuses the merge until the status exists and passes.
+`.github/workflows/review.yml` runs on `pull_request` and `pull_request_review`, checks out the base commit (so a PR cannot lower its own tier), runs `scripts/check/review_gate.py`, and publishes commit status `review` on the PR head. On an initial bootstrap PR, when the base commit has neither `review_gate.py` nor `.standard.toml`, `review.yml` falls back to checking out the PR head once so adoption PRs can still be gated and merged. Branch protection requires `check` and `review`. `finish.sh` runs the same gate before queuing auto-merge. Trusted reviews from the PR author or repository collaborators (`OWNER`, `MEMBER`, `COLLABORATOR`) satisfy the gate; GitHub refuses the merge until the status exists and passes.
 
 See [agents.md](agents.md).

@@ -7,7 +7,7 @@ case $cmd in setup | audit) ;; *) echo "usage: sh scripts/forge/github.sh setup|
 cd "$(git rev-parse --show-toplevel)"
 command -v gh >/dev/null 2>&1 || { echo "github.sh: gh is required" >&2; exit 1; }
 cfg() {
-    python3 scripts/lib/config.py get "$@"
+    python3 -B scripts/lib/config.py get "$@"
 }
 integration=$(cfg integration_branch dev)
 release=$(cfg release_branch master)
@@ -26,7 +26,7 @@ case $merge_method in
     rebase) allow_rebase=true ;;
     *) echo "github.sh: unsupported merge_method $merge_method" >&2; exit 1 ;;
 esac
-checks_json=$(python3 - <<'PY'
+checks_json=$(python3 -B - <<'PY'
 import json
 import sys
 

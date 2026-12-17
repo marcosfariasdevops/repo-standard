@@ -92,6 +92,17 @@ class NewRepoTest(unittest.TestCase):
         ]:
             self.assertFalse((self.repo / absent).exists(), absent)
 
+    def test_review_workflow_bootstrap_adoption(self) -> None:
+        text = (ROOT / "templates/base/.github/workflows/review.yml").read_text()
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", text)
+        self.assertIn(
+            "[ ! -f scripts/check/review_gate.py ] && [ ! -f scripts/dev/review_gate.py ] && [ ! -f .standard.toml ]",
+            text,
+        )
+        self.assertIn("if: steps.detect.outputs.bootstrap == 'true'", text)
+        self.assertIn("ref: ${{ github.event.pull_request.head.sha }}", text)
+        self.assertIn('python3 -B "$gate" --pr "$PR" --head "$HEAD"', text)
+
     def test_generated_agent_yaml_and_antigravity_target(self) -> None:
         for rel in [
             ".claude/agents/reviewer-light.md",
@@ -555,6 +566,189 @@ class NewRepoTest(unittest.TestCase):
         self.assertIn(f"pr merge 12 --merge --match-head-commit {head}", calls)
         self.assertNotIn("--auto", calls)
 
+    def make_finish_fixture(
+        self, auto_merge: str
+    ) -> tuple[dict[str, str], str, Path, Path, Path, Path]:
+        cfg = self.repo / ".standard.toml"
+        cfg.write_text(cfg.read_text().replace("auto_merge = true", f"auto_merge = {auto_merge}"))
+        run(["git", "config", "user.email", "t@example.com"], cwd=self.repo)
+        run(["git", "config", "user.name", "Test"], cwd=self.repo)
+        run(["git", "add", "."], cwd=self.repo)
+        commit = run(["git", "commit", "-q", "-m", "chore: init"], cwd=self.repo)
+        self.assertEqual(commit.returncode, 0, commit.stderr)
+        head = run(["git", "rev-parse", "HEAD"], cwd=self.repo).stdout.strip()
+        origin = self.tmp / "origin.git"
+        run(["git", "init", "-q", "--bare", str(origin)])
+        run(["git", "remote", "add", "origin", str(origin)], cwd=self.repo)
+        push = run(["git", "push", "-q", "origin", "dev"], cwd=self.repo)
+        self.assertEqual(push.returncode, 0, push.stderr)
+        run(["git", "fetch", "-q", "origin"], cwd=self.repo)
+
+        pr_json = self.tmp / "pr.json"
+        runs_json = self.tmp / "runs.json"
+        status_json = self.tmp / "status.json"
+        state_file = self.tmp / "state.txt"
+        log = self.tmp / "gh.log"
+        pr_json.write_text(
+            json.dumps(
+                {
+                    "number": 12,
+                    "state": "OPEN",
+                    "isDraft": False,
+                    "baseRefName": "dev",
+                    "headRefName": "feat/12-pending-direct-merge",
+                    "headRefOid": head,
+                    "mergeStateStatus": "CLEAN",
+                    "closingIssuesReferences": [],
+                    "statusCheckRollup": [],
+                    "author": {"login": "alice"},
+                    "reviews": [
+                        {
+                            "author": {"login": "bob"},
+                            "authorAssociation": "COLLABORATOR",
+                            "body": f"Verdict: approve, reviewed by M, round 1, risk low, tier light, commit {head}",
+                        }
+                    ],
+                    "labels": [],
+                }
+            )
+        )
+        status_json.write_text(json.dumps({"state": "pending", "total_count": 0, "statuses": []}))
+        state_file.write_text("OPEN\n")
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        gh = fakebin / "gh"
+        gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "open(os.environ['GH_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+            "if args[:2] == ['pr', 'view']:\n"
+            "    data = json.load(open(os.environ['PR_JSON']))\n"
+            "    data['state'] = open(os.environ['STATE_FILE']).read().strip()\n"
+            "    print(json.dumps(data))\n"
+            "elif args[:2] == ['pr', 'merge']:\n"
+            "    open(os.environ['STATE_FILE'], 'w').write('MERGED\\n')\n"
+            "elif args[:1] == ['api']:\n"
+            "    path = next(a for a in args[1:] if a.startswith('repos/'))\n"
+            "    if '/check-runs' in path:\n"
+            "        print(open(os.environ['RUNS_JSON']).read())\n"
+            "    elif path.endswith('/status'):\n"
+            "        print(open(os.environ['STATUS_JSON']).read())\n"
+            "    elif path.endswith('/files'):\n"
+            "        print('docs/guide.md')\n"
+            "    elif '/compare/' in path:\n"
+            "        print('docs/guide.md')\n"
+        )
+        gh.chmod(0o755)
+        env = clean_git_env(
+            {
+                "PATH": f"{fakebin}:{os.environ['PATH']}",
+                "GH_LOG": str(log),
+                "PR_JSON": str(pr_json),
+                "RUNS_JSON": str(runs_json),
+                "STATUS_JSON": str(status_json),
+                "STATE_FILE": str(state_file),
+            }
+        )
+        return env, head, runs_json, status_json, state_file, log
+
+    def test_finish_ignores_stale_review_gate_and_review_status_failures(self) -> None:
+        env, _head, runs_json, status_json, state_file, log = self.make_finish_fixture("false")
+        runs_json.write_text(
+            json.dumps(
+                {
+                    "check_runs": [
+                        {"id": 1, "name": "check", "status": "completed", "conclusion": "success"},
+                        {"id": 2, "name": "review-gate", "status": "completed", "conclusion": "failure"},
+                    ]
+                }
+            )
+        )
+        status_json.write_text(
+            json.dumps(
+                {
+                    "state": "failure",
+                    "total_count": 1,
+                    "statuses": [{"context": "review", "state": "failure"}],
+                }
+            )
+        )
+        state_file.write_text("OPEN\n")
+        proc = run(["sh", "scripts/dev/finish.sh", "12"], cwd=self.repo, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("finish.sh: merged #12", proc.stdout)
+        self.assertIn("pr merge 12", log.read_text())
+
+    def test_finish_still_fails_real_check_and_status_failures(self) -> None:
+        env, _head, runs_json, status_json, state_file, log = self.make_finish_fixture("false")
+        status_json.write_text(json.dumps({"state": "success", "total_count": 0, "statuses": []}))
+        runs_json.write_text(
+            json.dumps(
+                {
+                    "check_runs": [
+                        {"id": 1, "name": "check", "status": "completed", "conclusion": "failure"}
+                    ]
+                }
+            )
+        )
+        state_file.write_text("OPEN\n")
+        failed = run(["sh", "scripts/dev/finish.sh", "12"], cwd=self.repo, env=env)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("a check of #12 failed", failed.stderr)
+
+        runs_json.write_text(
+            json.dumps(
+                {
+                    "check_runs": [
+                        {"id": 1, "name": "check", "status": "completed", "conclusion": "success"}
+                    ]
+                }
+            )
+        )
+        status_json.write_text(
+            json.dumps(
+                {
+                    "state": "failure",
+                    "total_count": 1,
+                    "statuses": [{"context": "ci/external", "state": "failure"}],
+                }
+            )
+        )
+        state_file.write_text("OPEN\n")
+        failed = run(["sh", "scripts/dev/finish.sh", "12"], cwd=self.repo, env=env)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("a check of #12 failed", failed.stderr)
+        self.assertNotIn("pr merge", log.read_text())
+
+    def test_finish_wait_ignores_stale_review_gate_and_review_status_failures(self) -> None:
+        env, _head, runs_json, status_json, state_file, log = self.make_finish_fixture("true")
+        env["FINISH_INTERVAL"] = "0"
+        runs_json.write_text(
+            json.dumps(
+                {
+                    "check_runs": [
+                        {"id": 1, "name": "check", "status": "completed", "conclusion": "success"},
+                        {"id": 2, "name": "review-gate", "status": "completed", "conclusion": "failure"},
+                    ]
+                }
+            )
+        )
+        status_json.write_text(
+            json.dumps(
+                {
+                    "state": "failure",
+                    "total_count": 1,
+                    "statuses": [{"context": "review", "state": "failure"}],
+                }
+            )
+        )
+        state_file.write_text("OPEN\n")
+        proc = run(["sh", "scripts/dev/finish.sh", "12", "--wait"], cwd=self.repo, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("auto-merge queued for #12", proc.stdout)
+        self.assertIn("pr merge 12 --auto", log.read_text())
+
     def test_pr_policy_and_require_attribution(self) -> None:
         script = self.repo / "scripts/check/pr_policy.py"
         env = clean_git_env(
@@ -577,6 +771,63 @@ class NewRepoTest(unittest.TestCase):
         self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=env).returncode, 0)
         with_tool = dict(env, PR_BODY="Closes #12\n\nGenerated with Test")
         self.assertEqual(run([sys.executable, str(script)], cwd=self.repo, env=with_tool).returncode, 0)
+
+    def test_python_calls_leave_no_pycache(self) -> None:
+        check_cache = self.repo / "scripts/check/__pycache__"
+        lib_cache = self.repo / "scripts/lib/__pycache__"
+        policy_env = clean_git_env(
+            {"PR_HEAD_REF": "feat/12-add-thing", "PR_BASE_REF": "dev", "PR_BODY": "Closes #12"}
+        )
+        policy = run([sys.executable, "scripts/check/pr_policy.py"], cwd=self.repo, env=policy_env)
+        self.assertEqual(policy.returncode, 0, policy.stderr)
+        self.assertFalse(check_cache.exists())
+        self.assertFalse(lib_cache.exists())
+
+        run(["git", "config", "user.email", "t@example.com"], cwd=self.repo)
+        run(["git", "config", "user.name", "Test"], cwd=self.repo)
+        run(["git", "add", "."], cwd=self.repo)
+        commit = run(["git", "commit", "-q", "-m", "chore: init"], cwd=self.repo)
+        self.assertEqual(commit.returncode, 0, commit.stderr)
+        head = run(["git", "rev-parse", "HEAD"], cwd=self.repo).stdout.strip()
+
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        gh = fakebin / "gh"
+        gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['pr', 'view']:\n"
+            "    if '--jq' in args:\n"
+            "        print(os.environ['FAKE_HEAD'])\n"
+            "    else:\n"
+            "        print(json.dumps({'baseRefName': 'dev', 'headRefOid': os.environ['FAKE_HEAD'], 'author': {'login': 'alice'}, 'reviews': [], 'labels': []}))\n"
+            "elif args[:1] == ['api'] and args[1].endswith('/files'):\n"
+            "    print('docs/guide.md')\n"
+            "elif args[:2] == ['pr', 'review']:\n"
+            "    pass\n"
+            "else:\n"
+            "    sys.exit(1)\n"
+        )
+        gh.chmod(0o755)
+        env = clean_git_env({"PATH": f"{fakebin}:{os.environ['PATH']}", "FAKE_HEAD": head})
+
+        gate = run([sys.executable, "scripts/check/review_gate.py", "--pr", "10"], cwd=self.repo, env=env)
+        self.assertNotEqual(gate.returncode, 0)
+        self.assertFalse(check_cache.exists())
+        self.assertFalse(lib_cache.exists())
+
+        tier = run(["sh", "scripts/dev/review.sh", "--tier", "10"], cwd=self.repo, env=env)
+        self.assertEqual(tier.returncode, 0, tier.stderr)
+        self.assertFalse(check_cache.exists())
+        self.assertFalse(lib_cache.exists())
+
+        body = self.tmp / "body.md"
+        body.write_text(f"Verdict: approve, reviewed by M, round 1, risk low, tier light, commit {head}\n")
+        post = run(["sh", "scripts/dev/review.sh", "10", "--body-file", str(body)], cwd=self.repo, env=env)
+        self.assertEqual(post.returncode, 0, post.stderr)
+        self.assertFalse(check_cache.exists())
+        self.assertFalse(lib_cache.exists())
 
     def test_review_helper_and_release_helper(self) -> None:
         run(["git", "init", "-q", "-b", "dev"], cwd=self.repo)

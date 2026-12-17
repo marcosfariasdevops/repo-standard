@@ -19,9 +19,9 @@ done
 caller=$(pwd -P)
 main=$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
 cd "$main"
-integration=$(python3 scripts/lib/config.py get integration_branch dev)
-merge_method=$(python3 scripts/lib/config.py get merge_method merge)
-auto_merge=$(python3 scripts/lib/config.py get auto_merge true)
+integration=$(python3 -B scripts/lib/config.py get integration_branch dev)
+merge_method=$(python3 -B scripts/lib/config.py get merge_method merge)
+auto_merge=$(python3 -B scripts/lib/config.py get auto_merge true)
 case $merge_method in
     merge) merge_flag=--merge ;;
     squash) merge_flag=--squash ;;
@@ -91,13 +91,13 @@ checks_failed() {
     sha=$1
     runs=$(gh api "repos/{owner}/{repo}/commits/$sha/check-runs?filter=latest" 2>/dev/null || echo '{"check_runs":[]}')
     status=$(gh api "repos/{owner}/{repo}/commits/$sha/status" 2>/dev/null || echo '{"state":"pending","total_count":0,"statuses":[]}')
-    failed=$(printf '%s' "$runs" | jq -r '[.check_runs // [] | sort_by(.id) | group_by(.name) | map(last) | .[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] | length' 2>/dev/null || echo 0)
-    st=$(printf '%s' "$status" | jq -r 'if ((.total_count // (.statuses // [] | length)) > 0) then (.state // "pending") else "none" end' 2>/dev/null || echo none)
-    [ "${failed:-0}" != 0 ] || [ "$st" = failure ]
+    failed=$(printf '%s' "$runs" | jq -r '[.check_runs // [] | sort_by(.id) | group_by(.name) | map(last) | .[] | select(.name != "review-gate" and .status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] | length' 2>/dev/null || echo 0)
+    st_failed=$(printf '%s' "$status" | jq -r 'if ((.statuses // []) | length) > 0 then [.statuses[] | select(.context != "review" and (.state == "failure" or .state == "error"))] | length elif ((.total_count // 0) > 0 and (.state == "failure" or .state == "error")) then 1 else 0 end' 2>/dev/null || echo 0)
+    [ "${failed:-0}" != 0 ] || [ "${st_failed:-0}" != 0 ]
 }
 checks_pending() {
     sha=$1
-    python3 - "$sha" <<'PY'
+    python3 -B - "$sha" <<'PY'
 import json
 import subprocess
 import sys
@@ -135,7 +135,10 @@ statuses = status.get("statuses") or []
 total_count = status.get("total_count")
 if total_count is None:
     total_count = len(statuses)
-if total_count > 0 and status.get("state") == "pending":
+if statuses:
+    if any(entry.get("context") != "review" and entry.get("state") == "pending" for entry in statuses):
+        sys.exit(0)
+elif total_count > 0 and status.get("state") == "pending":
     sys.exit(0)
 required = config.load_config().get("required_checks", ["check", "review"])
 for context in required:
@@ -174,7 +177,7 @@ if [ "$state" = OPEN ]; then
         exit 1
     fi
     conflict
-    python3 scripts/check/review_gate.py --pr "$pr" --head "$head" || exit 1
+    python3 -B scripts/check/review_gate.py --pr "$pr" --head "$head" || exit 1
     if [ "$auto_merge" = true ]; then
         gh pr merge "$pr" --auto "$merge_flag" --match-head-commit "$head"
         echo "finish.sh: auto-merge queued for #$pr; GitHub merges once check and review pass"
