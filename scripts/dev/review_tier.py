@@ -21,7 +21,7 @@ import tomllib
 from pathlib import Path
 
 RANKS = {"skip": 0, "light": 1, "standard": 2, "deep": 3}
-AGENTS = {"light": "reviewer-light", "standard": "reviewer", "deep": "reviewer-deep", "skip": ""}
+AGENTS = {"light": "reviewer-light", "standard": "reviewer-standard", "deep": "reviewer-deep", "skip": ""}
 DEFAULT_DEEP = [
     ".github/workflows/*",
     ".github/actions/*",

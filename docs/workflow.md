@@ -2,6 +2,8 @@
 
 The flow is deliberately small. Agents own the implementation; scripts and GitHub enforce the shared boundaries.
 
+A complete request runs the full flow without asking for manual approval at each step: file or reuse the issue, create the branch and worktree, commit, open the pull request, run the review, and merge when the checks pass. Ask only when the request is ambiguous, destructive, or needs a decision outside its scope. When the request asks for release, include the `dev` to `master` pull request in the same run.
+
 ## Flow
 
 ```mermaid
@@ -33,7 +35,7 @@ flowchart TD
 5. CI runs `check`. Run the reviewer agent named by `python3 scripts/dev/review_tier.py --pr <n>`, post its comment review with `gh pr review <n> --comment --body-file <file>`, and apply findings in one push.
 6. Mark the PR ready, run `sh scripts/dev/finish.sh <n>`, and let GitHub auto-merge once `check` and `review` pass on the head. Run `finish.sh` again or with `--wait` to remove the worktree/branch, fast-forward `dev` and close an issue left open by a milestone merge.
 7. Never merge locally, never push directly to `dev`, `master` or a milestone branch, never force-push one of those branches. On a conflict merge the base into the branch; do not rebase a pushed branch.
-8. Merge `dev` into `master` only by pull request, only when asked.
+8. Merge `dev` into `master` only by pull request. Include it in the same run when the request asks for release; otherwise wait for that request.
 
 ## Branch and worktree cleanup
 

@@ -59,12 +59,40 @@ class NewRepoTest(unittest.TestCase):
             ".github/workflows/ci.yml",
             ".github/workflows/review.yml",
             ".claude/agents/reviewer-light.md",
-            ".claude/agents/reviewer.md",
+            ".claude/agents/reviewer-standard.md",
             ".claude/agents/reviewer-deep.md",
-            ".codex/agents/reviewer.toml",
-            ".agents/agents/reviewer.md",
+            ".codex/agents/reviewer-standard.toml",
+            ".agents/agents/reviewer-standard.md",
         ]:
             self.assertTrue((self.repo / rel).is_file(), rel)
+        for old in [
+            ".claude/agents/reviewer.md",
+            ".codex/agents/reviewer.toml",
+            ".agents/agents/reviewer.md",
+            ".agents/roles/reviewer.md",
+        ]:
+            self.assertFalse((self.repo / old).exists(), old)
+
+    def test_generated_agent_yaml_is_valid(self) -> None:
+        for rel in [
+            ".claude/agents/reviewer-light.md",
+            ".claude/agents/reviewer-standard.md",
+            ".claude/agents/reviewer-deep.md",
+            ".agents/agents/reviewer-light.md",
+            ".agents/agents/reviewer-standard.md",
+            ".agents/agents/reviewer-deep.md",
+        ]:
+            lines = (self.repo / rel).read_text().splitlines()
+            self.assertEqual(lines[0], "---", rel)
+            desc = next(line for line in lines if line.startswith("description: "))
+            # JSON strings are valid YAML double-quoted scalars; verify escaping and colons are safe.
+            json.loads(desc.split(": ", 1)[1])
+        for rel in [
+            ".codex/agents/reviewer-light.toml",
+            ".codex/agents/reviewer-standard.toml",
+            ".codex/agents/reviewer-deep.toml",
+        ]:
+            tomllib.loads((self.repo / rel).read_text())
 
     def test_check_passes_then_detects_drift(self) -> None:
         self.assertEqual(run([sys.executable, str(STANDARD), "check", str(self.repo)]).returncode, 0)
@@ -96,7 +124,7 @@ class NewRepoTest(unittest.TestCase):
         self.assertIn("agent=reviewer-light", proc.stdout)
         proc = run([sys.executable, str(script), "--files", "src/app.py"], cwd=self.repo)
         self.assertIn("tier=standard", proc.stdout)
-        self.assertIn("agent=reviewer", proc.stdout)
+        self.assertIn("agent=reviewer-standard", proc.stdout)
         proc = run([sys.executable, str(script), "--files", ".github/workflows/ci.yml"], cwd=self.repo)
         self.assertIn("tier=deep", proc.stdout)
         self.assertIn("agent=reviewer-deep", proc.stdout)
