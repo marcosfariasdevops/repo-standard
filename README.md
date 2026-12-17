@@ -12,6 +12,7 @@ Standalone standard for GitHub repositories: one workflow, formal checks, automa
 - `templates/base/`: managed files written into a repo: hooks, checks, workflow scripts, GitHub workflows/templates, role prompts and `AGENTS.md` blocks.
 - `profiles/`: stack profiles. `generic` ships no stack check; add `scripts/check/stack.sh` in the repo for its tests/lint/build.
 - `docs/workflow.md`: the flow and invariants.
+- `docs/testing.md`: local checks, hooks, CI gates and review tier scope.
 - `docs/review.md`: light, standard and deep review tiers.
 - `docs/agents.md`: universal agent files and generators.
 - `docs/forge.md`: GitHub rulesets, labels and audit.
@@ -22,7 +23,6 @@ Standalone standard for GitHub repositories: one workflow, formal checks, automa
 ```sh
 python3 /path/to/repo-standard/standard.py new ../my-project --name my-project --description "What it is"
 cd ../my-project
-git init -b dev                  # new does this when .git is absent
 # create the GitHub repo (private by default) and push dev
 gh repo create <owner>/my-project --private --source . --remote origin --push
 sh scripts/dev/setup.sh
@@ -38,6 +38,8 @@ python3 /path/to/repo-standard/standard.py check /path/to/repo
 ```
 
 `sync` updates managed files and `<!-- standard:begin ... -->` blocks, preserves text outside blocks, regenerates agent files and refreshes `.standard.lock`. `check` fails on drift, missing executable bits or stale generated agents. Files or blocks listed in `.standard.toml` `own` are left to the repository.
+
+Optional `.standard.toml` keys customize generated agents and enforcement: `agents`, `[agent_adapters.<target>.<tier>]`, `require_attribution`, `required_checks`, and `own`. See [docs/agents.md](docs/agents.md) and [.standard.toml](.standard.toml).
 
 ## Standard checks
 
@@ -58,5 +60,3 @@ python3 standard.py check .
 ```
 
 Run `standard.py sync .` after changing templates, then commit the managed files and `.standard.lock` together.
-
-Generated with Claude Code

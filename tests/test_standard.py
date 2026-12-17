@@ -158,6 +158,10 @@ class NewRepoTest(unittest.TestCase):
         self.assertIn("agent=reviewer-light", proc.stdout)
         proc = run([sys.executable, str(script), "--files", "docs/coauthor.md"], cwd=self.repo)
         self.assertIn("tier=light", proc.stdout)
+        proc = run([sys.executable, str(script), "--files", ".agent-delegate/ledger.jsonl"], cwd=self.repo)
+        self.assertIn("tier=light", proc.stdout)
+        proc = run([sys.executable, str(script), "--files", ".agent-delegate/handoffs/abc.md"], cwd=self.repo)
+        self.assertIn("tier=light", proc.stdout)
         proc = run([sys.executable, str(script), "--files", "src/auth/token.py"], cwd=self.repo)
         self.assertIn("tier=deep", proc.stdout)
         proc = run([sys.executable, str(script), "--files", "scripts/lib/config.py"], cwd=self.repo)
@@ -467,6 +471,19 @@ class HookTest(unittest.TestCase):
             check = run(["sh", "scripts/check/commits.sh", "HEAD"], cwd=repo)
             self.assertEqual(check.returncode, 0, check.stderr)
 
+            # Lowercase Co-authored-by trailer is accepted by hook and commits.sh; malformed one is rejected.
+            (repo / "z.txt").write_text("z\n")
+            run(["git", "add", "z.txt"], cwd=repo)
+            bad_lower = run(["git", "commit", "-q", "-m", "feat: add z", "-m", "Co-authored-by: bad"], cwd=repo)
+            self.assertNotEqual(bad_lower.returncode, 0)
+            good_lower = run(
+                ["git", "commit", "-q", "-m", "feat: add z", "-m", "Co-authored-by: Test Model <noreply@example.com>"],
+                cwd=repo,
+            )
+            self.assertEqual(good_lower.returncode, 0, good_lower.stderr)
+            check_lower = run(["sh", "scripts/check/commits.sh", "HEAD~1..HEAD"], cwd=repo)
+            self.assertEqual(check_lower.returncode, 0, check_lower.stderr)
+
             # require_attribution = true rejects commits missing Co-Authored-By.
             cfg = repo / ".standard.toml"
             cfg.write_text(cfg.read_text().replace("require_attribution = false", "require_attribution = true"))
@@ -548,6 +565,10 @@ class DocsTest(unittest.TestCase):
                 capture_output=True,
                 env=clean_git_env(),
             )
+            (repo / ".agent-delegate/handoffs").mkdir(parents=True)
+            (repo / ".agent-delegate/handoffs/deadbeef.md").write_text("[ignored](missing.md)\n")
+            proc_ok = run([sys.executable, str(repo / "scripts/check/docs.py")], cwd=repo)
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout)
             (repo / "docs/broken.md").write_text("[missing](nope.md)\n")
             proc = run([sys.executable, str(repo / "scripts/check/docs.py")], cwd=repo)
             self.assertNotEqual(proc.returncode, 0)

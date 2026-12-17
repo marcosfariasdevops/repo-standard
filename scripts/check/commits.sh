@@ -16,7 +16,7 @@ for sha in $(git rev-list --no-merges "$range"); do
     fi
     body=$(git log -1 --format=%B "$sha")
     if printf '%s\n' "$body" | grep -Eiq '^Co-Authored-By:' || [ "$require_attr" = true ]; then
-        if ! printf '%s\n' "$body" | grep -Eq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then
+        if ! printf '%s\n' "$body" | grep -Eiq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then
             echo "$(git log -1 --format='%h %s' "$sha") has missing or invalid Co-Authored-By trailer"
             bad=1
         fi

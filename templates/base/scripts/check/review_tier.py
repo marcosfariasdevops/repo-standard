@@ -110,6 +110,7 @@ DEFAULT_LIGHT = [
     "SECURITY.md",
     "CHANGELOG*",
     "fixtures/*",
+    ".agent-delegate/*",
 ]
 VERDICT_RE = re.compile(
     r"^Verdict:\s*(approve|request changes)\b.*?\btier\s+(skip|light|standard|deep)\b.*?\bcommit\s+([0-9a-f]{7,40})\b",
