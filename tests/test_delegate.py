@@ -404,6 +404,42 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(kept["GH_TOKEN"], "host_token")
         self.assertNotIn("GH_TOKEN", delegate.child_env({**env, "GITHUB_TOKEN": "github_token"}))
 
+    def test_redacts_gh_token_from_artifacts(self) -> None:
+        fake = self._make_fake_opencode(
+            "import json, os, sys\n"
+            "tok = os.environ.get('GH_TOKEN', '')\n"
+            "open('src/app.py', 'w').write('VALUE = 7\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 's_tok', 'part': {'text': 'leaked ' + tok}}))\n"
+            "print('err ' + tok, file=sys.stderr)\n"
+        )
+        prompt = self.tmp / "p.md"
+        prompt.write_text("Edit src.\n")
+        proc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--write",
+                "src",
+                "--no-sandbox",
+                "--json",
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"OPENCODE_BIN": str(fake), "GH_TOKEN": "gho_secret_value_123"}),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("gho_secret_value_123", proc.stdout)
+        data = json.loads(proc.stdout)
+        run_dir = self.repo / ".agent-delegate" / "runs" / data["id"]
+        for name in ("report.md", "events.jsonl", "stderr.log"):
+            text = (run_dir / name).read_text()
+            self.assertNotIn("gho_secret_value_123", text)
+            self.assertIn("***", text)
+
     def test_anti_recursion_and_protected_branches(self) -> None:
         prompt = self.tmp / "p.md"
         prompt.write_text("Task\n")
