@@ -349,6 +349,212 @@ class NewRepoTest(unittest.TestCase):
         audit = run(["sh", "scripts/forge/github.sh", "audit"], cwd=self.repo, env=env)
         self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
 
+    def test_docs_skips_inline_code_and_fenced_blocks(self) -> None:
+        (self.repo / ".astro").mkdir()
+        (self.repo / ".astro/ignored.md").write_text("[ignored](missing-astro.md)\n")
+        (self.repo / "docs/code.md").write_text(
+            "Use `[text](missing-inline.md)` and ``![alt](missing-inline-image.md)``.\n\n"
+            "``foo ```bar`` and `baz`.\n\n"
+            "```markdown\n[fenced](missing-fenced.md)\n```\n\n"
+            "~~~\n[tilde](missing-tilde.md)\n~~~\n"
+        )
+        ok = run([sys.executable, str(self.repo / "scripts/check/docs.py")], cwd=self.repo)
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        (self.repo / "docs/broken.md").write_text("``foo ```bar`` and [real](missing-real.md) and `baz`.\n")
+        broken = run([sys.executable, str(self.repo / "scripts/check/docs.py")], cwd=self.repo)
+        self.assertNotEqual(broken.returncode, 0)
+        self.assertIn("missing link target: missing-real.md", broken.stdout)
+
+    def test_lint_ignores_node_modules_python(self) -> None:
+        bad = self.repo / "node_modules/pkg/bad.py"
+        bad.parent.mkdir(parents=True)
+        bad.write_text("def broken(:\n")
+        proc = run(["sh", "scripts/check/lint.sh"], cwd=self.repo)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_github_setup_and_audit_without_rulesets(self) -> None:
+        cfg = self.repo / ".standard.toml"
+        cfg.write_text(cfg.read_text().replace("auto_merge = true", "auto_merge = false\nrulesets = false"))
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        log = self.tmp / "gh.log"
+        gh = fakebin / "gh"
+        gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "open(os.environ['GH_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+            "if args[:2] == ['repo', 'view']:\n"
+            "    print('owner/repo')\n"
+            "elif args[:2] == ['label', 'list']:\n"
+            "    for lbl in ['review:light', 'review:standard', 'review:deep', 'bug', 'enhancement', 'documentation']:\n"
+            "        print(lbl)\n"
+            "elif args[:1] == ['api']:\n"
+            "    path = next(a for a in args[1:] if a.startswith('repos/'))\n"
+            "    if '/rulesets' in path:\n"
+            "        print('unexpected rulesets call', file=sys.stderr)\n"
+            "        sys.exit(1)\n"
+            "    if path == 'repos/owner/repo' and 'PATCH' not in args:\n"
+            "        print(json.dumps({\n"
+            "            'allow_auto_merge': False,\n"
+            "            'delete_branch_on_merge': True,\n"
+            "            'allow_merge_commit': True,\n"
+            "            'allow_squash_merge': False,\n"
+            "            'allow_rebase_merge': False,\n"
+            "            'default_branch': 'master',\n"
+            "        }))\n"
+            "    elif path.endswith('/branches/master'):\n"
+            "        print('master')\n"
+            "    elif path.endswith('/git/ref/heads/dev'):\n"
+            "        print('1' * 40)\n"
+        )
+        gh.chmod(0o755)
+        env = clean_git_env({"PATH": f"{fakebin}:{os.environ['PATH']}", "GH_LOG": str(log)})
+        setup = run(["sh", "scripts/forge/github.sh", "setup"], cwd=self.repo, env=env)
+        self.assertEqual(setup.returncode, 0, setup.stdout + setup.stderr)
+        self.assertIn("skipping rulesets (rulesets = false in .standard.toml)", setup.stdout)
+        audit = run(["sh", "scripts/forge/github.sh", "audit"], cwd=self.repo, env=env)
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+        self.assertIn("skipping rulesets audit (rulesets = false in .standard.toml)", audit.stdout)
+        self.assertNotIn("/rulesets", log.read_text())
+
+    def test_github_rulesets_403_prints_hint(self) -> None:
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        gh = fakebin / "gh"
+        gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['repo', 'view']:\n"
+            "    print('owner/repo')\n"
+            "elif args[:2] == ['label', 'list']:\n"
+            "    for lbl in ['review:light', 'review:standard', 'review:deep', 'bug', 'enhancement', 'documentation']:\n"
+            "        print(lbl)\n"
+            "elif args[:1] == ['api']:\n"
+            "    path = next(a for a in args[1:] if a.startswith('repos/'))\n"
+            "    if path.endswith('/rulesets'):\n"
+            "        print('gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)', file=sys.stderr)\n"
+            "        sys.exit(1)\n"
+            "    if path == 'repos/owner/repo':\n"
+            "        print(json.dumps({\n"
+            "            'allow_auto_merge': True,\n"
+            "            'delete_branch_on_merge': True,\n"
+            "            'allow_merge_commit': True,\n"
+            "            'allow_squash_merge': False,\n"
+            "            'allow_rebase_merge': False,\n"
+            "            'default_branch': 'master',\n"
+            "        }))\n"
+        )
+        gh.chmod(0o755)
+        env = clean_git_env({"PATH": f"{fakebin}:{os.environ['PATH']}"})
+        audit = run(["sh", "scripts/forge/github.sh", "audit"], cwd=self.repo, env=env)
+        self.assertNotEqual(audit.returncode, 0)
+        self.assertIn("set rulesets = false in .standard.toml", audit.stderr)
+
+    def test_finish_respects_auto_merge_false(self) -> None:
+        cfg = self.repo / ".standard.toml"
+        cfg.write_text(cfg.read_text().replace("auto_merge = true", "auto_merge = false"))
+        run(["git", "config", "user.email", "t@example.com"], cwd=self.repo)
+        run(["git", "config", "user.name", "Test"], cwd=self.repo)
+        run(["git", "add", "."], cwd=self.repo)
+        commit = run(["git", "commit", "-q", "-m", "chore: init"], cwd=self.repo)
+        self.assertEqual(commit.returncode, 0, commit.stderr)
+        head = run(["git", "rev-parse", "HEAD"], cwd=self.repo).stdout.strip()
+        origin = self.tmp / "origin.git"
+        run(["git", "init", "-q", "--bare", str(origin)])
+        run(["git", "remote", "add", "origin", str(origin)], cwd=self.repo)
+        push = run(["git", "push", "-q", "origin", "dev"], cwd=self.repo)
+        self.assertEqual(push.returncode, 0, push.stderr)
+        run(["git", "fetch", "-q", "origin"], cwd=self.repo)
+
+        pr_json = self.tmp / "pr.json"
+        runs_json = self.tmp / "runs.json"
+        status_json = self.tmp / "status.json"
+        state_file = self.tmp / "state.txt"
+        log = self.tmp / "gh.log"
+        pr_json.write_text(
+            json.dumps(
+                {
+                    "number": 12,
+                    "state": "OPEN",
+                    "isDraft": False,
+                    "baseRefName": "dev",
+                    "headRefName": "feat/12-pending-direct-merge",
+                    "headRefOid": head,
+                    "mergeStateStatus": "CLEAN",
+                    "closingIssuesReferences": [],
+                    "statusCheckRollup": [],
+                    "author": {"login": "alice"},
+                    "reviews": [
+                        {
+                            "author": {"login": "bob"},
+                            "authorAssociation": "COLLABORATOR",
+                            "body": f"Verdict: approve, reviewed by M, round 1, risk low, tier light, commit {head}",
+                        }
+                    ],
+                    "labels": [],
+                }
+            )
+        )
+        status_json.write_text(json.dumps({"state": "pending", "total_count": 0, "statuses": []}))
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        gh = fakebin / "gh"
+        gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "open(os.environ['GH_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+            "if args[:2] == ['pr', 'view']:\n"
+            "    data = json.load(open(os.environ['PR_JSON']))\n"
+            "    data['state'] = open(os.environ['STATE_FILE']).read().strip()\n"
+            "    print(json.dumps(data))\n"
+            "elif args[:2] == ['pr', 'merge']:\n"
+            "    open(os.environ['STATE_FILE'], 'w').write('MERGED\\n')\n"
+            "elif args[:1] == ['api']:\n"
+            "    path = next(a for a in args[1:] if a.startswith('repos/'))\n"
+            "    if '/check-runs' in path:\n"
+            "        print(open(os.environ['RUNS_JSON']).read())\n"
+            "    elif path.endswith('/status'):\n"
+            "        print(open(os.environ['STATUS_JSON']).read())\n"
+            "    elif path.endswith('/files'):\n"
+            "        print('docs/guide.md')\n"
+            "    elif '/compare/' in path:\n"
+            "        print('docs/guide.md')\n"
+        )
+        gh.chmod(0o755)
+        env = clean_git_env(
+            {
+                "PATH": f"{fakebin}:{os.environ['PATH']}",
+                "GH_LOG": str(log),
+                "PR_JSON": str(pr_json),
+                "RUNS_JSON": str(runs_json),
+                "STATUS_JSON": str(status_json),
+                "STATE_FILE": str(state_file),
+            }
+        )
+
+        state_file.write_text("OPEN\n")
+        runs_json.write_text(
+            json.dumps({"check_runs": [{"id": 1, "name": "check", "status": "in_progress", "conclusion": None}]})
+        )
+        pending = run(["sh", "scripts/dev/finish.sh", "12"], cwd=self.repo, env=env)
+        self.assertNotEqual(pending.returncode, 0)
+        self.assertIn("checks still pending for #12", pending.stderr)
+        self.assertNotIn("pr merge", log.read_text())
+
+        state_file.write_text("OPEN\n")
+        runs_json.write_text(
+            json.dumps({"check_runs": [{"id": 1, "name": "check", "status": "completed", "conclusion": "success"}]})
+        )
+        merged = run(["sh", "scripts/dev/finish.sh", "12"], cwd=self.repo, env=env)
+        self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+        self.assertIn("finish.sh: merged #12", merged.stdout)
+        calls = log.read_text()
+        self.assertIn(f"pr merge 12 --merge --match-head-commit {head}", calls)
+        self.assertNotIn("--auto", calls)
+
     def test_pr_policy_and_require_attribution(self) -> None:
         script = self.repo / "scripts/check/pr_policy.py"
         env = clean_git_env(

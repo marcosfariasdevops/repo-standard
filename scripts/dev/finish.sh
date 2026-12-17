@@ -21,6 +21,7 @@ main=$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
 cd "$main"
 integration=$(python3 scripts/lib/config.py get integration_branch dev)
 merge_method=$(python3 scripts/lib/config.py get merge_method merge)
+auto_merge=$(python3 scripts/lib/config.py get auto_merge true)
 case $merge_method in
     merge) merge_flag=--merge ;;
     squash) merge_flag=--squash ;;
@@ -88,10 +89,69 @@ conflict() {
 }
 checks_failed() {
     sha=$1
-    runs=$(gh api "repos/{owner}/{repo}/commits/$sha/check-runs?filter=latest" \
-        --jq '[.check_runs | sort_by(.id) | group_by(.name) | map(last) | .[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] | length' 2>/dev/null || echo 0)
-    st=$(gh api "repos/{owner}/{repo}/commits/$sha/status" --jq .state 2>/dev/null || echo pending)
-    [ "${runs:-0}" != 0 ] || [ "$st" = failure ]
+    runs=$(gh api "repos/{owner}/{repo}/commits/$sha/check-runs?filter=latest" 2>/dev/null || echo '{"check_runs":[]}')
+    status=$(gh api "repos/{owner}/{repo}/commits/$sha/status" 2>/dev/null || echo '{"state":"pending","total_count":0,"statuses":[]}')
+    failed=$(printf '%s' "$runs" | jq -r '[.check_runs // [] | sort_by(.id) | group_by(.name) | map(last) | .[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] | length' 2>/dev/null || echo 0)
+    st=$(printf '%s' "$status" | jq -r 'if ((.total_count // (.statuses // [] | length)) > 0) then (.state // "pending") else "none" end' 2>/dev/null || echo none)
+    [ "${failed:-0}" != 0 ] || [ "$st" = failure ]
+}
+checks_pending() {
+    sha=$1
+    python3 - "$sha" <<'PY'
+import json
+import subprocess
+import sys
+
+sys.path.insert(0, "scripts/lib")
+import config  # noqa: E402
+
+sha = sys.argv[1]
+
+
+def api(path):
+    proc = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return {}
+    try:
+        return json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+runs_data = api(f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs?filter=latest")
+status = api(f"repos/{{owner}}/{{repo}}/commits/{sha}/status")
+latest = {}
+for run in runs_data.get("check_runs") or []:
+    name = run.get("name")
+    if name is None:
+        continue
+    prev = latest.get(name)
+    if prev is None or (run.get("id") or 0) >= (prev.get("id") or 0):
+        latest[name] = run
+runs = list(latest.values())
+if any(run.get("status") != "completed" for run in runs):
+    sys.exit(0)
+statuses = status.get("statuses") or []
+total_count = status.get("total_count")
+if total_count is None:
+    total_count = len(statuses)
+if total_count > 0 and status.get("state") == "pending":
+    sys.exit(0)
+required = config.load_config().get("required_checks", ["check", "review"])
+for context in required:
+    if context == "review":
+        continue
+    ok = any(
+        run.get("name") == context and run.get("status") == "completed" and run.get("conclusion") == "success"
+        for run in runs
+    ) or any(
+        entry.get("context") == context and entry.get("state") == "success"
+        for entry in statuses
+    )
+    if not ok:
+        sys.exit(0)
+sys.exit(1)
+PY
 }
 json=$(view)
 state=$(printf '%s' "$json" | jq -r .state)
@@ -115,25 +175,65 @@ if [ "$state" = OPEN ]; then
     fi
     conflict
     python3 scripts/check/review_gate.py --pr "$pr" --head "$head" || exit 1
-    gh pr merge "$pr" --auto "$merge_flag" --match-head-commit "$head"
-    echo "finish.sh: auto-merge queued for #$pr; GitHub merges once check and review pass"
-    if [ -z "$wait" ]; then
-        echo "finish.sh: run sh scripts/dev/finish.sh $pr again once merged to clean up"
-        exit 0
-    fi
-    waited=0
-    while [ "$state" = OPEN ]; do
+    if [ "$auto_merge" = true ]; then
+        gh pr merge "$pr" --auto "$merge_flag" --match-head-commit "$head"
+        echo "finish.sh: auto-merge queued for #$pr; GitHub merges once check and review pass"
+        if [ -z "$wait" ]; then
+            echo "finish.sh: run sh scripts/dev/finish.sh $pr again once merged to clean up"
+            exit 0
+        fi
+        waited=0
+        while [ "$state" = OPEN ]; do
+            if checks_failed "$head"; then
+                echo "finish.sh: a check of #$pr failed; see sh scripts/dev/ci.sh $pr" >&2
+                exit 1
+            fi
+            conflict
+            [ "$waited" -lt "$timeout" ] || { echo "finish.sh: #$pr did not merge within $timeout s" >&2; exit 1; }
+            sleep "$interval"
+            waited=$((waited + interval))
+            json=$(view)
+            state=$(printf '%s' "$json" | jq -r .state)
+        done
+    else
         if checks_failed "$head"; then
             echo "finish.sh: a check of #$pr failed; see sh scripts/dev/ci.sh $pr" >&2
             exit 1
         fi
-        conflict
-        [ "$waited" -lt "$timeout" ] || { echo "finish.sh: #$pr did not merge within $timeout s" >&2; exit 1; }
-        sleep "$interval"
-        waited=$((waited + interval))
-        json=$(view)
-        state=$(printf '%s' "$json" | jq -r .state)
-    done
+        waited=0
+        while checks_pending "$head"; do
+            if [ -z "$wait" ]; then
+                echo "finish.sh: checks still pending for #$pr; rerun with --wait or after sh scripts/dev/ci.sh $pr" >&2
+                exit 1
+            fi
+            conflict
+            [ "$waited" -lt "$timeout" ] || { echo "finish.sh: #$pr did not merge within $timeout s" >&2; exit 1; }
+            sleep "$interval"
+            waited=$((waited + interval))
+            json=$(view)
+            state=$(printf '%s' "$json" | jq -r .state)
+            [ "$state" = OPEN ] || break
+            if checks_failed "$head"; then
+                echo "finish.sh: a check of #$pr failed; see sh scripts/dev/ci.sh $pr" >&2
+                exit 1
+            fi
+        done
+        if [ "$state" = OPEN ]; then
+            gh pr merge "$pr" "$merge_flag" --match-head-commit "$head"
+            echo "finish.sh: merged #$pr"
+            json=$(view)
+            state=$(printf '%s' "$json" | jq -r .state)
+            if [ "$state" = OPEN ]; then
+                tries=0
+                while [ "$state" = OPEN ] && [ "$tries" -lt 5 ]; do
+                    sleep 1
+                    tries=$((tries + 1))
+                    json=$(view)
+                    state=$(printf '%s' "$json" | jq -r .state)
+                done
+            fi
+        fi
+    fi
 fi
 if [ "$state" != MERGED ]; then
     echo "finish.sh: #$pr is $state, not merged" >&2

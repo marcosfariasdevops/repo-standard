@@ -16,6 +16,7 @@ merge_method=$(cfg merge_method merge)
 auto_merge=$(cfg auto_merge true)
 delete_head_branch=$(cfg delete_head_branch true)
 enforce_admins=$(cfg enforce_admins true)
+rulesets=$(cfg rulesets true)
 allow_merge=false
 allow_squash=false
 allow_rebase=false
@@ -47,6 +48,17 @@ ensure_label() {
         gh label create "$name" --color "$color" --description "$desc" >/dev/null
         echo "github.sh: created label $name"
     fi
+}
+
+ruleset_fail() {
+    err=$1
+    case $err in
+        *403* | *"Upgrade to GitHub Pro"*)
+            echo "github.sh: rulesets require GitHub Pro or a public repository; set rulesets = false in .standard.toml for private GitHub Free repositories" >&2
+            ;;
+    esac
+    [ -z "$err" ] || printf '%s\n' "$err" >&2
+    exit 1
 }
 
 ruleset_payload() {
@@ -109,17 +121,22 @@ if [ "$cmd" = setup ]; then
     ensure_label bug d73a4a "Something is not working"
     ensure_label enhancement a2eeef "New feature or request"
     ensure_label documentation 0075ca "Docs improvement"
-    includes=$(printf '"refs/heads/%s", "refs/heads/%s", "refs/heads/milestone/*"' "$integration" "$release")
-    payload=$(mktemp)
-    trap 'rm -f "$payload"' EXIT
-    ruleset_payload "$includes" > "$payload"
-    id=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' | head -n 1)
-    if [ -n "$id" ]; then
-        gh api --method PUT "repos/$repo/rulesets/$id" --input "$payload" >/dev/null
-        echo "github.sh: updated ruleset repo-standard"
+    if [ "$rulesets" = false ]; then
+        echo "github.sh: skipping rulesets (rulesets = false in .standard.toml)"
     else
-        gh api --method POST "repos/$repo/rulesets" --input "$payload" >/dev/null
-        echo "github.sh: created ruleset repo-standard"
+        includes=$(printf '"refs/heads/%s", "refs/heads/%s", "refs/heads/milestone/*"' "$integration" "$release")
+        payload=$(mktemp)
+        trap 'rm -f "$payload"' EXIT
+        ruleset_payload "$includes" > "$payload"
+        out=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' 2>&1) || ruleset_fail "$out"
+        id=$(printf '%s\n' "$out" | head -n 1)
+        if [ -n "$id" ]; then
+            out=$(gh api --method PUT "repos/$repo/rulesets/$id" --input "$payload" 2>&1) || ruleset_fail "$out"
+            echo "github.sh: updated ruleset repo-standard"
+        else
+            out=$(gh api --method POST "repos/$repo/rulesets" --input "$payload" 2>&1) || ruleset_fail "$out"
+            echo "github.sh: created ruleset repo-standard"
+        fi
     fi
     echo "github.sh: GitHub settings applied for $repo"
     exit 0
@@ -144,24 +161,29 @@ got_default=$(printf '%s' "$settings" | jq -r .default_branch)
 for l in $labels; do
     gh label list --limit 100 --json name --jq '.[].name' | grep -qx "$l" || bad "missing label $l"
 done
-rules=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' | head -n 1)
-if [ -z "$rules" ]; then
-    bad "ruleset repo-standard is missing"
+if [ "$rulesets" = false ]; then
+    echo "github.sh: skipping rulesets audit (rulesets = false in .standard.toml)"
 else
-    rs=$(gh api "repos/$repo/rulesets/$rules")
-    [ "$(printf '%s' "$rs" | jq -r .enforcement)" = active ] || bad "ruleset enforcement is not active"
-    if [ "$enforce_admins" = true ]; then
-        [ "$(printf '%s' "$rs" | jq -r '.bypass_actors | length')" = 0 ] || bad "ruleset has bypass actors"
+    out=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' 2>&1) || ruleset_fail "$out"
+    rules=$(printf '%s\n' "$out" | head -n 1)
+    if [ -z "$rules" ]; then
+        bad "ruleset repo-standard is missing"
+    else
+        rs=$(gh api "repos/$repo/rulesets/$rules")
+        [ "$(printf '%s' "$rs" | jq -r .enforcement)" = active ] || bad "ruleset enforcement is not active"
+        if [ "$enforce_admins" = true ]; then
+            [ "$(printf '%s' "$rs" | jq -r '.bypass_actors | length')" = 0 ] || bad "ruleset has bypass actors"
+        fi
+        for ref in "refs/heads/$integration" "refs/heads/$release" "refs/heads/milestone/*"; do
+            printf '%s' "$rs" | jq -e --arg r "$ref" '.conditions.ref_name.include | index($r)' >/dev/null || bad "ruleset does not include $ref"
+        done
+        for ctx in $required; do
+            printf '%s' "$rs" | jq -e --arg c "$ctx" '.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == $c)' >/dev/null || bad "required check $ctx missing from ruleset"
+        done
+        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "pull_request") | .parameters.required_review_thread_resolution == true' >/dev/null || bad "ruleset does not resolve conversations"
+        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "deletion")' >/dev/null || bad "ruleset does not block deletions"
+        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "non_fast_forward")' >/dev/null || bad "ruleset does not block force-push"
     fi
-    for ref in "refs/heads/$integration" "refs/heads/$release" "refs/heads/milestone/*"; do
-        printf '%s' "$rs" | jq -e --arg r "$ref" '.conditions.ref_name.include | index($r)' >/dev/null || bad "ruleset does not include $ref"
-    done
-    for ctx in $required; do
-        printf '%s' "$rs" | jq -e --arg c "$ctx" '.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == $c)' >/dev/null || bad "required check $ctx missing from ruleset"
-    done
-    printf '%s' "$rs" | jq -e '.rules[] | select(.type == "pull_request") | .parameters.required_review_thread_resolution == true' >/dev/null || bad "ruleset does not resolve conversations"
-    printf '%s' "$rs" | jq -e '.rules[] | select(.type == "deletion")' >/dev/null || bad "ruleset does not block deletions"
-    printf '%s' "$rs" | jq -e '.rules[] | select(.type == "non_fast_forward")' >/dev/null || bad "ruleset does not block force-push"
 fi
 [ "$problems" = 0 ] || exit 1
 echo "github.sh: audit ok for $repo"
