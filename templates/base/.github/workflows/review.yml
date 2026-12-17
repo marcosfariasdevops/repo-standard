@@ -31,7 +31,9 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set +e
-          out=$(python3 scripts/dev/review_gate.py --pr "$PR" --head "$HEAD" 2>&1)
+          gate=scripts/check/review_gate.py
+          [ -f "$gate" ] || gate=scripts/dev/review_gate.py
+          out=$(python3 "$gate" --pr "$PR" --head "$HEAD" 2>&1)
           code=$?
           printf '%s\n' "$out"
           echo "code=$code" >> "$GITHUB_OUTPUT"

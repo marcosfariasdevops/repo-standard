@@ -2,7 +2,7 @@
 # Pushes the current branch and opens its draft pull request if none is open, then prints its review tier.
 # Usage: sh scripts/dev/pr.sh [--title <title>] --body-file <file>
 set -eu
-here=$(dirname "$0")
+top=$(git rev-parse --show-toplevel)
 title=
 body=
 while [ $# -gt 0 ]; do
@@ -18,7 +18,7 @@ n=$(printf '%s' "$branch" | sed -n 's|^[a-z]*/\([0-9][0-9]*\)-.*|\1|p')
 open=$(gh pr list --head "$branch" --state open --json number,url,baseRefName)
 existing=$(printf '%s' "$open" | jq -r '.[0].url // empty')
 [ -n "$existing" ] || [ -f "$body" ] || { echo "pr.sh: a new pull request needs --body-file <file>" >&2; exit 1; }
-integration=$(python3 -c 'import tomllib; print(tomllib.load(open(".standard.toml","rb"))["integration_branch"])')
+integration=$(python3 "$top/scripts/lib/config.py" get integration_branch dev)
 if [ -z "$existing" ]; then
     issue=$(gh issue view "$n" --json title,milestone)
     [ -n "$title" ] || title=$(printf '%s' "$issue" | jq -r .title)
@@ -34,7 +34,7 @@ git push -q -u origin "$branch"
 if [ -n "$existing" ]; then
     echo "$existing"
     pr_num=$(printf '%s' "$open" | jq -r '.[0].number')
-    python3 "$here/review_tier.py" --pr "$pr_num" >&2
+    python3 "$top/scripts/check/review_tier.py" --pr "$pr_num" >&2
     exit 0
 fi
 text=$(mktemp)
@@ -47,4 +47,4 @@ fi
 url=$(gh pr create --base "$base" --draft --title "$title" --body-file "$text")
 echo "$url"
 pr_num=${url##*/}
-python3 "$here/review_tier.py" --pr "$pr_num" >&2
+python3 "$top/scripts/check/review_tier.py" --pr "$pr_num" >&2
