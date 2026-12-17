@@ -43,7 +43,7 @@ python3 /path/to/repo-standard/standard.py check /path/to/repo
 
 CI requires `check` and `review` on protected branches:
 
-- `check`: Conventional Commits and `Refs #n`, PR branch/base/body policy, secret scan, docs links, shell/Python lint, generated-agent drift, `.standard.lock` and `scripts/check/stack.sh`.
+- `check`: Conventional Commits, `Refs #n` and `Co-Authored-By: <model> <noreply@vendor>` trailers, PR branch/base/body policy, secret scan, docs links, shell/Python lint, generated-agent drift, `.standard.lock` and `scripts/check/stack.sh`.
 - `review`: a verdict on the current head at the tier `review_tier.py` computes from the diff. Light, standard and deep roles come from `.agents/roles/` and are rendered for Claude Code, Codex and Antigravity.
 
 ## GitHub protection

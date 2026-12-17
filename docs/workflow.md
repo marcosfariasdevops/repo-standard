@@ -6,7 +6,7 @@ The flow is deliberately small. Agents own the implementation; scripts and GitHu
 
 1. File an issue if none exists. Small requests have one issue, one branch and one pull request.
 2. Branch `<type>/<n>-<slug>` from `dev`. Use `sh scripts/dev/start.sh <n>` (or `--new "<title>" --body-file <file>`) to create or continue the issue worktree.
-3. Commit by logical step with Conventional Commits and `Refs #n`. The commit-msg hook adds `Refs #n` from the branch.
+3. Commit by logical step with Conventional Commits, `Refs #n` and a `Co-Authored-By: <model> <noreply@vendor>` trailer like Anthropic's format, for example `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`. The commit-msg hook adds `Refs #n` from the branch and refuses a missing or malformed attribution trailer; CI checks the range. Name the model and vendor that actually wrote the commit.
 4. Push and open a draft PR with `sh scripts/dev/pr.sh --body-file <file>`. The script adds `Closes #n`, chooses `dev` or the issue's milestone branch as base, and prints the review tier. Agent-written bodies end with a line naming the generating tool.
 5. CI runs `check`. Run the reviewer agent named by `python3 scripts/dev/review_tier.py --pr <n>`, post its comment review with `gh pr review <n> --comment --body-file <file>`, and apply findings in one push.
 6. Mark the PR ready, run `sh scripts/dev/finish.sh <n>`, and let GitHub auto-merge once `check` and `review` pass on the head. Run `finish.sh` again or with `--wait` to remove the worktree/branch, fast-forward `dev` and close an issue left open by a milestone merge.

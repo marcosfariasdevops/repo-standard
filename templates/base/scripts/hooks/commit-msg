@@ -3,6 +3,18 @@
 set -eu
 root=$(git rev-parse --show-toplevel)
 sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" | sed -n '/[^[:space:]]/{p;q;}' | sh "$root/scripts/check/commit_header.sh"
+header=$(sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" | sed -n '/[^[:space:]]/{p;q;}')
+case $header in
+    'Merge '* | 'fixup! '* | 'squash! '* | 'amend! '*) ;;
+    *)
+        if ! sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" |
+            grep -Eq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then
+            echo "commit message needs a Co-Authored-By trailer naming the model and vendor, like Anthropic's format:" >&2
+            echo "  Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>" >&2
+            exit 1
+        fi
+        ;;
+esac
 issue=$(git symbolic-ref --short -q HEAD | sed -n 's|^[a-z]*/\([0-9][0-9]*\)-.*|\1|p')
 [ -n "$issue" ] || exit 0
 sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" | grep -Eq '(^|[^[:alnum:]])#[0-9]+([^[:alnum:]_]|$)' && exit 0

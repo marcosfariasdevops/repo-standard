@@ -131,20 +131,50 @@ class NewRepoTest(unittest.TestCase):
 
 
 class HookTest(unittest.TestCase):
-    def test_commit_msg_adds_refs(self) -> None:
+    def make_repo(self) -> tuple[Path, Path]:
         tmp = Path(tempfile.mkdtemp(prefix="repo-standard-hook-"))
+        repo = tmp / "r"
+        subprocess.run([sys.executable, str(STANDARD), "new", str(repo), "--name", "r"], check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "core.hooksPath", "scripts/hooks"], cwd=repo, check=True)
+        subprocess.run(["git", "checkout", "-q", "-b", "feat/7-demo"], cwd=repo, check=True)
+        return tmp, repo
+
+    def test_commit_msg_adds_refs_and_requires_attribution(self) -> None:
+        tmp, repo = self.make_repo()
         try:
-            repo = tmp / "r"
-            subprocess.run([sys.executable, str(STANDARD), "new", str(repo), "--name", "r"], check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "core.hooksPath", "scripts/hooks"], cwd=repo, check=True)
             (repo / "x.txt").write_text("x\n")
-            subprocess.run(["git", "checkout", "-q", "-b", "feat/7-demo"], cwd=repo, check=True)
             subprocess.run(["git", "add", "x.txt"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "feat: add x"], cwd=repo, check=True)
+            missing = subprocess.run(["git", "commit", "-q", "-m", "feat: add x"], cwd=repo, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Co-Authored-By", missing.stderr)
+            bad = subprocess.run(
+                ["git", "commit", "-q", "-m", "feat: add x", "-m", "Co-Authored-By: no-reply <bad>"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            good = subprocess.run(
+                ["git", "commit", "-q", "-m", "feat: add x", "-m", "Co-Authored-By: Test Model <noreply@example.com>"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(good.returncode, 0, good.stderr)
             body = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=repo, capture_output=True, text=True, check=True).stdout
             self.assertIn("Refs #7", body)
+            self.assertIn("Co-Authored-By: Test Model <noreply@example.com>", body)
+            check = run(["sh", "scripts/check/commits.sh", "HEAD"], cwd=repo)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            # --no-verify produces a commit CI must reject
+            (repo / "y.txt").write_text("y\n")
+            subprocess.run(["git", "add", "y.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "fix: unattributed"], cwd=repo, check=True)
+            check_bad = run(["sh", "scripts/check/commits.sh", "HEAD"], cwd=repo)
+            self.assertNotEqual(check_bad.returncode, 0)
+            self.assertIn("Co-Authored-By", check_bad.stdout)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
