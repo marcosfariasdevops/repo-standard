@@ -6,8 +6,8 @@ How a run reaches an engine, how tiers map to models, and how each unit is held 
 
 | Engine | Invocation | Sandbox | Models & notes |
 | --- | --- | --- | --- |
-| `opencode` (default) | `opencode run --standalone --auto --format json` | `bwrap` (read-only `/`, writable `--write` + build outputs, `.git` read-only, masked reads) | Uses free models by default (`--show-models`); non-free or metered models require a flat routing profile or `--allow-paid`. |
-| `codex` | `codex exec --json` | `permissions.delegate.filesystem` profile (or `workspace-write` / `read-only`) | Takes `model` and `effort` (`low`, `medium`, `high`, `xhigh`, `max`). Supports `run_check` MCP tool and `--output-schema`. |
+| `opencode` (default) | `opencode run --standalone --auto --format json` | `bwrap` (read-only `/`, `$HOME` masked via `--tmpfs` exposing only OpenCode dirs/binary and the worktree, writable `--write` + build outputs, `.git` read-only, masked reads; network stays open for API access) | Uses free models by default (`--show-models`); non-free or metered models require a flat routing profile or `--allow-paid`. |
+| `codex` | `codex exec --json` | `permissions.delegate.filesystem` + `permissions.delegate.network.enabled=false` profile (or `workspace-write` / `read-only`) | Takes `model` and `effort` (`low`, `medium`, `high`, `xhigh`, `max`). Supports `run_check` MCP tool and `--output-schema`. |
 | `claude` | `claude -p --output-format stream-json` | `--settings` sandbox (`failIfUnavailable: true`, `allowUnsandboxedCommands: false`, `Edit`/`Read` rules, `WebFetch`/`WebSearch`/`git commit`/`git push` denied) | Takes `model` and `effort`. Supports `run_check` MCP tool, `--allow-domain`, `--permission-mode`, and `--max-budget-usd`. |
 
 ## Built-in tier defaults
