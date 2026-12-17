@@ -28,12 +28,10 @@ jobs:
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           if [ "$EVENT_NAME" = pull_request ]; then
-            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
-            git -c "http.extraHeader=AUTHORIZATION: basic $auth" fetch -q origin "$PR_BASE_REF"
+            git fetch -q origin "$PR_BASE_REF"
             sh scripts/check/commits.sh "origin/$PR_BASE_REF..HEAD"
             sh scripts/check/secrets.sh "origin/$PR_BASE_REF..HEAD"
             python3 scripts/check/pr_policy.py
