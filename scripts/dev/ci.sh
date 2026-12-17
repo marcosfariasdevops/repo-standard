@@ -9,9 +9,9 @@ if [ "${1:-}" = --full-log ]; then full_log=1; shift; fi
 pr=${1:-}
 [ -n "$pr" ] || pr=$(gh pr view --json number | jq -r .number)
 read_head() { gh pr view "$pr" --json headRefOid --jq .headRefOid; }
-head=$(read_head)
 said=
 while :; do
+    head=$(read_head)
     runs=$(gh api "repos/{owner}/{repo}/commits/$head/check-runs?filter=latest" 2>/dev/null || echo '{"check_runs":[]}')
     status=$(gh api "repos/{owner}/{repo}/commits/$head/status" 2>/dev/null || echo '{"state":"pending","statuses":[]}')
     total=$(printf '%s' "$runs" | jq '.check_runs | length')
