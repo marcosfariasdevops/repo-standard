@@ -1,0 +1,51 @@
+name: review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Evaluate review
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set +e
+          out=$(python3 scripts/dev/review_gate.py --pr "$PR" --head "$HEAD" 2>&1)
+          code=$?
+          printf '%s\n' "$out"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "line=$(printf '%s' "$out" | head -n 1)" >> "$GITHUB_OUTPUT"
+      - name: Publish review status
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          CODE: ${{ steps.gate.outputs.code }}
+          LINE: ${{ steps.gate.outputs.line }}
+        run: |
+          if [ "$CODE" = 0 ]; then state=success; else state=failure; fi
+          desc=$(printf '%s' "${LINE:-review gate did not run}" | cut -c1-140)
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD" \
+            -f state="$state" -f context="review" -f description="$desc" >/dev/null
+          [ "$CODE" = 0 ]

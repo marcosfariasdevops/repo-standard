@@ -1,3 +1,62 @@
 # repo-standard
 
-Unified GitHub workflow standard: scripts, review tiers and forge configuration.
+Standalone standard for GitHub repositories: one workflow, formal checks, automatic review tiers and GitHub configuration as code. It has no dependency on `claude-dev-skills` or any other repository. It works with any coding agent and with plain `git`/`gh`.
+
+- `AGENTS.md` is the portable rule file. `CLAUDE.md` imports it for Claude Code. Codex, Antigravity and other agents use `AGENTS.md` and the generated role files.
+- `standard.py` creates, syncs and checks repositories. A repo consumes the standard through managed files and blocks, not by importing this project.
+- Every adopted repo gets git hooks, CI checks, a required `review` status, scripts for issues/worktrees/PRs/merge/cleanup, and a forge setup/audit script for GitHub.
+
+## Contents
+
+- `standard.py`: CLI (`new`, `sync`, `check`, `profiles`).
+- `templates/base/`: managed files written into a repo: hooks, checks, workflow scripts, GitHub workflows/templates, role prompts and `AGENTS.md` blocks.
+- `profiles/`: stack profiles. `generic` ships no stack check; add `scripts/check/stack.sh` in the repo for its tests/lint/build.
+- `docs/workflow.md`: the flow and invariants.
+- `docs/review.md`: light, standard and deep review tiers.
+- `docs/agents.md`: universal agent files and generators.
+- `docs/forge.md`: GitHub rulesets, labels and audit.
+- `docs/adr/`: decisions behind the standard.
+
+## New repository
+
+```sh
+python3 /path/to/repo-standard/standard.py new ../my-project --name my-project --description "What it is"
+cd ../my-project
+git init -b dev                  # new does this when .git is absent
+# create the GitHub repo (private by default) and push dev
+gh repo create <owner>/my-project --private --source . --remote origin --push
+sh scripts/dev/setup.sh
+sh scripts/forge/github.sh setup
+sh scripts/forge/github.sh audit
+```
+
+`new` refuses a non-empty directory, writes `.standard.toml`, copies and renders managed files, writes `.standard.lock`, generates agent files and initializes git on the integration branch when needed. An existing repo adds a `.standard.toml` (copy the shape from `standard.py` or from a new scratch repo) and runs:
+
+```sh
+python3 /path/to/repo-standard/standard.py sync /path/to/repo
+python3 /path/to/repo-standard/standard.py check /path/to/repo
+```
+
+`sync` updates managed files and `<!-- standard:begin ... -->` blocks, preserves text outside blocks, regenerates agent files and refreshes `.standard.lock`. `check` fails on drift, missing executable bits or stale generated agents. Files or blocks listed in `.standard.toml` `own` are left to the repository.
+
+## Standard checks
+
+CI requires `check` and `review` on protected branches:
+
+- `check`: Conventional Commits and `Refs #n`, PR branch/base/body policy, secret scan, docs links, shell/Python lint, generated-agent drift, `.standard.lock` and `scripts/check/stack.sh`.
+- `review`: a verdict on the current head at the tier `review_tier.py` computes from the diff. Light, standard and deep roles come from `.agents/roles/` and are rendered for Claude Code, Codex and Antigravity.
+
+## GitHub protection
+
+`sh scripts/forge/github.sh setup` applies repo settings, labels and a ruleset for `dev`, `main` and `milestone/*`: pull requests required, no direct push, no force-push, no deletion, required `check` and `review`, resolved conversations, no bypass actors. `audit` compares GitHub with `.standard.toml` and exits non-zero on divergence. See [docs/forge.md](docs/forge.md).
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests -t tests
+python3 standard.py check .
+```
+
+Run `standard.py sync .` after changing templates, then commit the managed files and `.standard.lock` together.
+
+Generated with Claude Code

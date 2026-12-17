@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [dev, main, 'milestone/**']
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Policy and fast checks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git fetch -q origin "$PR_BASE_REF"
+            sh scripts/check/commits.sh "origin/$PR_BASE_REF..HEAD"
+            sh scripts/check/secrets.sh "origin/$PR_BASE_REF..HEAD"
+            python3 scripts/check/pr_policy.py
+          else
+            if git rev-parse -q --verify HEAD^ >/dev/null 2>&1; then
+              sh scripts/check/commits.sh HEAD^..HEAD
+              sh scripts/check/secrets.sh HEAD^..HEAD
+            fi
+          fi
+          python3 scripts/check/docs.py
+          sh scripts/check/lint.sh
+          python3 scripts/check/standard.py
+          sh scripts/check/gate.sh
