@@ -47,6 +47,7 @@ class NewRepoTest(unittest.TestCase):
         cfg = tomllib.loads((self.repo / ".standard.toml").read_text())
         self.assertEqual(cfg["forge"], "github")
         self.assertEqual(cfg["integration_branch"], "dev")
+        self.assertEqual(cfg["release_branch"], "master")
         self.assertEqual(cfg["required_checks"], ["check", "review"])
         for rel in [
             "AGENTS.md",

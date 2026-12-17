@@ -5,7 +5,7 @@ Shared instructions for every coding agent in this repository.
 <!-- standard:begin workflow -->
 ## Workflow
 
-- Forge: GitHub (`gh`). Integration branch: `dev`; release branch: `main`.
+- Forge: GitHub (`gh`). Integration branch: `dev`; release branch: `master`.
 - File an issue first if there is none. `sh scripts/dev/start.sh --new "<type>(<scope>): <title>" --body-file <file>` files it; `sh scripts/dev/start.sh <n>` makes or reuses the issue's worktree and branch `<type>/<n>-<slug>` from `dev`.
 - Work in a worktree for parallel work. Never switch branches in a checkout another agent uses.
 - A request that needs several pull requests, parallel work or independent parts uses a milestone integration branch `milestone/<m>-<slug>`. Its issues branch from it and make pull requests into it; `sh scripts/dev/milestone.sh finish <m> --body-file <file>` opens the final pull request into `dev`, and `sh scripts/dev/finish.sh` refuses it while an issue is open.
@@ -16,7 +16,7 @@ Shared instructions for every coding agent in this repository.
 - Merge only on GitHub through `sh scripts/dev/finish.sh <n>` once the pull request is ready and reviewed. It queues auto-merge; GitHub merges when `check` and `review` pass on the head. Never merge locally, never push directly to a protected branch, never force-push a protected branch. On a conflict, merge the base branch into the branch; do not rebase a pushed branch.
 - Local gates: `sh scripts/dev/setup.sh` enables the hooks (`scripts/hooks`: Conventional Commits + `Refs #n`, secret scan, pre-push fast checks). `sh scripts/dev/ci.sh [<n>]` waits for CI and prints failed steps. Hooks are convenience; the required CI checks are the gate.
 - Inspect current state with `python3 scripts/check/standard.py`; managed files and `<!-- standard:begin ... -->` blocks are changed in the standard, not here. `.standard.toml` records the repo's profile, branches and owned blocks.
-- Release: merge `dev` into `main` only by pull request, when asked. Never move `main` by direct push.
+- Release: merge `dev` into `master` only by pull request, when asked. Never move `master` by direct push.
 <!-- standard:end workflow -->
 
 <!-- standard:begin agents -->

@@ -10,8 +10,8 @@ The flow is deliberately small. Agents own the implementation; scripts and GitHu
 4. Push and open a draft PR with `sh scripts/dev/pr.sh --body-file <file>`. The script adds `Closes #n`, chooses `dev` or the issue's milestone branch as base, and prints the review tier. Agent-written bodies end with a line naming the generating tool.
 5. CI runs `check`. Run the reviewer agent named by `python3 scripts/dev/review_tier.py --pr <n>`, post its comment review with `gh pr review <n> --comment --body-file <file>`, and apply findings in one push.
 6. Mark the PR ready, run `sh scripts/dev/finish.sh <n>`, and let GitHub auto-merge once `check` and `review` pass on the head. Run `finish.sh` again or with `--wait` to remove the worktree/branch, fast-forward `dev` and close an issue left open by a milestone merge.
-7. Never merge locally, never push directly to `dev`, `main` or a milestone branch, never force-push one of those branches. On a conflict merge the base into the branch; do not rebase a pushed branch.
-8. Merge `dev` into `main` only by pull request, only when asked.
+7. Never merge locally, never push directly to `dev`, `master` or a milestone branch, never force-push one of those branches. On a conflict merge the base into the branch; do not rebase a pushed branch.
+8. Merge `dev` into `master` only by pull request, only when asked.
 
 ## Milestones
 

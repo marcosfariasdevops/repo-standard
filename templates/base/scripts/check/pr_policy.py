@@ -58,8 +58,6 @@ def main() -> int:
         pass
     elif head == integration and base == release:
         pass
-    elif head == "dev" and base == "main":
-        pass
     else:
         return fail(f"branch {head!r} does not follow <type>/<n>-<slug> or milestone/<m>-<slug>")
     last = next((line.strip() for line in reversed(body.splitlines()) if line.strip()), "")
