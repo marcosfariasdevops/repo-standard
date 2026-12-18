@@ -629,7 +629,7 @@ def run_check(cwd: str, command: str) -> tuple[bool, str]:
     return proc.returncode == 0, proc.stdout
 
 
-def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
+def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, mask_file: str | None = None):
     """Return (build_fn, build_review_fn, parse_fn) or an int exit code on missing binary."""
     write = not a.read_only
     plan = scoping.plan(cwd, unit_scope, read_block=not a.no_read_block) if unit_scope else None
@@ -659,6 +659,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
                 sandbox=not a.no_sandbox,
                 bwrap=bwrap or "bwrap",
                 session=thread,
+                mask_file=mask_file,
             )
 
         def build_review(model_spec, message):
@@ -670,6 +671,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
                 write=False,
                 sandbox=not a.no_sandbox,
                 bwrap=bwrap or "bwrap",
+                mask_file=mask_file,
             )
 
         return build, build_review, engines.parse_opencode_events
@@ -746,6 +748,31 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
 
 
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
+    mask_file = engines.make_mask_file() if a.engine == "opencode" and not a.no_sandbox else None
+    try:
+        return _execute(
+            a,
+            spec,
+            prompt,
+            cwd,
+            ledger_root,
+            unit_scope,
+            check,
+            replay_of=replay_of,
+            session=session,
+            mask_file=mask_file,
+        )
+    finally:
+        if mask_file is not None:
+            try:
+                os.unlink(mask_file)
+            except FileNotFoundError:
+                pass
+
+
+def _execute(
+    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None
+) -> int:
     write = not a.read_only
     explore = getattr(a, "explore", False)
     if explore:
@@ -759,7 +786,7 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
     else:
         check_billing(spec, a.allow_paid)
 
-    built = engine_builders(a, cwd, unit_scope, check, explore)
+    built = engine_builders(a, cwd, unit_scope, check, explore, mask_file=mask_file)
     if isinstance(built, int):
         return built
     build, build_review, parse = built
@@ -779,6 +806,9 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
         return 0
     sandboxed = not a.no_sandbox if a.engine == "opencode" else True
     engine_env = child_env(allow_gh=allow_gh, sandboxed=sandboxed)
+    if a.engine == "opencode" and unit_scope is not None:
+        engine_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        engine_env["OPENCODE_CONFIG_CONTENT"] = '{"mcp":{}}'
     secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
     if ledger_root is None or a.no_ledger:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
@@ -1400,6 +1430,16 @@ def job_command(a, raw: list[str]) -> int:
     return state.get("exit") or (0 if state["status"] == "done" else 1)
 
 
+def validate_cwd(cwd: str, home: str | None = None) -> None:
+    """Refuse working in / or $HOME, where a broad sandbox has its widest blast radius."""
+    resolved = os.path.realpath(cwd)
+    home_real = os.path.realpath(home or os.path.expanduser("~"))
+    if resolved == os.sep:
+        raise ValueError(f"--cwd must not be {os.sep}; choose a repository worktree")
+    if resolved == home_real:
+        raise ValueError(f"--cwd must not be $HOME ({home_real}); choose a repository worktree")
+
+
 def main(argv=None, unit_id: str | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("tier", nargs="?", choices=TIER_NAMES)
@@ -1560,6 +1600,12 @@ def main(argv=None, unit_id: str | None = None) -> int:
     a = p.parse_args(argv)
     a.unit_id = unit_id
     raw = list(argv if argv is not None else sys.argv[1:])
+
+    try:
+        validate_cwd(a.cwd)
+    except ValueError as e:
+        print(f"{NAME}: {e}", file=sys.stderr)
+        return 2
 
     if a.co_author is not None and not CO_AUTHOR_RE.match(a.co_author.strip()):
         print(f"{NAME}: --co-author must be 'Name <email@domain>', got {a.co_author!r}", file=sys.stderr)
