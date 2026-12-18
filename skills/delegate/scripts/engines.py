@@ -51,7 +51,8 @@ FREE_EXTRA = {"opencode/big-pickle"}
 
 
 def is_free(model: str) -> bool:
-    return model.endswith("-free") or model in FREE_EXTRA
+    base = model.split("#", 1)[0]
+    return base.endswith("-free") or base in FREE_EXTRA
 
 
 def free_models(opencode: str = "opencode") -> list[str]:
@@ -285,7 +286,10 @@ def opencode_command(
     mask_file: str | None = None,
 ) -> list[str]:
     """OpenCode run argv, wrapped in bubblewrap unless --no-sandbox."""
-    cmd = [opencode, "run", "--standalone", "--auto", "--format", "json", "--archived", "-m", spec["model"]]
+    model = spec["model"]
+    if spec.get("effort"):
+        model = f"{model.split('#', 1)[0]}#{spec['effort']}"
+    cmd = [opencode, "run", "--standalone", "--auto", "--format", "json", "--archived", "-m", model]
     cmd += (["-s", session] if session else []) + [prompt]
     if not sandbox:
         return cmd
