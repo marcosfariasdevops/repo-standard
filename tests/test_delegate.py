@@ -1058,6 +1058,95 @@ class ScopeValidationTest(unittest.TestCase):
         errors = self.write_scopes('[scope.app]\nwrite = ["src"]\nread = ["docs"]\n')
         self.assertEqual(errors, [])
 
+    def _summary_entry(self, scope, guard):
+        return {
+            "id": "run-1",
+            "harness": "opencode",
+            "model": "model",
+            "tier": "easy",
+            "result": {"secs": 1, "input_tokens": 10, "cached_tokens": 0, "output_tokens": 5},
+            "status": "scope_breach" if guard else "passed",
+            "attempts": 1,
+            "scope": scope,
+            "guard": guard,
+        }
+
+    def test_suggest_adjustment_unnamed_empty_named_and_no_mutation(self) -> None:
+        unnamed = scoping.suggest_adjustment(
+            scoping.Scope(write=["src"]),
+            ["other.txt", "./other.txt", "docs/guide.md", ""],
+        )
+        self.assertEqual(
+            unnamed["flags"],
+            ["--write docs/guide.md", "--write other.txt", "--write src"],
+        )
+        self.assertIsNone(unnamed["toml"])
+
+        empty = scoping.suggest_adjustment(scoping.Scope(write=["src"], name="app"), ["", "./"])
+        self.assertEqual(empty, {"flags": [], "toml": None})
+
+        self.scopes.write_text('[scope.app]\nwrite = ["src"]\nread = ["docs"]\n')
+        before = self.scopes.read_text()
+        named = scoping.suggest_adjustment(
+            {"name": "app", "write": ["src", "./src/"], "read": ["docs"]},
+            ["other.txt", "src", "docs/guide.md"],
+        )
+        self.assertEqual(
+            named["flags"],
+            ["--write docs/guide.md", "--write other.txt", "--write src"],
+        )
+        self.assertEqual(
+            named["toml"],
+            '[scope.app]\nwrite = ["docs/guide.md", "other.txt", "src"]',
+        )
+        self.assertEqual(self.scopes.read_text(), before)
+
+    def test_summary_scope_breach_suggests_read_only_adjustment(self) -> None:
+        self.scopes.write_text('[scope.app]\nwrite = ["src"]\nread = ["docs"]\n')
+        before = self.scopes.read_text()
+        inline = delegate.summary(
+            self._summary_entry({"name": None, "write": ["src"], "read": []}, ["other.txt"]),
+            "",
+            "done",
+            ".agent-delegate/runs/run-1",
+        )
+        self.assertIn("guard: outside the scope: other.txt", inline)
+        self.assertIn("suggest (inspect diff first; .agent-scopes.toml is not modified):", inline)
+        self.assertIn("flags: --write other.txt --write src", inline)
+        self.assertNotIn("[scope.", inline)
+
+        named = delegate.summary(
+            self._summary_entry({"name": "app", "write": ["src"], "read": ["docs"]}, ["other.txt"]),
+            "",
+            "done",
+            ".agent-delegate/runs/run-1",
+        )
+        self.assertIn("suggest (inspect diff first; .agent-scopes.toml is not modified):", named)
+        self.assertIn("flags: --write other.txt --write src", named)
+        self.assertIn("[scope.app]\n    write = [\"other.txt\", \"src\"]", named)
+        self.assertEqual(self.scopes.read_text(), before)
+
+        clean = delegate.summary(
+            self._summary_entry({"name": "app", "write": ["src"], "read": []}, []),
+            "",
+            "done",
+            ".agent-delegate/runs/run-1",
+        )
+        self.assertEqual(
+            clean,
+            "status: passed after 1 attempt(s)\n"
+            "run: run-1  opencode model  tier easy  1s  tokens in 10 cached 0 out 5\n"
+            "guard: ok\n"
+            "changed: nothing\n"
+            "report:\n"
+            "  done\n"
+            "artifacts: .agent-delegate/runs/run-1  "
+            "(ledger.py show run-1 --diff | --log | --check | --report)",
+        )
+        self.assertNotIn("suggest", clean)
+        self.assertNotIn("--write", clean)
+        self.assertNotIn("[scope.", clean)
+
     def test_scope_and_delegate_validate_cli(self) -> None:
         scope_script = DELEGATE_SCRIPTS / "scope.py"
         delegate_script = DELEGATE_SCRIPTS / "delegate.py"

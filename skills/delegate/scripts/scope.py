@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -61,6 +63,25 @@ def clean(path: str) -> str:
     if p in (".", "") or p.startswith("../") or "/../" in "/" + p + "/":
         return ""
     return p
+
+
+def suggest_adjustment(scope, breach_paths) -> dict:
+    """Read-only suggestion for widening a scope: shell flags and, when named, TOML.
+
+    Never reads or writes .agent-scopes.toml; the caller must inspect the diff first.
+    """
+    data = scope.as_dict() if isinstance(scope, Scope) else dict(scope or {})
+    breaches = sorted({clean(p) for p in breach_paths or () if clean(p)})
+    if not breaches:
+        return {"flags": [], "toml": None}
+    write = sorted({clean(p) for p in data.get("write") or () if clean(p)} | set(breaches))
+    flags = [f"--write {shlex.quote(p)}" for p in write]
+    name = data.get("name")
+    toml = None
+    if name:
+        values = ", ".join(json.dumps(p) for p in write)
+        toml = f"[scope.{name}]\nwrite = [{values}]"
+    return {"flags": flags, "toml": toml}
 
 
 def repo_root(cwd: str) -> str:

@@ -376,7 +376,16 @@ def summary(entry: dict, patch: str, text: str, run_path: str, full: bool = Fals
         verdict = {True: "pass", False: "fail", None: "not run"}[entry.get("check_passed")]
         out.append(f"check: {verdict}  {entry['check']}")
     if entry.get("scope"):
-        out.append("guard: " + ("ok" if not entry.get("guard") else "outside the scope: " + ", ".join(entry["guard"])))
+        breach = entry.get("guard") or []
+        out.append("guard: " + ("ok" if not breach else "outside the scope: " + ", ".join(breach)))
+        if breach:
+            suggestion = scoping.suggest_adjustment(entry["scope"], breach)
+            if suggestion["flags"]:
+                out.append("suggest (inspect diff first; .agent-scopes.toml is not modified):")
+                out.append("  flags: " + " ".join(suggestion["flags"]))
+                if suggestion["toml"]:
+                    out.append("  toml:")
+                    out += ["    " + line for line in suggestion["toml"].splitlines()]
     stat = diff_stat(patch)
     shown = ", ".join(f"{p} +{a}/-{d}" for p, a, d in stat[:files])
     out.append(
