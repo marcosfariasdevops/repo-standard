@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -391,7 +393,14 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(ctiers["easy"]["engine"], "claude")
         self.assertEqual(ctiers["easy"]["effort"], "low")
 
-    def test_child_env_injects_gh_token_from_cli(self) -> None:
+    def test_gh_token_precedence_and_child_env_opt_in(self) -> None:
+        self.assertEqual(
+            delegate.gh_token({"DELEGATE_GH_TOKEN": "d", "GH_TOKEN": "h", "GITHUB_TOKEN": "g"}),
+            "d",
+        )
+        self.assertEqual(delegate.gh_token({"GH_TOKEN": "h", "GITHUB_TOKEN": "g"}), "h")
+        self.assertEqual(delegate.gh_token({"GITHUB_TOKEN": "g"}), "g")
+
         fakebin = self.tmp / "bin"
         fakebin.mkdir()
         gh = fakebin / "gh"
@@ -399,10 +408,72 @@ class DelegateFlowTest(unittest.TestCase):
         gh.chmod(0o755)
         env = {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}", "HOME": str(self.tmp)}
         self.assertEqual(delegate.gh_token(env), "gho_test_token")
-        self.assertEqual(delegate.child_env(env)["GH_TOKEN"], "gho_test_token")
-        kept = delegate.child_env({**env, "GH_TOKEN": "host_token"})
-        self.assertEqual(kept["GH_TOKEN"], "host_token")
-        self.assertNotIn("GH_TOKEN", delegate.child_env({**env, "GITHUB_TOKEN": "github_token"}))
+
+        # Default (opt-out): no token, no gh call, stripped host token vars and sockets.
+        host = {
+            **env,
+            "GH_TOKEN": "host_gh",
+            "GITHUB_TOKEN": "host_github",
+            "DELEGATE_GH_TOKEN": "host_delegate",
+            "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/bus",
+            "DELEGATE_DEPTH": "2",
+        }
+        with mock.patch.object(delegate.subprocess, "run") as run:
+            default = delegate.child_env(host)
+        run.assert_not_called()
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "DELEGATE_GH_TOKEN", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS"):
+            self.assertNotIn(key, default)
+        with mock.patch.object(delegate.subprocess, "run") as run:
+            no_tokens = delegate.child_env({"PATH": "/usr/bin"})
+        run.assert_not_called()
+        self.assertNotIn("GH_TOKEN", no_tokens)
+        self.assertEqual(default["DELEGATE_ACTIVE"], "1")
+        self.assertEqual(default["DELEGATE_DEPTH"], "3")
+
+        # Opt-in: prefer DELEGATE_GH_TOKEN, inject only GH_TOKEN, strip sockets and raw vars.
+        opted = delegate.child_env(host, allow_gh=True)
+        self.assertEqual(opted["GH_TOKEN"], "host_delegate")
+        self.assertNotIn("DELEGATE_GH_TOKEN", opted)
+        self.assertNotIn("GITHUB_TOKEN", opted)
+        self.assertNotIn("SSH_AUTH_SOCK", opted)
+        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", opted)
+
+        # Opt-in fallbacks: GH_TOKEN, GITHUB_TOKEN, then `gh auth token`.
+        self.assertEqual(delegate.child_env({**env, "GH_TOKEN": "h"}, allow_gh=True)["GH_TOKEN"], "h")
+        github_only = delegate.child_env({**env, "GITHUB_TOKEN": "g"}, allow_gh=True)
+        self.assertEqual(github_only["GH_TOKEN"], "g")
+        self.assertNotIn("GITHUB_TOKEN", github_only)
+        self.assertEqual(delegate.child_env(env, allow_gh=True)["GH_TOKEN"], "gho_test_token")
+
+        # Sockets preserved only when unsandboxed.
+        unsandboxed = delegate.child_env(host, sandboxed=False)
+        self.assertEqual(unsandboxed["SSH_AUTH_SOCK"], "/tmp/ssh.sock")
+        self.assertEqual(unsandboxed["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/tmp/bus")
+
+    def test_child_env_warns_on_suspect_secret_vars_names_only(self) -> None:
+        env = {
+            "AWS_SECRET_ACCESS_KEY": "super_secret_aws_value",
+            "OPENAI_API_KEY": "sk-secret-openai-value",
+            "PATH": "/usr/bin",
+        }
+        messages: list[str] = []
+        result = delegate.child_env(env, warn=messages.append)
+        self.assertIn("AWS_SECRET_ACCESS_KEY", result)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("AWS_SECRET_ACCESS_KEY", messages[0])
+        self.assertIn("OPENAI_API_KEY", messages[0])
+        self.assertNotIn("super_secret_aws_value", messages[0])
+        self.assertNotIn("sk-secret-openai-value", messages[0])
+
+        with mock.patch("sys.stderr", io.StringIO()) as buf:
+            delegate.child_env(env)
+        self.assertIn("AWS_SECRET_ACCESS_KEY", buf.getvalue())
+        self.assertNotIn("super_secret_aws_value", buf.getvalue())
+
+        clean_messages: list[str] = []
+        delegate.child_env({"PATH": "/usr/bin"}, warn=clean_messages.append)
+        self.assertEqual(clean_messages, [])
 
     def test_redacts_gh_token_from_artifacts(self) -> None:
         fake = self._make_fake_opencode(
@@ -425,6 +496,7 @@ class DelegateFlowTest(unittest.TestCase):
             "--write",
             "src",
             "--no-sandbox",
+            "--allow-gh",
             "--json",
         ]
         env = clean_git_env({"OPENCODE_BIN": str(fake), "GH_TOKEN": "gho_secret_value_123"})
@@ -458,6 +530,7 @@ class DelegateFlowTest(unittest.TestCase):
                 "--write",
                 "src",
                 "--no-sandbox",
+                "--allow-gh",
                 "--no-ledger",
             ],
             cwd=self.repo,
@@ -466,6 +539,88 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(no_ledger.returncode, 0, no_ledger.stderr)
         self.assertNotIn("gho_secret_value_123", no_ledger.stdout)
         self.assertIn("***", no_ledger.stdout)
+
+    def test_claude_allow_gh_adds_github_domain_without_mutation(self) -> None:
+        spec = {"model": "claude-sonnet-5-5", "effort": "low"}
+        base = dict(engine="claude", read_only=True, dry_run=True, permission_mode="auto", max_budget_usd=None)
+        a = SimpleNamespace(**base, allow_domain=["example.com", "api.github.com"], allow_gh=True)
+        build, build_review, _ = delegate.engine_builders(a, str(self.repo), None, None, False)
+        for cmd in (build(spec, "msg"), build_review(spec, "msg")):
+            settings = json.loads(cmd[cmd.index("--settings") + 1])
+            self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], ["example.com", "api.github.com"])
+        self.assertEqual(a.allow_domain, ["example.com", "api.github.com"])
+
+        a_off = SimpleNamespace(**base, allow_domain=["example.com"], allow_gh=False)
+        build_off, _, _ = delegate.engine_builders(a_off, str(self.repo), None, None, False)
+        cmd_off = build_off(spec, "msg")
+        settings_off = json.loads(cmd_off[cmd_off.index("--settings") + 1])
+        self.assertEqual(settings_off["sandbox"]["network"]["allowedDomains"], ["example.com"])
+
+    def test_scoped_codex_allow_gh_warns_and_skips_token(self) -> None:
+        run(["git", "checkout", "-q", "-b", "feat/9-codex"], cwd=self.repo)
+        out_file = self.tmp / "codex_env.txt"
+        fake = self._make_fake_opencode(
+            "import json, os\n"
+            "vals = [os.environ.get(k, '') for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'DELEGATE_GH_TOKEN')]\n"
+            f"open({str(out_file)!r}, 'w').write('/'.join(vals))\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'thr_1'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}}))\n"
+        )
+        prompt = self.tmp / "codex.md"
+        prompt.write_text("Do nothing.\n")
+        env = clean_git_env(
+            {
+                "CODEX_BIN": str(fake),
+                "GH_TOKEN": "gho_host",
+                "GITHUB_TOKEN": "gh_github_host",
+                "DELEGATE_GH_TOKEN": "gho_delegate_host",
+                "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+            }
+        )
+        proc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--engine",
+                "codex",
+                "--write",
+                "src",
+                "--allow-gh",
+                "--no-ledger",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out_file.read_text(), "//")
+        self.assertIn("--allow-gh", proc.stderr)
+        self.assertIn("scoped codex", proc.stderr)
+        self.assertIn("GH_TOKEN", proc.stderr)
+
+    def test_unit_toml_allow_gh_forwarded(self) -> None:
+        unit_path = self.tmp / "allow.toml"
+        unit_path.write_text('id = "gh"\ntier = "easy"\nhandoff = "Use gh."\nallow_gh = true\n')
+        unit = delegate.load_unit(str(unit_path))
+        self.assertTrue(unit["allow_gh"])
+        argv = delegate.unit_argv(unit, str(unit_path), str(self.tmp / "p.md"))
+        self.assertIn("--allow-gh", argv)
+
+        unit_false = self.tmp / "no.toml"
+        unit_false.write_text('id = "nogh"\ntier = "easy"\nhandoff = "No gh."\nallow_gh = false\n')
+        argv_false = delegate.unit_argv(
+            delegate.load_unit(str(unit_false)),
+            str(unit_false),
+            str(self.tmp / "p.md"),
+        )
+        self.assertNotIn("--allow-gh", argv_false)
+
+        template = delegate.load_unit(str(ROOT / "skills/delegate/templates/unit.toml"))
+        self.assertNotIn("allow_gh", template)
 
     def test_anti_recursion_and_protected_branches(self) -> None:
         prompt = self.tmp / "p.md"
