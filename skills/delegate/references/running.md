@@ -21,7 +21,11 @@ python3 scripts/delegate.py --batch <dir or files> [--parallel N] [--submit]
 python3 scripts/delegate.py --jobs | --wait <job> | --collect <job> | --cancel <job> | --retry <job>
 python3 scripts/delegate.py --show-tiers | --show-models | --next <tier> | --trailers <id>
 python3 scripts/delegate.py --replay <id> [--setup "<cmd>"]
+python3 scripts/delegate.py --validate-scopes [--cwd <repo>]
+python3 scripts/scope.py --validate [--cwd <repo>]
 ```
+
+`--validate-scopes` and `scope.py --validate` check `.agent-scopes.toml` statically. Both are no-ops when the file is absent, exit `0` when valid, and print errors to stderr with exit `2` when invalid (bad TOML, unknown keys, wrong types, empty scopes, absolute or `..` paths, `.git`/`.agent-delegate`, missing paths, duplicates, or `read` paths covered by `write`).
 
 ## Execution loop & exit codes
 
@@ -43,4 +47,5 @@ python3 scripts/delegate.py --replay <id> [--setup "<cmd>"]
 - Create worktrees and branches with `sh scripts/dev/start.sh`.
 - Repository `commit-msg` hooks automatically add `Refs #n` from `<type>/<n>-<slug>` branches and validate `Co-Authored-By:` case-insensitively.
 - `scripts/check/docs.py` ignores `.agent-delegate/` and `scripts/check/review_tier.py` classifies `.agent-delegate/*` as `light`.
+- `scripts/check/standard.py` validates `.agent-scopes.toml` in CI and fails with exit `1` when it is invalid; run `python3 scripts/scope.py --validate` or `python3 scripts/delegate.py --validate-scopes` to check it locally.
 - Open PRs with `sh scripts/dev/pr.sh`, run formal PR review at `review_tier.py` tier, and merge with `sh scripts/dev/finish.sh`.

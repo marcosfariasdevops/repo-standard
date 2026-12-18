@@ -59,6 +59,8 @@ Before the first round, `scope.py` turns `--scope` or `--write`/`--read` into a 
 - **Guard:** the worktree is snapshotted before the run. After every round, changed paths (including untracked files and renames) outside `write` fail the run with `scope_breach` and exit `4`. `.agent-delegate/` is excluded from the guard.
 - **Git:** the worktree `.git` entry and the shared common git directory are read-only during execution. Commits happen only through `--commit` after the run.
 
+Validate `.agent-scopes.toml` before delegating with `python3 skills/delegate/scripts/scope.py --validate --cwd <repo>` or `python3 skills/delegate/scripts/delegate.py --validate-scopes --cwd <repo>`. Both are no-ops when the file is absent, exit `0` when valid, and print errors to stderr with exit `2` when invalid. Validation catches bad TOML, unknown keys, wrong types, empty scopes, absolute or `..` paths, protected paths (`.git`, `.agent-delegate`), missing paths, duplicates, and `read` paths covered by `write`. `scripts/check/standard.py` runs the same checks in CI, so invalid `.agent-scopes.toml` fails the standard check with exit `1`.
+
 ### Per-engine sandbox
 
 | Engine | Invocation | Filesystem and home | Network and git |

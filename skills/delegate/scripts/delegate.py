@@ -1485,6 +1485,7 @@ def main(argv=None, unit_id: str | None = None) -> int:
         help="pass the host GitHub token to the engine as GH_TOKEN (opt-in; off by default)",
     )
     p.add_argument("--show-models", action="store_true", help="opencode: list the free models of the account")
+    p.add_argument("--validate-scopes", action="store_true", help="validate .agent-scopes.toml and exit")
     p.add_argument("--json", action="store_true", help="print the ledger entry and the result as JSON")
     p.add_argument("--scope", metavar="NAME", help="a named scope from .agent-scopes.toml")
     p.add_argument("--write", action="append", default=[], metavar="PATH", help="a path the unit may write (repeatable)")
@@ -1606,6 +1607,12 @@ def main(argv=None, unit_id: str | None = None) -> int:
     except ValueError as e:
         print(f"{NAME}: {e}", file=sys.stderr)
         return 2
+
+    if a.validate_scopes:
+        errors = scoping.validate_scopes(os.path.abspath(a.cwd))
+        for error in errors:
+            print(error, file=sys.stderr)
+        return 2 if errors else 0
 
     if a.co_author is not None and not CO_AUTHOR_RE.match(a.co_author.strip()):
         print(f"{NAME}: --co-author must be 'Name <email@domain>', got {a.co_author!r}", file=sys.stderr)
