@@ -487,6 +487,57 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(ctiers["easy"]["engine"], "claude")
         self.assertEqual(ctiers["easy"]["effort"], "low")
 
+    def test_opencode_optional_effort_and_free_variant(self) -> None:
+        self.assertTrue(engines.is_free("opencode/deepseek-v4.1-flash-free#high"))
+        self.assertFalse(engines.is_free("opencode-go/deepseek-v4.1-flash#high"))
+
+        base = {"model": "opencode-go/deepseek-v4.1-flash", "effort": None}
+        cmd_plain = engines.opencode_command("opencode", base, "do it", str(self.repo), sandbox=False)
+        self.assertEqual(cmd_plain[cmd_plain.index("-m") + 1], "opencode-go/deepseek-v4.1-flash")
+
+        with_effort = {"model": "opencode-go/deepseek-v4.1-flash", "effort": "high"}
+        cmd_effort = engines.opencode_command("opencode", with_effort, "do it", str(self.repo), sandbox=False)
+        self.assertEqual(cmd_effort[cmd_effort.index("-m") + 1], "opencode-go/deepseek-v4.1-flash#high")
+
+        override = {"model": "opencode-go/deepseek-v4.1-flash#low", "effort": "high"}
+        cmd_override = engines.opencode_command("opencode", override, "do it", str(self.repo), sandbox=False)
+        self.assertEqual(cmd_override[cmd_override.index("-m") + 1], "opencode-go/deepseek-v4.1-flash#high")
+
+        routing = self.tmp / "opencode-effort.toml"
+        routing.write_text(
+            'active = "go"\n'
+            '[providers.opencode-go]\n'
+            'engine = "opencode"\n'
+            'billing = "flat"\n'
+            '[profiles.go]\n'
+            'easy = ["opencode-go:opencode-go/hy4-flash"]\n'
+            'medium = [{ provider = "opencode-go", model = "opencode-go/deepseek-v4.1-flash", effort = "high" }]\n'
+        )
+        _, tiers = delegate.load_routing(str(routing))
+        self.assertIsNone(tiers["easy"]["effort"])
+        self.assertEqual(tiers["medium"]["effort"], "high")
+
+        bad_routing = self.tmp / "opencode-bad-effort.toml"
+        bad_routing.write_text(
+            'active = "go"\n'
+            '[providers.opencode-go]\n'
+            'engine = "opencode"\n'
+            'billing = "flat"\n'
+            '[profiles.go]\n'
+            'medium = [{ provider = "opencode-go", model = "opencode-go/deepseek-v4.1-flash", effort = "ultra" }]\n'
+        )
+        with self.assertRaises(ValueError):
+            delegate.load_routing(str(bad_routing))
+
+        tiers_json = self.tmp / "tiers.json"
+        tiers_json.write_text(json.dumps({"medium": {"model": "opencode/deepseek-v4.1-flash-free", "effort": "high"}}))
+        loaded = delegate.load_tiers(str(tiers_json), "opencode")
+        self.assertEqual(loaded["medium"]["effort"], "high")
+
+        tiers_json.write_text(json.dumps({"medium": {"model": "opencode/deepseek-v4.1-flash-free", "effort": "ultra"}}))
+        with self.assertRaises(ValueError):
+            delegate.load_tiers(str(tiers_json), "opencode")
+
     def test_gh_token_precedence_and_child_env_opt_in(self) -> None:
         self.assertEqual(
             delegate.gh_token({"DELEGATE_GH_TOKEN": "d", "GH_TOKEN": "h", "GITHUB_TOKEN": "g"}),

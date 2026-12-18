@@ -77,8 +77,9 @@ def load_tiers(path: str | None, engine: str = engines.DEFAULT_ENGINE) -> dict:
     for name, spec in tiers.items():
         if not spec.get("model"):
             raise ValueError(f"tier {name}: no model")
-        if engine in engines.EFFORT_ENGINES and spec.get("effort") not in engines.EFFORTS:
-            raise ValueError(f"tier {name}: effort {spec.get('effort')!r} is not one of {sorted(engines.EFFORTS)}")
+        effort = spec.get("effort")
+        if (engine in engines.EFFORT_ENGINES or effort is not None) and effort not in engines.EFFORTS:
+            raise ValueError(f"tier {name}: effort {effort!r} is not one of {sorted(engines.EFFORTS)}")
     return tiers
 
 
@@ -113,8 +114,8 @@ def route_entry(item, providers: dict, where: str) -> dict:
         raise ValueError(f"provider {provider}: billing {p.get('billing')!r} is not one of {sorted(BILLING)}")
     if engine in engines.EFFORT_ENGINES:
         effort = effort or "medium"
-        if effort not in engines.EFFORTS:
-            raise ValueError(f"{where}: effort {effort!r} is not one of {sorted(engines.EFFORTS)}")
+    if effort is not None and effort not in engines.EFFORTS:
+        raise ValueError(f"{where}: effort {effort!r} is not one of {sorted(engines.EFFORTS)}")
     co_author = co_author or p.get("co_author")
     if co_author is not None and not CO_AUTHOR_RE.match(co_author.strip()):
         raise ValueError(f"{where}: co_author must be 'Name <email@domain>', got {co_author!r}")
@@ -1601,7 +1602,7 @@ def main(argv=None, unit_id: str | None = None) -> int:
     p.add_argument("--replay", metavar="ID", help="run a ledger entry's handoff again at its base commit")
     p.add_argument("--setup", metavar="CMD", help="with --replay: prepare the fresh worktree first (e.g. npm ci)")
     p.add_argument("--model", help="override the tier's model")
-    p.add_argument("--effort", choices=sorted(engines.EFFORTS), help="codex/claude: override the tier's effort")
+    p.add_argument("--effort", choices=sorted(engines.EFFORTS), help="override the tier's effort")
     p.add_argument("--tiers", help="JSON file overriding the tier table (ignores the routing file)")
     p.add_argument("--plan", help="the routing profile to use (else $DELEGATE_PLAN, else the file's active)")
     p.add_argument("--dry-run", action="store_true", help="print the command, run nothing")
