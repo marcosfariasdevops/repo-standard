@@ -15,27 +15,19 @@ The skill stays outside `templates/base/` and is not copied into consumer reposi
 
 ```mermaid
 flowchart TD
-    A["Read AGENTS.md and CLAUDE.md"] --> B{"Need a short code summary first?"}
-    B -->|Yes| C["delegate.py --explore: read-only JSON report"]
-    B -->|No| D["start.sh: issue worktree on type/n-slug branch"]
-    C --> D
-    D --> E["Write handoff, write/read scope and --check"]
-    E --> F["delegate.py tier --prompt-file ... --cwd worktree"]
-    F --> G{"Outcome status"}
-    G -->|passed or unchecked| H["Inspect changed files or ledger.py show --diff"]
-    G -->|check_failed, no_progress, review_failed| I["Fix directly, sharpen handoff or escalate tier"]
-    G -->|scope_breach| J["Adjust scope or split the unit"]
-    G -->|engine_error or timeout| K["Inspect stderr, retry or switch profile/engine"]
-    G -->|commit not made| L["Use a unit branch or fix the git hook failure"]
-    I --> E
-    J --> E
-    K --> F
-    L --> F
-    H --> M["Optional --commit on the unit branch"]
-    M --> N["pr.sh draft PR and review_tier.py"]
-    N --> O["CI check and formal reviewer agent"]
-    O --> P["finish.sh queues auto-merge and cleans up"]
+    A["Read repo rules; optional --explore summary"] --> B["start.sh: issue worktree and branch"]
+    B --> C["Write handoff, write/read scope and --check"]
+    C --> D["delegate.py tier --prompt-file ... --cwd worktree"]
+    D --> E{"Status passed or unchecked?"}
+    E -->|No| F["Needs orchestrator: inspect status and adjust"]
+    F --> C
+    E -->|Yes| G["Inspect diff; optional --commit on unit branch"]
+    G --> H["pr.sh draft PR and review_tier.py"]
+    H --> I["CI check and formal reviewer agent"]
+    I --> J["finish.sh queues auto-merge and cleans up"]
 ```
+
+On a non-OK status, fix small issues directly, sharpen the handoff, adjust the scope or escalate one tier (`--next <tier>` or `on_fail = "next-tier"`). See the status table below for the reason and exit code.
 
 A long unit or batch uses `--submit`, then `--wait <job>` in a background shell. Multi-unit plans use `--unit` contracts or `--batch <dir> --parallel N`; units run in `depends_on` order and never share a worktree or overlapping write paths.
 
@@ -43,41 +35,20 @@ A long unit or batch uses `--submit`, then `--wait <job>` in a background shell.
 
 ```mermaid
 flowchart TD
-    A["Resolve tier, model, routing and scope plan; snapshot worktree"] --> B{"DELEGATE_DEPTH >= 1 without --allow-nested?"}
-    B -->|Yes| C["Refuse nested delegation: exit 2"]
-    B -->|No| D["Build engine command and sandbox; run round"]
-    D --> E{"Changed path outside write scope?"}
-    E -->|Yes| F["scope_breach: exit 4"]
-    E -->|No| G{"Engine result"}
-    G -->|Timeout with session id, first time| H["Resume once with wrap-up prompt"]
-    H --> D
-    G -->|Timeout again| I["timeout: exit 124"]
-    G -->|Transient error or rate limit| J["Retry with backoff or fall back to next routed model"]
-    J --> D
-    G -->|Other engine error| K["engine_error: engine exit code"]
-    G -->|Success| L{"--check set?"}
-    L -->|No| M["unchecked"]
-    L -->|Yes| N{"Check passes?"}
-    N -->|No, new failure and attempts left| O["Feed filtered failure to same session"]
-    O --> D
-    N -->|No, duplicate failure| P["no_progress: exit 5"]
-    N -->|No, attempts exhausted| Q["check_failed: exit 5"]
-    N -->|Yes| R["passed"]
-    M --> S{"Independent review enabled and diff non-empty?"}
-    R --> S
-    S -->|No| T["Save ledger entry and run artifacts"]
-    S -->|Yes, fresh read-only session| U{"Blocking findings?"}
-    U -->|No| T
-    U -->|Yes, fewer than 2 review rounds| V["Send blocking findings to implementer session"]
-    V --> D
-    U -->|Yes, no review rounds left| W["review_failed: exit 7"]
-    T --> X{"--commit with OK status and changes?"}
-    X -->|No| Y["Exit 0 or engine exit code"]
-    X -->|Yes, protected branch| Z["commit not made: exit 6"]
-    X -->|Yes, unit branch| AA["Commit changes, ledger and handoff; exit 0 or 6 on hook failure"]
+    A["Resolve engine, model, routing and scope; snapshot worktree"] --> B["Run engine round in sandbox"]
+    B --> C{"Guard: changed path outside write scope?"}
+    C -->|Yes| D["scope_breach: exit 4"]
+    C -->|No| E{"Check passes or no --check?"}
+    E -->|No, attempts left| F["Feed filtered failure to same session"]
+    F --> B
+    E -->|Yes| G{"Review blocks change?"}
+    G -->|Yes, review rounds left| H["Send blocking findings to implementer session"]
+    H --> B
+    G -->|No| I["Save ledger and artifacts"]
+    I --> J["Optional --commit"]
 ```
 
-Other exit codes: `2` for invalid flags, config or nested delegation; `3` when the engine binary or `bwrap` is missing. `scope_breach` wins over other statuses because the guard runs after every round before the check or review step. `--review auto` reviews `hard` units in a fresh read-only session; `always` and `never` override it. A timeout resumes once only when the engine reported a session id; a transient failure waits on backoff and uses a fallback model only when a routing profile provides one.
+Other exit codes: `2` for invalid flags, config or nested delegation (`DELEGATE_DEPTH >= 1` without `--allow-nested`); `3` when the engine binary or `bwrap` is missing. `scope_breach` wins over other statuses because the guard runs after every round before the check or review step. Check failures feed filtered output to the same session up to `--max-attempts` (default `3`) and stop early as `no_progress` on a duplicate failure signature; attempts exhausted end as `check_failed`, both exit `5`. A timeout resumes once when the engine reported a session id, then exits `124`; a transient failure retries with backoff and falls back to the next routed model only when a routing profile provides one, otherwise it ends as `engine_error` with the engine exit code. `--review auto` reviews `hard` units in a fresh read-only session; `always` and `never` override it, and blocking findings get up to two review rounds before `review_failed` (exit `7`). `--commit` runs only on `passed` or `unchecked` status with changes; a protected branch or rejecting hook gives exit `6`.
 
 ## Sandbox
 
