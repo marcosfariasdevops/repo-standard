@@ -6,9 +6,12 @@ the repository root. Everything tracked outside both is denied when the read blo
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
+import re
 import subprocess
+import sys
 
 try:
     import tomllib
@@ -110,6 +113,108 @@ def load_scopes(root: str) -> dict:
         if not spec.get("write") and not spec.get("read"):
             raise ValueError(f"{SCOPES_FILE}: scope {name!r} has neither write nor read")
     return scopes
+
+
+def _validate_scope_path(root: str, name: str, field: str, raw: str) -> tuple[str | None, str | None]:
+    text = raw.strip()
+    if text.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", text):
+        return None, f"{SCOPES_FILE}: scope {name!r} {field} path {raw!r} must be repository-relative"
+    if ".." in re.split(r"[\\/]", text):
+        return None, f"{SCOPES_FILE}: scope {name!r} {field} path {raw!r} must not contain '..'"
+    cleaned = clean(raw)
+    if not cleaned:
+        return None, f"{SCOPES_FILE}: scope {name!r} {field} path {raw!r} must be repository-relative and stay inside it"
+    if cleaned == ".git" or cleaned.startswith(".git/"):
+        return None, f"{SCOPES_FILE}: scope {name!r} {field} path {raw!r} targets protected path .git"
+    if cleaned == LEDGER_DIR or cleaned.startswith(LEDGER_DIR + "/"):
+        return None, f"{SCOPES_FILE}: scope {name!r} {field} path {raw!r} targets protected path {LEDGER_DIR}"
+    if not os.path.exists(os.path.join(root, cleaned)):
+        return cleaned, f"{SCOPES_FILE}: scope {name!r} {field} path {raw!r} does not exist: {cleaned}"
+    return cleaned, None
+
+
+def validate_scopes(root: str) -> list[str]:
+    """Static errors in .agent-scopes.toml; empty when valid or absent."""
+    path = os.path.join(root, SCOPES_FILE)
+    if not os.path.isfile(path):
+        return []
+    if tomllib is None:
+        return [f"{SCOPES_FILE} needs Python 3.11 or later (tomllib)"]
+    try:
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except tomllib.TOMLDecodeError as exc:
+        return [f"{SCOPES_FILE}: invalid TOML: {exc}"]
+    errors: list[str] = []
+    unknown_top = sorted(set(data) - {"scope"})
+    if unknown_top:
+        errors.append(f"{SCOPES_FILE}: unknown top-level keys {unknown_top}")
+    if "scope" in data and not isinstance(data["scope"], dict):
+        errors.append(f"{SCOPES_FILE}: 'scope' must be a table of named scopes")
+        return errors
+    scopes = data.get("scope", {})
+    for name, spec in scopes.items():
+        if not isinstance(spec, dict):
+            errors.append(f"{SCOPES_FILE}: scope {name!r} must be a table")
+            continue
+        unknown = sorted(set(spec) - {"write", "read", "check"})
+        if unknown:
+            errors.append(f"{SCOPES_FILE}: scope {name!r} has unknown keys {unknown}")
+        paths: dict[str, list[str]] = {}
+        for field in ("write", "read"):
+            valid: list[str] = []
+            if field in spec:
+                value = spec[field]
+                if not isinstance(value, list):
+                    errors.append(f"{SCOPES_FILE}: scope {name!r} {field} must be a list of paths")
+                else:
+                    for item in value:
+                        if not isinstance(item, str) or not item.strip():
+                            errors.append(
+                                f"{SCOPES_FILE}: scope {name!r} {field} entries must be non-empty strings, got {item!r}"
+                            )
+                        else:
+                            valid.append(item)
+            paths[field] = valid
+        if "check" in spec:
+            check = spec["check"]
+            if not isinstance(check, str) or not check.strip():
+                errors.append(f"{SCOPES_FILE}: scope {name!r} check must be a non-empty string")
+        if not paths["write"] and not paths["read"]:
+            errors.append(f"{SCOPES_FILE}: scope {name!r} must define at least one write or read path")
+        seen: dict[str, set[str]] = {"write": set(), "read": set()}
+        cleaned_writes: list[str] = []
+        for field in ("write", "read"):
+            for raw in paths[field]:
+                cleaned, error = _validate_scope_path(root, name, field, raw)
+                if error:
+                    errors.append(error)
+                if cleaned is None:
+                    continue
+                duplicate = cleaned in seen[field]
+                if duplicate:
+                    errors.append(f"{SCOPES_FILE}: scope {name!r} has duplicate {field} path {raw!r} ({cleaned})")
+                else:
+                    seen[field].add(cleaned)
+                if field == "write":
+                    if not duplicate:
+                        cleaned_writes.append(cleaned)
+                elif not duplicate and _inside(cleaned, cleaned_writes):
+                    errors.append(f"{SCOPES_FILE}: scope {name!r} read path {raw!r} is already covered by write")
+    return errors
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--validate", action="store_true", help="validate .agent-scopes.toml")
+    parser.add_argument("--cwd", default=".", help="repository root to validate")
+    args = parser.parse_args(argv)
+    if not args.validate:
+        parser.error("--validate is required")
+    errors = validate_scopes(os.path.abspath(args.cwd))
+    for error in errors:
+        print(error, file=sys.stderr)
+    return 2 if errors else 0
 
 
 def resolve_scope(root: str, name=None, write=(), read=()) -> Scope:
@@ -231,3 +336,7 @@ def run_changed(root: str, before=None) -> list[str]:
 def guard(root: str, scope: Scope, before=None) -> list[str]:
     """Paths the run changed outside the write scope; empty when the unit kept to it."""
     return [p for p in run_changed(root, before) if not (scope.write and _inside(p, scope.write))]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

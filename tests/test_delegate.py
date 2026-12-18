@@ -977,6 +977,113 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertTrue(delegate.clash(units["a"], units["b"]))  # same tree
 
 
+class ScopeValidationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="delegate-scopes-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        (self.repo / "src").mkdir()
+        (self.repo / "src/app.py").write_text("x = 1\n")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/guide.md").write_text("# Guide\n")
+        self.scopes = self.repo / ".agent-scopes.toml"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_scopes(self, text: str) -> list[str]:
+        self.scopes.write_text(text)
+        return scoping.validate_scopes(str(self.repo))
+
+    def test_validate_scopes_absent_and_valid(self) -> None:
+        self.assertEqual(scoping.validate_scopes(str(self.repo)), [])
+        errors = self.write_scopes(
+            '[scope.app]\nwrite = ["src"]\nread = ["docs"]\ncheck = "echo ok"\n'
+        )
+        self.assertEqual(errors, [])
+
+    def test_validate_scopes_syntax_keys_types_and_empty_scope(self) -> None:
+        errors = self.write_scopes("[scope.app\nwrite = [")
+        self.assertTrue(any("invalid TOML" in e for e in errors), errors)
+
+        errors = self.write_scopes('extra = "x"\n[scope.app]\nwrite = ["src"]\n')
+        self.assertTrue(any("unknown top-level keys" in e for e in errors), errors)
+
+        errors = self.write_scopes('scope = "nope"\n')
+        self.assertTrue(any("must be a table of named scopes" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope]\napp = "src"\n')
+        self.assertTrue(any("must be a table" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src"]\nfoo = 1\n')
+        self.assertTrue(any("unknown keys" in e for e in errors), errors)
+
+        for text, needle in [
+            ('[scope.app]\nwrite = "src"\n', "write must be a list"),
+            ('[scope.app]\nwrite = [123]\n', "non-empty strings"),
+            ('[scope.app]\nwrite = [""]\n', "non-empty strings"),
+            ('[scope.app]\nwrite = ["src"]\nread = [true]\n', "non-empty strings"),
+            ('[scope.app]\nwrite = ["src"]\ncheck = ["cmd"]\n', "check must be a non-empty string"),
+            ('[scope.app]\nwrite = ["src"]\ncheck = ""\n', "check must be a non-empty string"),
+            ('[scope.app]\ncheck = "echo ok"\n', "at least one write or read"),
+            ('[scope.app]\nwrite = []\n', "at least one write or read"),
+        ]:
+            errors = self.write_scopes(text)
+            self.assertTrue(any(needle in e for e in errors), (text, errors))
+
+    def test_validate_scopes_rejects_bad_paths_and_overlaps(self) -> None:
+        for path in ("/etc/passwd", r"\etc\passwd", "C:/tmp/file"):
+            errors = self.write_scopes(f"[scope.app]\nwrite = ['{path}']\n")
+            self.assertTrue(any("must be repository-relative" in e for e in errors), (path, errors))
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src/../docs"]\n')
+        self.assertTrue(any("must not contain '..'" in e for e in errors), errors)
+
+        for path in (".git", ".git/config", ".agent-delegate", ".agent-delegate/ledger.jsonl"):
+            errors = self.write_scopes(f'[scope.app]\nwrite = ["{path}"]\n')
+            self.assertTrue(any("targets protected path" in e for e in errors), (path, errors))
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["missing-path"]\n')
+        self.assertTrue(any("does not exist" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src", "./src/"]\n')
+        self.assertTrue(any("duplicate write path" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nread = ["docs", "docs/**"]\n')
+        self.assertTrue(any("duplicate read path" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src"]\nread = ["src/app.py"]\n')
+        self.assertTrue(any("already covered by write" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src"]\nread = ["docs"]\n')
+        self.assertEqual(errors, [])
+
+    def test_scope_and_delegate_validate_cli(self) -> None:
+        scope_script = DELEGATE_SCRIPTS / "scope.py"
+        delegate_script = DELEGATE_SCRIPTS / "delegate.py"
+        scope_cmd = [sys.executable, str(scope_script), "--validate", "--cwd", str(self.repo)]
+        delegate_cmd = [sys.executable, str(delegate_script), "--validate-scopes", "--cwd", str(self.repo)]
+
+        for cmd in (scope_cmd, delegate_cmd):
+            proc = run(cmd, cwd=self.tmp, env=clean_git_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        self.scopes.write_text('[scope.app]\nwrite = ["src"]\nread = ["docs"]\ncheck = "echo ok"\n')
+        for cmd in (scope_cmd, delegate_cmd):
+            proc = run(cmd, cwd=self.tmp, env=clean_git_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        self.scopes.write_text('[scope.app]\nwrite = ["missing-path"]\n')
+        proc = run(scope_cmd, cwd=self.tmp, env=clean_git_env())
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("does not exist", proc.stderr)
+
+        self.scopes.write_text("[scope.app\nwrite = [")
+        proc = run(delegate_cmd, cwd=self.tmp, env=clean_git_env())
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("invalid TOML", proc.stderr)
+
+
 class ToolsAndIntegrationTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="delegate-int-"))
