@@ -62,10 +62,15 @@ ruleset_fail() {
 }
 
 ruleset_payload() {
-    includes=$1
+    rs_name=$1 includes=$2 block_deletion=$3
+    deletion_rule=
+    if [ "$block_deletion" = true ]; then
+        deletion_rule='    {"type": "deletion"},
+'
+    fi
     cat <<EOF
 {
-  "name": "repo-standard",
+  "name": "$rs_name",
   "target": "branch",
   "enforcement": "active",
   "conditions": {
@@ -93,12 +98,59 @@ ruleset_payload() {
         "required_status_checks": $checks_json
       }
     },
-    {"type": "deletion"},
-    {"type": "non_fast_forward"}
+${deletion_rule}    {"type": "non_fast_forward"}
   ],
   "bypass_actors": []
 }
 EOF
+}
+
+apply_ruleset() {
+    rs_name=$1 includes=$2 block_deletion=$3
+    payload=$(mktemp)
+    ruleset_payload "$rs_name" "$includes" "$block_deletion" > "$payload"
+    out=$(gh api "repos/$repo/rulesets" --jq ".[] | select(.name == \"$rs_name\") | .id" 2>&1) || { rm -f "$payload"; ruleset_fail "$out"; }
+    id=$(printf '%s\n' "$out" | head -n 1)
+    if [ -n "$id" ]; then
+        out=$(gh api --method PUT "repos/$repo/rulesets/$id" --input "$payload" 2>&1) || { rm -f "$payload"; ruleset_fail "$out"; }
+        echo "github.sh: updated ruleset $rs_name"
+    else
+        out=$(gh api --method POST "repos/$repo/rulesets" --input "$payload" 2>&1) || { rm -f "$payload"; ruleset_fail "$out"; }
+        echo "github.sh: created ruleset $rs_name"
+    fi
+    rm -f "$payload"
+}
+
+audit_ruleset() {
+    rs_name=$1 block_deletion=$2
+    shift 2
+    out=$(gh api "repos/$repo/rulesets" --jq ".[] | select(.name == \"$rs_name\") | .id" 2>&1) || ruleset_fail "$out"
+    rules=$(printf '%s\n' "$out" | head -n 1)
+    if [ -z "$rules" ]; then
+        bad "ruleset $rs_name is missing"
+        return 0
+    fi
+    rs=$(gh api "repos/$repo/rulesets/$rules")
+    [ "$(printf '%s' "$rs" | jq -r .enforcement)" = active ] || bad "ruleset $rs_name enforcement is not active"
+    if [ "$enforce_admins" = true ]; then
+        [ "$(printf '%s' "$rs" | jq -r '.bypass_actors | length')" = 0 ] || bad "ruleset $rs_name has bypass actors"
+    fi
+    for ref in "$@"; do
+        printf '%s' "$rs" | jq -e --arg r "$ref" '.conditions.ref_name.include | index($r)' >/dev/null || bad "ruleset $rs_name does not include $ref"
+    done
+    for ctx in $required; do
+        printf '%s' "$rs" | jq -e --arg c "$ctx" '.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == $c)' >/dev/null || bad "required check $ctx missing from ruleset $rs_name"
+    done
+    printf '%s' "$rs" | jq -e '.rules[] | select(.type == "pull_request") | .parameters.required_review_thread_resolution == true' >/dev/null || bad "ruleset $rs_name does not resolve conversations"
+    if [ "$block_deletion" = true ]; then
+        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "deletion")' >/dev/null || bad "ruleset $rs_name does not block deletions"
+        if printf '%s' "$rs" | jq -e '.conditions.ref_name.include | index("refs/heads/milestone/*")' >/dev/null; then
+            bad "ruleset $rs_name must not include refs/heads/milestone/*"
+        fi
+    elif printf '%s' "$rs" | jq -e '.rules[] | select(.type == "deletion")' >/dev/null; then
+        bad "ruleset $rs_name must allow deletions"
+    fi
+    printf '%s' "$rs" | jq -e '.rules[] | select(.type == "non_fast_forward")' >/dev/null || bad "ruleset $rs_name does not block force-push"
 }
 
 if [ "$cmd" = setup ]; then
@@ -124,19 +176,8 @@ if [ "$cmd" = setup ]; then
     if [ "$rulesets" = false ]; then
         echo "github.sh: skipping rulesets (rulesets = false in .standard.toml)"
     else
-        includes=$(printf '"refs/heads/%s", "refs/heads/%s", "refs/heads/milestone/*"' "$integration" "$release")
-        payload=$(mktemp)
-        trap 'rm -f "$payload"' EXIT
-        ruleset_payload "$includes" > "$payload"
-        out=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' 2>&1) || ruleset_fail "$out"
-        id=$(printf '%s\n' "$out" | head -n 1)
-        if [ -n "$id" ]; then
-            out=$(gh api --method PUT "repos/$repo/rulesets/$id" --input "$payload" 2>&1) || ruleset_fail "$out"
-            echo "github.sh: updated ruleset repo-standard"
-        else
-            out=$(gh api --method POST "repos/$repo/rulesets" --input "$payload" 2>&1) || ruleset_fail "$out"
-            echo "github.sh: created ruleset repo-standard"
-        fi
+        apply_ruleset repo-standard "$(printf '"refs/heads/%s", "refs/heads/%s"' "$integration" "$release")" true
+        apply_ruleset repo-standard-milestones '"refs/heads/milestone/*"' false
     fi
     echo "github.sh: GitHub settings applied for $repo"
     exit 0
@@ -164,26 +205,8 @@ done
 if [ "$rulesets" = false ]; then
     echo "github.sh: skipping rulesets audit (rulesets = false in .standard.toml)"
 else
-    out=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' 2>&1) || ruleset_fail "$out"
-    rules=$(printf '%s\n' "$out" | head -n 1)
-    if [ -z "$rules" ]; then
-        bad "ruleset repo-standard is missing"
-    else
-        rs=$(gh api "repos/$repo/rulesets/$rules")
-        [ "$(printf '%s' "$rs" | jq -r .enforcement)" = active ] || bad "ruleset enforcement is not active"
-        if [ "$enforce_admins" = true ]; then
-            [ "$(printf '%s' "$rs" | jq -r '.bypass_actors | length')" = 0 ] || bad "ruleset has bypass actors"
-        fi
-        for ref in "refs/heads/$integration" "refs/heads/$release" "refs/heads/milestone/*"; do
-            printf '%s' "$rs" | jq -e --arg r "$ref" '.conditions.ref_name.include | index($r)' >/dev/null || bad "ruleset does not include $ref"
-        done
-        for ctx in $required; do
-            printf '%s' "$rs" | jq -e --arg c "$ctx" '.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == $c)' >/dev/null || bad "required check $ctx missing from ruleset"
-        done
-        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "pull_request") | .parameters.required_review_thread_resolution == true' >/dev/null || bad "ruleset does not resolve conversations"
-        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "deletion")' >/dev/null || bad "ruleset does not block deletions"
-        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "non_fast_forward")' >/dev/null || bad "ruleset does not block force-push"
-    fi
+    audit_ruleset repo-standard true "refs/heads/$integration" "refs/heads/$release"
+    audit_ruleset repo-standard-milestones false "refs/heads/milestone/*"
 fi
 [ "$problems" = 0 ] || exit 1
 echo "github.sh: audit ok for $repo"
