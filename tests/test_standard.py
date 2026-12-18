@@ -143,6 +143,41 @@ class NewRepoTest(unittest.TestCase):
         self.assertEqual(run([sys.executable, str(STANDARD), "sync", str(self.repo)]).returncode, 0)
         self.assertEqual(run([sys.executable, str(STANDARD), "check", str(self.repo)]).returncode, 0)
 
+    def test_check_validates_agent_scopes(self) -> None:
+        script = self.repo / "scripts/check/standard.py"
+
+        def check() -> subprocess.CompletedProcess:
+            return run([sys.executable, str(script)], cwd=self.repo)
+
+        absent = check()
+        self.assertEqual(absent.returncode, 0, absent.stdout + absent.stderr)
+
+        (self.repo / "src").mkdir(exist_ok=True)
+        (self.repo / "src/app.py").write_text("x = 1\n")
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs/guide.md").write_text("# Guide\n")
+        scopes = self.repo / ".agent-scopes.toml"
+        scopes.write_text('[scope.app]\nwrite = ["src"]\nread = ["docs"]\ncheck = "echo ok"\n')
+        valid = check()
+        self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+
+        cases = [
+            ("bad TOML", "[scope.app\nwrite = [", "invalid TOML"),
+            ("unknown key", '[scope.app]\nwrite = ["src"]\nfoo = 1\n', "unknown keys"),
+            ("wrong type", '[scope.app]\nwrite = "src"\n', "write must be a list"),
+            ("missing path", '[scope.app]\nwrite = ["missing"]\n', "does not exist"),
+            ("absolute path", '[scope.app]\nwrite = ["/etc/passwd"]\n', "must be repository-relative"),
+            ("traversal", '[scope.app]\nwrite = ["src/../docs"]\n', "must not contain '..'"),
+            ("protected", '[scope.app]\nwrite = [".git/config"]\n', "targets protected path"),
+            ("duplicate", '[scope.app]\nwrite = ["src", "./src/"]\n', "duplicate write path"),
+            ("overlap", '[scope.app]\nwrite = ["src"]\nread = ["src/app.py"]\n', "already covered by write"),
+        ]
+        for _label, text, needle in cases:
+            scopes.write_text(text)
+            proc = check()
+            self.assertNotEqual(proc.returncode, 0, (_label, proc.stdout, proc.stderr))
+            self.assertIn(needle, proc.stdout + proc.stderr, _label)
+
     def test_sync_preserves_owned_text_and_whole_files(self) -> None:
         agents = self.repo / "AGENTS.md"
         agents.write_text(agents.read_text() + "\nMy project rule.\n")

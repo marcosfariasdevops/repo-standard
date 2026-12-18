@@ -10,6 +10,7 @@ tier = "medium"                      # easy, medium, hard (explore and review wi
 handoff_file = "feed-offline.md"     # or: handoff = """..."""  (templates/handoff.md is the shape)
 # explore = true                     # read-only exploration with the short report
 # continue = "feed-explore"          # continue the engine session of that unit's last run
+# allow_gh = false                   # opt-in: inject host GitHub token as GH_TOKEN (needs network)
 write = ["app/feed"]                 # or: scope = "<name in .agent-scopes.toml>"
 read = ["core/net"]
 check = "python3 -m unittest discover -s tests -t tests"

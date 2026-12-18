@@ -13,7 +13,7 @@ python3 scripts/delegate.py <easy|medium|hard> --prompt-file <handoff.md> --cwd 
   [--read-only | --explore] [--continue <id>] [--review auto|always|never] \
   [--commit "<subject>" [--commit-body <text>] [--co-author "<Name <email>>"] [--fixes <id>]... [--orchestrator <name>]] \
   [--allow-domain <host>]... [--permission-mode auto|acceptEdits|dontAsk] [--max-budget-usd <n>] \
-  [--no-sandbox] [--allow-paid] [--allow-nested] \
+  [--no-sandbox] [--allow-paid] [--allow-nested] [--allow-gh] \
   [--submit] [--json] [--full] [--no-ledger] [--no-handoff] [--dry-run]
 
 python3 scripts/delegate.py --unit <contract.toml> [override flags]
@@ -21,11 +21,15 @@ python3 scripts/delegate.py --batch <dir or files> [--parallel N] [--submit]
 python3 scripts/delegate.py --jobs | --wait <job> | --collect <job> | --cancel <job> | --retry <job>
 python3 scripts/delegate.py --show-tiers | --show-models | --next <tier> | --trailers <id>
 python3 scripts/delegate.py --replay <id> [--setup "<cmd>"]
+python3 scripts/delegate.py --validate-scopes [--cwd <repo>]
+python3 scripts/scope.py --validate [--cwd <repo>]
 ```
+
+`--validate-scopes` and `scope.py --validate` check `.agent-scopes.toml` statically. Both are no-ops when the file is absent, exit `0` when valid, and print errors to stderr with exit `2` when invalid (bad TOML, unknown keys, wrong types, empty scopes, absolute or `..` paths, `.git`/`.agent-delegate`, missing paths, duplicates, or `read` paths covered by `write`).
 
 ## Execution loop & exit codes
 
-1. **Anti-recursion guard:** `delegate.py` sets `DELEGATE_ACTIVE=1` and increments `DELEGATE_DEPTH` in engine subprocesses. Nested delegation refuses with exit `2` unless `--allow-nested` is passed.
+1. **Anti-recursion & environment guard:** `delegate.py` sets `DELEGATE_ACTIVE=1`, increments `DELEGATE_DEPTH`, and strips `DELEGATE_GH_TOKEN`, `GH_TOKEN` and `GITHUB_TOKEN` from engine subprocesses unless `--allow-gh` (or `allow_gh = true` in a unit contract) opts in; with sandboxing on it also strips `SSH_AUTH_SOCK` and `DBUS_SESSION_BUS_ADDRESS`. It warns on stderr when unrelated secret variables (such as `AWS_SECRET_ACCESS_KEY` or `OPENAI_API_KEY`) are inherited, naming variables only. Nested delegation refuses with exit `2` unless `--allow-nested` is passed.
 2. **Guard & check loop:** After each round, changes outside `write` fail immediately (exit `4`). If `--check` is set, the command runs outside the sandbox; failures feed filtered error output back to the same engine session up to `--max-attempts` (default `3`), stopping early (`no_progress`) on duplicate failure signatures (exit `5`).
 3. **Timeouts & transient errors:** Past `--timeout` (default `1800`s), the engine is stopped and resumed once with a wrap-up prompt (exit `124` if still running). Transient network/rate-limit errors retry with backoff (`--max-retries`, `--max-wait`), then fall back to the next model in the routing profile.
 4. **Unit review:** `--review auto` (default for `hard` units) runs a fresh read-only session over the diff (`review_failed` exits `7`).
@@ -43,4 +47,5 @@ python3 scripts/delegate.py --replay <id> [--setup "<cmd>"]
 - Create worktrees and branches with `sh scripts/dev/start.sh`.
 - Repository `commit-msg` hooks automatically add `Refs #n` from `<type>/<n>-<slug>` branches and validate `Co-Authored-By:` case-insensitively.
 - `scripts/check/docs.py` ignores `.agent-delegate/` and `scripts/check/review_tier.py` classifies `.agent-delegate/*` as `light`.
+- `scripts/check/standard.py` validates `.agent-scopes.toml` in CI and fails with exit `1` when it is invalid; run `python3 scripts/scope.py --validate` or `python3 scripts/delegate.py --validate-scopes` to check it locally.
 - Open PRs with `sh scripts/dev/pr.sh`, run formal PR review at `review_tier.py` tier, and merge with `sh scripts/dev/finish.sh`.

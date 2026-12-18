@@ -376,7 +376,16 @@ def summary(entry: dict, patch: str, text: str, run_path: str, full: bool = Fals
         verdict = {True: "pass", False: "fail", None: "not run"}[entry.get("check_passed")]
         out.append(f"check: {verdict}  {entry['check']}")
     if entry.get("scope"):
-        out.append("guard: " + ("ok" if not entry.get("guard") else "outside the scope: " + ", ".join(entry["guard"])))
+        breach = entry.get("guard") or []
+        out.append("guard: " + ("ok" if not breach else "outside the scope: " + ", ".join(breach)))
+        if breach:
+            suggestion = scoping.suggest_adjustment(entry["scope"], breach)
+            if suggestion["flags"]:
+                out.append("suggest (inspect diff first; .agent-scopes.toml is not modified):")
+                out.append("  flags: " + " ".join(suggestion["flags"]))
+                if suggestion["toml"]:
+                    out.append("  toml:")
+                    out += ["    " + line for line in suggestion["toml"].splitlines()]
     stat = diff_stat(patch)
     shown = ", ".join(f"{p} +{a}/-{d}" for p, a, d in stat[:files])
     out.append(
@@ -463,10 +472,23 @@ def stop_engine(signum, _frame):
     sys.exit(128 + signum)
 
 
+SUSPECT_SECRET_VARS = (
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "NPM_TOKEN",
+    "PYPI_TOKEN",
+    "DOCKER_PASSWORD",
+    "STRIPE_SECRET_KEY",
+)
+
+
 def gh_token(env=None) -> str | None:
-    """Host GitHub token from the environment or `gh auth token`, for gh inside the sandbox."""
+    """Host GitHub token from DELEGATE_GH_TOKEN, GH_TOKEN, GITHUB_TOKEN or `gh auth token`."""
     env = os.environ if env is None else env
-    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+    for key in ("DELEGATE_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         if env.get(key):
             return env[key]
     try:
@@ -479,19 +501,32 @@ def gh_token(env=None) -> str | None:
     return token if proc.returncode == 0 and token else None
 
 
-def child_env(env=None) -> dict[str, str]:
-    """Environment for engine subprocesses with anti-recursion depth incremented."""
-    base = dict(os.environ if env is None else env)
+def child_env(env=None, *, allow_gh: bool = False, sandboxed: bool = True, warn=None) -> dict[str, str]:
+    """Environment for engine subprocesses: recursion depth, opt-in token and sanitization."""
+    src = os.environ if env is None else env
+    base = dict(src)
     try:
         depth = int(base.get("DELEGATE_DEPTH", "0") or "0")
     except ValueError:
         depth = 0
     base["DELEGATE_ACTIVE"] = "1"
     base["DELEGATE_DEPTH"] = str(depth + 1)
-    if not (base.get("GH_TOKEN") or base.get("GITHUB_TOKEN")):
-        token = gh_token(base)
-        if token:
-            base["GH_TOKEN"] = token
+    token = gh_token(src) if allow_gh else None
+    # why: engines see only GH_TOKEN when opted in, never raw host token variables
+    for key in ("DELEGATE_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        base.pop(key, None)
+    if token:
+        base["GH_TOKEN"] = token
+    if sandboxed:
+        base.pop("SSH_AUTH_SOCK", None)
+        base.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    inherited = [key for key in SUSPECT_SECRET_VARS if base.get(key)]
+    if inherited:
+        message = (
+            f"{NAME}: engine inherits unrelated secret environment variable(s): "
+            f"{', '.join(inherited)}; unset them if the engine does not need them"
+        )
+        (warn or (lambda text: print(text, file=sys.stderr)))(message)
     return base
 
 
@@ -603,7 +638,7 @@ def run_check(cwd: str, command: str) -> tuple[bool, str]:
     return proc.returncode == 0, proc.stdout
 
 
-def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
+def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, mask_file: str | None = None):
     """Return (build_fn, build_review_fn, parse_fn) or an int exit code on missing binary."""
     write = not a.read_only
     plan = scoping.plan(cwd, unit_scope, read_block=not a.no_read_block) if unit_scope else None
@@ -633,6 +668,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
                 sandbox=not a.no_sandbox,
                 bwrap=bwrap or "bwrap",
                 session=thread,
+                mask_file=mask_file,
             )
 
         def build_review(model_spec, message):
@@ -644,6 +680,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
                 write=False,
                 sandbox=not a.no_sandbox,
                 bwrap=bwrap or "bwrap",
+                mask_file=mask_file,
             )
 
         return build, build_review, engines.parse_opencode_events
@@ -684,6 +721,12 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
         print(f"{NAME}: claude not found on PATH; install Claude Code and log in, or set CLAUDE_BIN", file=sys.stderr)
         return 3
 
+    def claude_domains():
+        domains = list(a.allow_domain)
+        if getattr(a, "allow_gh", False) and "api.github.com" not in domains:
+            domains.append("api.github.com")
+        return domains
+
     def build(model_spec, message, thread=None):
         return engines.claude_command(
             claude or "claude",
@@ -693,7 +736,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
             write=write,
             mode=a.permission_mode,
             plan=plan,
-            domains=a.allow_domain,
+            domains=claude_domains(),
             check=check,
             budget=a.max_budget_usd,
             session=thread,
@@ -706,7 +749,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
             message,
             cwd,
             write=False,
-            domains=a.allow_domain,
+            domains=claude_domains(),
             budget=a.max_budget_usd,
         )
 
@@ -714,6 +757,31 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
 
 
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
+    mask_file = engines.make_mask_file() if a.engine == "opencode" and not a.no_sandbox else None
+    try:
+        return _execute(
+            a,
+            spec,
+            prompt,
+            cwd,
+            ledger_root,
+            unit_scope,
+            check,
+            replay_of=replay_of,
+            session=session,
+            mask_file=mask_file,
+        )
+    finally:
+        if mask_file is not None:
+            try:
+                os.unlink(mask_file)
+            except FileNotFoundError:
+                pass
+
+
+def _execute(
+    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None
+) -> int:
     write = not a.read_only
     explore = getattr(a, "explore", False)
     if explore:
@@ -727,16 +795,29 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
     else:
         check_billing(spec, a.allow_paid)
 
-    built = engine_builders(a, cwd, unit_scope, check, explore)
+    built = engine_builders(a, cwd, unit_scope, check, explore, mask_file=mask_file)
     if isinstance(built, int):
         return built
     build, build_review, parse = built
+
+    allow_gh = bool(getattr(a, "allow_gh", False))
+    if allow_gh and a.engine == "codex" and unit_scope is not None:
+        print(
+            f"{NAME}: --allow-gh does nothing for scoped codex: permissions.delegate.network.enabled=false; "
+            "GH_TOKEN not injected",
+            file=sys.stderr,
+        )
+        allow_gh = False
 
     cmd = build(spec, prompt, session)
     if a.dry_run:
         print(" ".join(cmd[:-1] + ["<handoff>"]))
         return 0
-    engine_env = child_env()
+    sandboxed = not a.no_sandbox if a.engine == "opencode" else True
+    engine_env = child_env(allow_gh=allow_gh, sandboxed=sandboxed)
+    if a.engine == "opencode" and unit_scope is not None:
+        engine_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        engine_env["OPENCODE_CONFIG_CONTENT"] = '{"mcp":{}}'
     secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
     if ledger_root is None or a.no_ledger:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
@@ -1042,6 +1123,7 @@ UNIT_KEYS = {
     "explore",
     "read_only",
     "continue",
+    "allow_gh",
     "scope",
     "write",
     "read",
@@ -1098,7 +1180,7 @@ def unit_argv(unit: dict, path: str, prompt_file: str) -> list[str]:
     for key, flag in (("write", "--write"), ("read", "--read"), ("fixes", "--fixes")):
         for value in unit.get(key) or []:
             argv += [flag, value]
-    for key, flag in (("explore", "--explore"), ("read_only", "--read-only")):
+    for key, flag in (("explore", "--explore"), ("read_only", "--read-only"), ("allow_gh", "--allow-gh")):
         if unit.get(key):
             argv.append(flag)
     if unit.get("cwd"):
@@ -1357,6 +1439,16 @@ def job_command(a, raw: list[str]) -> int:
     return state.get("exit") or (0 if state["status"] == "done" else 1)
 
 
+def validate_cwd(cwd: str, home: str | None = None) -> None:
+    """Refuse working in / or $HOME, where a broad sandbox has its widest blast radius."""
+    resolved = os.path.realpath(cwd)
+    home_real = os.path.realpath(home or os.path.expanduser("~"))
+    if resolved == os.sep:
+        raise ValueError(f"--cwd must not be {os.sep}; choose a repository worktree")
+    if resolved == home_real:
+        raise ValueError(f"--cwd must not be $HOME ({home_real}); choose a repository worktree")
+
+
 def main(argv=None, unit_id: str | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("tier", nargs="?", choices=TIER_NAMES)
@@ -1396,7 +1488,13 @@ def main(argv=None, unit_id: str | None = None) -> int:
     )
     p.add_argument("--max-budget-usd", type=float, help="claude: stop the run past this spend")
     p.add_argument("--allow-nested", action="store_true", help="allow delegation inside an already-delegated run")
+    p.add_argument(
+        "--allow-gh",
+        action="store_true",
+        help="pass the host GitHub token to the engine as GH_TOKEN (opt-in; off by default)",
+    )
     p.add_argument("--show-models", action="store_true", help="opencode: list the free models of the account")
+    p.add_argument("--validate-scopes", action="store_true", help="validate .agent-scopes.toml and exit")
     p.add_argument("--json", action="store_true", help="print the ledger entry and the result as JSON")
     p.add_argument("--scope", metavar="NAME", help="a named scope from .agent-scopes.toml")
     p.add_argument("--write", action="append", default=[], metavar="PATH", help="a path the unit may write (repeatable)")
@@ -1512,6 +1610,18 @@ def main(argv=None, unit_id: str | None = None) -> int:
     a = p.parse_args(argv)
     a.unit_id = unit_id
     raw = list(argv if argv is not None else sys.argv[1:])
+
+    try:
+        validate_cwd(a.cwd)
+    except ValueError as e:
+        print(f"{NAME}: {e}", file=sys.stderr)
+        return 2
+
+    if a.validate_scopes:
+        errors = scoping.validate_scopes(os.path.abspath(a.cwd))
+        for error in errors:
+            print(error, file=sys.stderr)
+        return 2 if errors else 0
 
     if a.co_author is not None and not CO_AUTHOR_RE.match(a.co_author.strip()):
         print(f"{NAME}: --co-author must be 'Name <email@domain>', got {a.co_author!r}", file=sys.stderr)
