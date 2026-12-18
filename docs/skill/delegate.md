@@ -136,7 +136,7 @@ flowchart LR
 | `review_failed` | `7` | Independent review still found blocking findings after retry rounds. |
 | `not committed` | `6` | `--commit` refused a protected branch or a git hook failed. |
 | `timeout` | `124` | Engine exceeded `--timeout` after its one wrap-up resume. |
-| `engine_error` | engine code | Engine failed with a non-transient error or the sandbox refused to start. |
+| `engine_error` | engine code | Engine failed with a non-transient error. |
 
 Protected branches for `--commit` are `main`, `master`, `dev`, `develop`, `milestone/*`, plus `integration_branch` and `release_branch` from `.standard.toml`. The commit includes the changed files, `.agent-delegate/ledger.jsonl`, `.agent-delegate/.gitignore` and the saved handoff; trailers include `Co-Authored-By` when configured and `AI-*` metadata from the run.
 
