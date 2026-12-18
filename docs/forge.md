@@ -7,7 +7,7 @@ flowchart LR
     A[".standard.toml"] --> B["github.sh setup"]
     B --> C["Repository settings"]
     B --> D["Labels"]
-    B --> E["Ruleset: dev, master, milestone/*"]
+    B --> E["Rulesets: dev/master + milestone/*"]
     C --> F["GitHub"]
     D --> F
     E --> F
@@ -28,12 +28,9 @@ It applies, idempotently, through `gh api`:
 
 - repository settings derived from `.standard.toml`: `auto_merge`, `delete_head_branch`, `merge_method` (`merge`, `squash` or `rebase`), default branch `release_branch` (created from `integration_branch` if missing);
 - labels `review:light`, `review:standard`, `review:deep`, `bug`, `enhancement`, `documentation`;
-- ruleset `repo-standard` for `integration_branch`, `release_branch` and `milestone/*` (skipped when `rulesets = false`):
-  - require pull requests;
-  - required status checks from `required_checks`;
-  - resolved review threads;
-  - block deletion and non-fast-forward (force) pushes;
-  - empty `bypass_actors` when `enforce_admins = true`.
+- rulesets (skipped when `rulesets = false`):
+  - `repo-standard` for `integration_branch` and `release_branch`: require pull requests, required status checks from `required_checks`, resolved review threads, block deletion and non-fast-forward (force) pushes, empty `bypass_actors` when `enforce_admins = true`;
+  - `repo-standard-milestones` for `milestone/*`: same protections without `deletion`, so finished milestone branches can be deleted on merge or cleanup.
 
 PR templates and issue templates are managed files copied by `standard.py sync`, not API calls.
 
@@ -43,7 +40,7 @@ PR templates and issue templates are managed files copied by `standard.py sync`,
 sh scripts/forge/github.sh audit
 ```
 
-It compares repository settings, labels and the `repo-standard` ruleset with `.standard.toml` and exits 1 on divergence. Run it locally after setup and in a scheduled job if desired. `setup` requires admin permission on the repository; `audit` needs read access to rulesets and repository settings. With `rulesets = false`, `audit` skips the ruleset check and prints a notice.
+It compares repository settings, labels and the `repo-standard` / `repo-standard-milestones` rulesets with `.standard.toml` and exits 1 on divergence. Run it locally after setup and in a scheduled job if desired. `setup` requires admin permission on the repository; `audit` needs read access to rulesets and repository settings. With `rulesets = false`, `audit` skips the ruleset check and prints a notice.
 
 ## Private GitHub Free repositories
 

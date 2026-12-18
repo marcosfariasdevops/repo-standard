@@ -341,16 +341,20 @@ class NewRepoTest(unittest.TestCase):
         fakebin = self.tmp / "bin"
         fakebin.mkdir()
         log = self.tmp / "gh.log"
-        payload_copy = self.tmp / "ruleset.json"
+        payload_dir = self.tmp / "rulesets"
+        payload_dir.mkdir()
         gh = fakebin / "gh"
         gh.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
+            "import json, os, pathlib, sys\n"
             "args = sys.argv[1:]\n"
             "open(os.environ['GH_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+            "store = pathlib.Path(os.environ['PAYLOAD_DIR'])\n"
+            "ids = {'repo-standard': '1', 'repo-standard-milestones': '2'}\n"
             "if '--input' in args:\n"
             "    idx = args.index('--input')\n"
-            "    open(os.environ['PAYLOAD_COPY'], 'w').write(open(args[idx + 1]).read())\n"
+            "    data = json.loads(open(args[idx + 1]).read())\n"
+            "    (store / f\"{ids[data['name']]}.json\").write_text(json.dumps(data))\n"
             "if args[:2] == ['repo', 'view']:\n"
             "    print('owner/repo')\n"
             "elif args[:2] == ['label', 'list']:\n"
@@ -372,14 +376,17 @@ class NewRepoTest(unittest.TestCase):
             "    elif path.endswith('/git/ref/heads/dev'):\n"
             "        print('1111111111111111111111111111111111111111')\n"
             "    elif path.endswith('/rulesets') and 'POST' not in args:\n"
-            "        if os.path.exists(os.environ['PAYLOAD_COPY']):\n"
-            "            print('1')\n"
-            "    elif path.endswith('/rulesets/1'):\n"
-            "        print(open(os.environ['PAYLOAD_COPY']).read())\n"
+            "        jq = args[args.index('--jq') + 1] if '--jq' in args else ''\n"
+            "        for name, rid in ids.items():\n"
+            "            if f'\"{name}\"' in jq and (store / f'{rid}.json').exists():\n"
+            "                print(rid)\n"
+            "    elif '/rulesets/' in path and 'PUT' not in args:\n"
+            "        rid = path.rsplit('/', 1)[1]\n"
+            "        print((store / f'{rid}.json').read_text())\n"
         )
         gh.chmod(0o755)
         env = clean_git_env(
-            {"PATH": f"{fakebin}:{os.environ['PATH']}", "GH_LOG": str(log), "PAYLOAD_COPY": str(payload_copy)}
+            {"PATH": f"{fakebin}:{os.environ['PATH']}", "GH_LOG": str(log), "PAYLOAD_DIR": str(payload_dir)}
         )
         proc = run(["sh", "scripts/forge/github.sh", "setup"], cwd=self.repo, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -389,9 +396,17 @@ class NewRepoTest(unittest.TestCase):
         self.assertIn("allow_merge_commit=false", calls)
         self.assertIn("POST repos/owner/repo/git/refs -f ref=refs/heads/master", calls)
         self.assertIn("-f default_branch=master", calls)
-        ruleset = json.loads(payload_copy.read_text())
-        checks = next(r for r in ruleset["rules"] if r["type"] == "required_status_checks")
+        main_rs = json.loads((payload_dir / "1.json").read_text())
+        self.assertEqual(main_rs["conditions"]["ref_name"]["include"], ["refs/heads/dev", "refs/heads/master"])
+        self.assertIn("deletion", [r["type"] for r in main_rs["rules"]])
+        checks = next(r for r in main_rs["rules"] if r["type"] == "required_status_checks")
         self.assertEqual([c["context"] for c in checks["parameters"]["required_status_checks"]], ["check", "review", "custom"])
+        ms_rs = json.loads((payload_dir / "2.json").read_text())
+        self.assertEqual(ms_rs["conditions"]["ref_name"]["include"], ["refs/heads/milestone/*"])
+        ms_rule_types = [r["type"] for r in ms_rs["rules"]]
+        self.assertNotIn("deletion", ms_rule_types)
+        self.assertIn("pull_request", ms_rule_types)
+        self.assertIn("non_fast_forward", ms_rule_types)
         audit = run(["sh", "scripts/forge/github.sh", "audit"], cwd=self.repo, env=env)
         self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
 
