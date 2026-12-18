@@ -75,7 +75,7 @@ Before the first round, `scope.py` turns `--scope` or `--write`/`--read` into a 
 
 ### GitHub token
 
-Engine subprocesses inherit `GH_TOKEN` (or `GITHUB_TOKEN`) from the host environment; if neither is set, `delegate.py` reads `gh auth token` and injects `GH_TOKEN`. OpenCode can reach GitHub with it, Codex disables network when scoped, and Claude needs `--allow-domain` for GitHub hosts. Token values are replaced with `***` in saved artifacts and printed reports. Prefer a fine-grained read-only token to limit blast radius.
+Engine subprocesses do not receive host GitHub tokens by default: `delegate.py` strips `GH_TOKEN`, `GITHUB_TOKEN` and `DELEGATE_GH_TOKEN`. Pass `--allow-gh` (or `allow_gh = true` in a unit contract) to opt in. The token is resolved from `DELEGATE_GH_TOKEN`, then `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`, and injected only as `GH_TOKEN`. With `--allow-gh`, Claude runs add `api.github.com` to their allowed network domains. Scoped Codex runs disable network, so `--allow-gh` emits a warning and injects no token. Sandboxed runs strip host session sockets (`SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`), and a warning lists inherited unrelated secret variable names (never values). Token values are replaced with `***` in saved artifacts and printed reports. Prefer a fine-grained read-only token to limit blast radius.
 
 ### Isolation summary
 

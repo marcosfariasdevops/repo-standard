@@ -463,10 +463,23 @@ def stop_engine(signum, _frame):
     sys.exit(128 + signum)
 
 
+SUSPECT_SECRET_VARS = (
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "NPM_TOKEN",
+    "PYPI_TOKEN",
+    "DOCKER_PASSWORD",
+    "STRIPE_SECRET_KEY",
+)
+
+
 def gh_token(env=None) -> str | None:
-    """Host GitHub token from the environment or `gh auth token`, for gh inside the sandbox."""
+    """Host GitHub token from DELEGATE_GH_TOKEN, GH_TOKEN, GITHUB_TOKEN or `gh auth token`."""
     env = os.environ if env is None else env
-    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+    for key in ("DELEGATE_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         if env.get(key):
             return env[key]
     try:
@@ -479,19 +492,32 @@ def gh_token(env=None) -> str | None:
     return token if proc.returncode == 0 and token else None
 
 
-def child_env(env=None) -> dict[str, str]:
-    """Environment for engine subprocesses with anti-recursion depth incremented."""
-    base = dict(os.environ if env is None else env)
+def child_env(env=None, *, allow_gh: bool = False, sandboxed: bool = True, warn=None) -> dict[str, str]:
+    """Environment for engine subprocesses: recursion depth, opt-in token and sanitization."""
+    src = os.environ if env is None else env
+    base = dict(src)
     try:
         depth = int(base.get("DELEGATE_DEPTH", "0") or "0")
     except ValueError:
         depth = 0
     base["DELEGATE_ACTIVE"] = "1"
     base["DELEGATE_DEPTH"] = str(depth + 1)
-    if not (base.get("GH_TOKEN") or base.get("GITHUB_TOKEN")):
-        token = gh_token(base)
-        if token:
-            base["GH_TOKEN"] = token
+    token = gh_token(src) if allow_gh else None
+    # why: engines see only GH_TOKEN when opted in, never raw host token variables
+    for key in ("DELEGATE_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        base.pop(key, None)
+    if token:
+        base["GH_TOKEN"] = token
+    if sandboxed:
+        base.pop("SSH_AUTH_SOCK", None)
+        base.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    inherited = [key for key in SUSPECT_SECRET_VARS if base.get(key)]
+    if inherited:
+        message = (
+            f"{NAME}: engine inherits unrelated secret environment variable(s): "
+            f"{', '.join(inherited)}; unset them if the engine does not need them"
+        )
+        (warn or (lambda text: print(text, file=sys.stderr)))(message)
     return base
 
 
@@ -684,6 +710,12 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
         print(f"{NAME}: claude not found on PATH; install Claude Code and log in, or set CLAUDE_BIN", file=sys.stderr)
         return 3
 
+    def claude_domains():
+        domains = list(a.allow_domain)
+        if getattr(a, "allow_gh", False) and "api.github.com" not in domains:
+            domains.append("api.github.com")
+        return domains
+
     def build(model_spec, message, thread=None):
         return engines.claude_command(
             claude or "claude",
@@ -693,7 +725,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
             write=write,
             mode=a.permission_mode,
             plan=plan,
-            domains=a.allow_domain,
+            domains=claude_domains(),
             check=check,
             budget=a.max_budget_usd,
             session=thread,
@@ -706,7 +738,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool):
             message,
             cwd,
             write=False,
-            domains=a.allow_domain,
+            domains=claude_domains(),
             budget=a.max_budget_usd,
         )
 
@@ -732,11 +764,21 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
         return built
     build, build_review, parse = built
 
+    allow_gh = bool(getattr(a, "allow_gh", False))
+    if allow_gh and a.engine == "codex" and unit_scope is not None:
+        print(
+            f"{NAME}: --allow-gh does nothing for scoped codex: permissions.delegate.network.enabled=false; "
+            "GH_TOKEN not injected",
+            file=sys.stderr,
+        )
+        allow_gh = False
+
     cmd = build(spec, prompt, session)
     if a.dry_run:
         print(" ".join(cmd[:-1] + ["<handoff>"]))
         return 0
-    engine_env = child_env()
+    sandboxed = not a.no_sandbox if a.engine == "opencode" else True
+    engine_env = child_env(allow_gh=allow_gh, sandboxed=sandboxed)
     secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
     if ledger_root is None or a.no_ledger:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
@@ -1042,6 +1084,7 @@ UNIT_KEYS = {
     "explore",
     "read_only",
     "continue",
+    "allow_gh",
     "scope",
     "write",
     "read",
@@ -1098,7 +1141,7 @@ def unit_argv(unit: dict, path: str, prompt_file: str) -> list[str]:
     for key, flag in (("write", "--write"), ("read", "--read"), ("fixes", "--fixes")):
         for value in unit.get(key) or []:
             argv += [flag, value]
-    for key, flag in (("explore", "--explore"), ("read_only", "--read-only")):
+    for key, flag in (("explore", "--explore"), ("read_only", "--read-only"), ("allow_gh", "--allow-gh")):
         if unit.get(key):
             argv.append(flag)
     if unit.get("cwd"):
@@ -1396,6 +1439,11 @@ def main(argv=None, unit_id: str | None = None) -> int:
     )
     p.add_argument("--max-budget-usd", type=float, help="claude: stop the run past this spend")
     p.add_argument("--allow-nested", action="store_true", help="allow delegation inside an already-delegated run")
+    p.add_argument(
+        "--allow-gh",
+        action="store_true",
+        help="pass the host GitHub token to the engine as GH_TOKEN (opt-in; off by default)",
+    )
     p.add_argument("--show-models", action="store_true", help="opencode: list the free models of the account")
     p.add_argument("--json", action="store_true", help="print the ledger entry and the result as JSON")
     p.add_argument("--scope", metavar="NAME", help="a named scope from .agent-scopes.toml")
