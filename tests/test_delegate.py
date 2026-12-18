@@ -105,6 +105,100 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(parsed["tool_calls"], 1)
         self.assertEqual(parsed["text"], "done")
 
+    def test_make_mask_file_and_regular_file_binding(self) -> None:
+        mask = engines.make_mask_file()
+        try:
+            st = os.stat(mask)
+            self.assertTrue(stat.S_ISREG(st.st_mode))
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o444)
+            self.assertEqual(os.path.getsize(mask), 0)
+
+            plan = {"write": [], "outputs": [], "deny_read": ["docs/note.md"]}
+            cmd = engines.sandbox_prefix(
+                str(self.repo),
+                plan,
+                write=False,
+                home=str(self.tmp / "nohome"),
+                git_dirs=[],
+                mask_file=mask,
+                xdg_runtime_dir="",
+                docker_sockets=[],
+            )
+            self.assertNotIn("/dev/null", cmd)
+            idx = next(i for i in range(len(cmd) - 2) if cmd[i : i + 2] == ["--ro-bind", mask])
+            self.assertEqual(cmd[idx + 2], str(self.repo / "docs/note.md"))
+        finally:
+            os.unlink(mask)
+
+    def test_sandbox_prefix_masks_xdg_runtime_and_docker_sockets(self) -> None:
+        xdg = self.tmp / "runtime"
+        xdg.mkdir()
+        cmd = engines.sandbox_prefix(
+            str(self.repo),
+            None,
+            write=False,
+            home=str(self.tmp / "nohome"),
+            git_dirs=[],
+            xdg_runtime_dir=str(xdg),
+            docker_sockets=[],
+        )
+        self.assertIn(str(xdg), [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--tmpfs"])
+
+        # /run covers /run/systemd and must stay readable for DNS; / is never masked.
+        for unsafe in ("/", "/run"):
+            if not os.path.isdir(unsafe):
+                continue
+            unsafe_cmd = engines.sandbox_prefix(
+                str(self.repo),
+                None,
+                write=False,
+                home=str(self.tmp / "nohome"),
+                git_dirs=[],
+                xdg_runtime_dir=unsafe,
+                docker_sockets=[],
+            )
+            self.assertNotIn(unsafe, [unsafe_cmd[i + 1] for i, tok in enumerate(unsafe_cmd) if tok == "--tmpfs"])
+
+        # xdg overlapping cwd is not masked.
+        overlap_cmd = engines.sandbox_prefix(
+            str(self.repo),
+            None,
+            write=False,
+            home=str(self.tmp / "nohome"),
+            git_dirs=[],
+            xdg_runtime_dir=str(self.tmp),
+            docker_sockets=[],
+        )
+        self.assertNotIn(str(self.tmp), [overlap_cmd[i + 1] for i, tok in enumerate(overlap_cmd) if tok == "--tmpfs"])
+
+        # Docker sockets are masked with the regular mask file and deduplicated by realpath.
+        mask = engines.make_mask_file()
+        try:
+            run_dir = self.tmp / "run"
+            run_dir.mkdir()
+            sock = run_dir / "docker.sock"
+            sock.write_text("")
+            link = self.tmp / "var_run"
+            link.symlink_to(run_dir)
+            aliases = [str(link / "docker.sock"), str(sock)]
+            dock_cmd = engines.sandbox_prefix(
+                str(self.repo),
+                None,
+                write=False,
+                home=str(self.tmp / "nohome"),
+                git_dirs=[],
+                mask_file=mask,
+                xdg_runtime_dir="",
+                docker_sockets=aliases,
+            )
+            self.assertNotIn("/dev/null", dock_cmd)
+            binds = [dock_cmd[i + 1 : i + 3] for i, tok in enumerate(dock_cmd) if tok == "--ro-bind"]
+            masked_socks = [dest for src, dest in binds if src == mask]
+            self.assertEqual(len(masked_socks), 1)
+            self.assertIn(masked_socks[0], aliases)
+        finally:
+            os.unlink(mask)
+
     def test_scope_keeps_scripts_readable_in_sandbox(self) -> None:
         spec = {"model": "opencode/hy4-flash-free", "effort": None}
         plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"]))
@@ -621,6 +715,81 @@ class DelegateFlowTest(unittest.TestCase):
 
         template = delegate.load_unit(str(ROOT / "skills/delegate/templates/unit.toml"))
         self.assertNotIn("allow_gh", template)
+
+    def test_scoped_opencode_sets_mcp_isolation_env(self) -> None:
+        out_file = self.tmp / "opencode_env.txt"
+        fake = self._make_fake_opencode(
+            "import json, os\n"
+            "keys = ('OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_CONFIG_CONTENT')\n"
+            f"open({str(out_file)!r}, 'w').write('\\n'.join(os.environ.get(k, '') for k in keys))\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 'mcp_1', 'part': {'text': 'done'}}))\n"
+        )
+        prompt = self.tmp / "mcp.md"
+        prompt.write_text("Do nothing.\n")
+        proc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--write",
+                "src",
+                "--no-sandbox",
+                "--no-ledger",
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"OPENCODE_BIN": str(fake)}),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out_file.read_text().splitlines(), ["1", '{"mcp":{}}'])
+
+    def test_validate_cwd_refuses_root_and_home(self) -> None:
+        with self.assertRaises(ValueError):
+            delegate.validate_cwd("/")
+        home = os.path.expanduser("~")
+        with self.assertRaises(ValueError):
+            delegate.validate_cwd(home)
+        with self.assertRaises(ValueError):
+            delegate.validate_cwd(home, home=home)
+
+        prompt = self.tmp / "cwd.md"
+        prompt.write_text("hi\n")
+        for bad in ("/", home):
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                code = delegate.main(["easy", "--prompt-file", str(prompt), "--cwd", bad, "--dry-run"])
+            self.assertEqual(code, 2)
+            self.assertIn("cwd", err.getvalue())
+
+    def test_execute_removes_temp_mask_file(self) -> None:
+        created: list[str] = []
+        real_make = engines.make_mask_file
+
+        def track() -> str:
+            path = real_make()
+            created.append(path)
+            return path
+
+        a = SimpleNamespace(
+            engine="opencode",
+            no_sandbox=False,
+            read_only=False,
+            explore=False,
+            allow_paid=False,
+            dry_run=True,
+            tier="easy",
+        )
+        spec = {"model": "opencode/hy4-flash-free", "effort": None}
+        with (
+            mock.patch.object(engines, "make_mask_file", side_effect=track),
+            mock.patch("sys.stdout", new=io.StringIO()),
+        ):
+            code = delegate.execute(a, spec, "hi", str(self.repo), None, None, None)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(created), 1)
+        self.assertFalse(os.path.exists(created[0]))
 
     def test_anti_recursion_and_protected_branches(self) -> None:
         prompt = self.tmp / "p.md"

@@ -6,12 +6,14 @@ and parse JSON event output into a normalized summary dict.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scope as scoping  # noqa: E402
@@ -82,6 +84,21 @@ def _is_under(path: str, root: str, resolve: bool = True) -> bool:
         return os.path.commonpath([norm(path), norm(root)]) == norm(root)
     except ValueError:
         return False
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def make_mask_file() -> str:
+    """An empty read-only regular file to overlay on denied paths and sockets."""
+    fd, path = tempfile.mkstemp(prefix="delegate-mask-")
+    os.close(fd)
+    os.chmod(path, 0o444)
+    return path
 
 
 def _node_package_root(path: str) -> str | None:
@@ -164,6 +181,9 @@ def sandbox_prefix(
     tmp: bool = True,
     git_dirs: tuple[str, ...] | list[str] | None = None,
     binary: str | None = None,
+    mask_file: str | None = None,
+    xdg_runtime_dir: str | None = None,
+    docker_sockets: tuple[str, ...] | list[str] | None = None,
 ) -> list[str]:
     """Bubblewrap argv holding OpenCode to its scope while isolating $HOME and keeping .git read-only."""
     home = os.path.abspath(home or os.path.expanduser("~"))
@@ -183,6 +203,38 @@ def sandbox_prefix(
     ]
     if tmp and not _is_under(cwd, "/tmp"):
         cmd += ["--tmpfs", "/tmp"]
+    mask_path = mask_file
+
+    def mask() -> str:
+        nonlocal mask_path
+        if mask_path is None:
+            mask_path = make_mask_file()
+            atexit.register(_remove_quietly, mask_path)
+        return mask_path
+
+    xdg = os.environ.get("XDG_RUNTIME_DIR") if xdg_runtime_dir is None else xdg_runtime_dir
+    if (
+        xdg
+        and os.path.isdir(xdg)
+        and not _is_under("/run/systemd", xdg)
+        and not _is_under("/run/systemd", xdg, resolve=False)
+        and os.path.realpath(xdg) != os.sep
+        and not _is_under(cwd, xdg)
+        and not _is_under(cwd, xdg, resolve=False)
+        and not _is_under(xdg, cwd)
+        and not _is_under(xdg, cwd, resolve=False)
+    ):
+        cmd += ["--tmpfs", xdg]
+    sockets = ("/var/run/docker.sock", "/run/docker.sock") if docker_sockets is None else docker_sockets
+    seen_sockets: set[str] = set()
+    for sock in sockets:
+        if not os.path.exists(sock):
+            continue
+        real = os.path.realpath(sock)
+        if real in seen_sockets:
+            continue
+        seen_sockets.add(real)
+        cmd += ["--ro-bind", mask(), sock]
     home_under_cwd = _is_under(home, cwd) or _is_under(home, cwd, resolve=False)
     isolate_home = os.path.isdir(home) and os.path.realpath(home) != os.sep and not home_under_cwd
     if isolate_home:
@@ -214,7 +266,7 @@ def sandbox_prefix(
         if os.path.isdir(path):
             cmd += ["--tmpfs", path]
         elif os.path.exists(path):
-            cmd += ["--ro-bind", "/dev/null", path]
+            cmd += ["--ro-bind", mask(), path]
     return cmd
 
 
@@ -230,13 +282,19 @@ def opencode_command(
     session: str | None = None,
     git_dirs: tuple[str, ...] | list[str] | None = None,
     home: str | None = None,
+    mask_file: str | None = None,
 ) -> list[str]:
     """OpenCode run argv, wrapped in bubblewrap unless --no-sandbox."""
     cmd = [opencode, "run", "--standalone", "--auto", "--format", "json", "--archived", "-m", spec["model"]]
     cmd += (["-s", session] if session else []) + [prompt]
     if not sandbox:
         return cmd
-    return sandbox_prefix(cwd, plan, write, home=home, bwrap=bwrap, git_dirs=git_dirs, binary=opencode) + cmd
+    return (
+        sandbox_prefix(
+            cwd, plan, write, home=home, bwrap=bwrap, git_dirs=git_dirs, binary=opencode, mask_file=mask_file
+        )
+        + cmd
+    )
 
 
 def parse_opencode_events(stdout: str) -> dict:
