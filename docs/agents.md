@@ -4,30 +4,48 @@ The standard makes no assumption that a repo is used by one agent.
 
 - `AGENTS.md` is the portable rule file read by Codex, OpenCode, Antigravity and other Agent Skills-compatible tools. It carries the managed workflow and agent blocks.
 - `CLAUDE.md` imports `AGENTS.md` (`@AGENTS.md`) and only adds Claude Code specifics.
-- Role prompts live in `.agents/roles/*.md`. The prompt body is harness- and model-neutral. Front matter supports a base agent plus `variant:` lines with generic `tier` and optional harness-namespaced hints: `claude_tools`, `claude_model`, `claude_effort`, `codex_effort`, `antigravity_tools` and `antigravity_model`.
-- `python3 scripts/agents/render.py --write` generates:
+- Role prompts live in `.agents/roles/*.md`. The prompt body and front matter stay harness- and model-neutral, using only abstract `tier` (`light`, `standard`, `deep`) and `variant:` lines.
+- `python3 scripts/agents/render.py --write` maps tiers to tool adapters (with optional `.standard.toml` `[agent_adapters.<target>.<tier>]` overrides) and generates only the targets listed in `.standard.toml` `agents` (default `["claude", "codex"]`; optional `"antigravity"`):
   - `.claude/agents/<name>.md` for Claude Code
   - `.codex/agents/<name>.toml` for Codex
-  - `.agents/agents/<name>.md` for Antigravity subagents
-  - `.agents/rules/<dir>.md` glob rules for every nested `AGENTS.md`, so Antigravity loads directory rules on edit
+  - `.agents/agents/<name>.md` and `.agents/rules/<dir>.md` when `"antigravity"` is enabled (skipping `templates/`)
 
-`.agents/roles/` is the only generic source. `.agents/agents/` and `.agents/rules/` are generated Antigravity files, not a portable agent format.
-- `render.py --check` runs in CI and fails on drift. Never edit generated files by hand.
+  OpenCode reads `AGENTS.md` directly and needs no separate render target. `render.py` also accepts `[agents]` as a table with `targets = [...]`:
 
-Nested `AGENTS.md` files are picked up by tools that walk the tree (Codex/OpenCode). Antigravity needs the generated glob rules; Claude Code reads `CLAUDE.md` and generated `.claude/agents` roles. Any other harness or model reads `AGENTS.md` and the plain Markdown body of `.agents/roles/*.md`; it ignores harness-namespaced front matter hints it does not use.
+  ```toml
+  [agents]
+  targets = ["claude", "codex"]
+
+  [agent_adapters.claude.deep]
+  model = "opus"
+  effort = "max"
+  ```
+
+`.agents/roles/` is the canonical generic source. Tool-specific generated files live under `.claude/` and `.codex/` (or `.agents/agents/` and `.agents/rules/` only when Antigravity is configured). `render.py --check` runs in CI and fails on drift. Never edit generated files by hand.
 
 ## Review roles
 
-`.agents/roles/reviewer-standard.md` yields `reviewer-light`, `reviewer-standard` and `reviewer-deep`. The prompt fixes the verdict line, the findings format and the rule that a verdict only applies to the commit it names. Models are hints per tool; a reviewer reports the model it actually runs as.
+`.agents/roles/reviewer-standard.md` yields `reviewer-light`, `reviewer-standard` and `reviewer-deep`. The prompt fixes the verdict line, the findings format and the rule that a verdict only applies to the commit it names.
 
-The generated agents remain portable prompts in every tool; no agent-specific hook is required for the gate. Hooks in `scripts/hooks/` and workflows in `.github/workflows/` enforce the repository rules regardless of which agent wrote the change. Every non-merge commit must carry `Co-Authored-By: <model> <noreply@vendor>` naming the model and vendor that wrote it; use the vendor's noreply address (Anthropic uses `Claude Sonnet 5.5 <noreply@anthropic.com>`).
+The generated agents remain portable prompts in every tool; no agent-specific hook is required for the gate. Hooks in `scripts/hooks/` and workflows in `.github/workflows/` enforce the repository rules regardless of which agent or human wrote the change. Agent commits carry `Co-Authored-By: <Model> <noreply@vendor>`; set `require_attribution = true` in `.standard.toml` to require attribution on every commit and PR.
 
 ## Adding a role
 
-Add `.agents/roles/<name>.md` with `name`, `description`, optional harness-namespaced hints and variants, then run:
+Add `.agents/roles/<name>.md` with `name`, `description`, `tier` and optional `variant:` lines, then run:
 
 ```sh
 python3 scripts/agents/render.py --write
 ```
 
 CI checks that the generated files match the role source.
+
+## Delegation skill
+
+`skills/delegate/` complements `AGENTS.md` and `.agents/roles/` by letting any orchestrator (Antigravity, OpenCode, Codex, Claude Code, or CLI) delegate bounded implementation units to `opencode`, `codex`, or `claude`. It stays outside `templates/base/` and integrates through repository contracts:
+
+- `.standard.toml`: `delegate --commit` reads `integration_branch` and `release_branch` so it never commits directly on protected branches.
+- `.agent-scopes.toml`: optional named `write`, `read`, and `check` scopes per module.
+- `.agent-delegate/`: committed `ledger.jsonl` and `handoffs/<sha256>.md` (`docs.py` ignores `.agent-delegate/`, and `review_tier.py` classifies `.agent-delegate/*` as `light`).
+- `scripts/hooks/commit-msg` and `scripts/check/commits.sh`: automatically inject `Refs #n` on `<type>/<n>-<slug>` branches and validate `Co-Authored-By:` case-insensitively.
+
+See [skill/delegate.md](skill/delegate.md) for the sandbox model and Mermaid flows, and [skills/delegate/README.md](../skills/delegate/README.md) for install and skill entry points.

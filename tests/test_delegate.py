@@ -1,0 +1,1301 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+STANDARD = ROOT / "standard.py"
+DELEGATE_SCRIPTS = ROOT / "skills" / "delegate" / "scripts"
+INSTALL_SH = ROOT / "scripts" / "skills" / "install.sh"
+
+sys.path.insert(0, str(DELEGATE_SCRIPTS))
+import delegate  # noqa: E402
+import engines  # noqa: E402
+import history  # noqa: E402
+import jobs  # noqa: E402
+import ledger  # noqa: E402
+import run_check_mcp  # noqa: E402
+import scope as scoping  # noqa: E402
+
+
+def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and not k.startswith("DELEGATE_")}
+    env.setdefault("DELEGATE_ROUTING", "/nonexistent/delegate/routing.toml")
+    env.setdefault("DELEGATE_TIERS", "/nonexistent/delegate/tiers.json")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    use_env = clean_git_env() if env is None else env
+    return subprocess.run(cmd, cwd=cwd, env=use_env, capture_output=True, text=True)
+
+
+def init_git_repo(repo: Path, branch: str = "dev") -> None:
+    run(["git", "init", "-q", "-b", branch], cwd=repo)
+    run(["git", "config", "user.email", "test@example.com"], cwd=repo)
+    run(["git", "config", "user.name", "Tester"], cwd=repo)
+
+
+class EnginesAdapterTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="delegate-engines-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo)
+        (self.repo / "src").mkdir()
+        (self.repo / "docs").mkdir()
+        (self.repo / "scripts/check").mkdir(parents=True)
+        (self.repo / "src/a.py").write_text("x = 1\n")
+        (self.repo / "docs/note.md").write_text("hi\n")
+        (self.repo / "scripts/check/fast.sh").write_text("#!/bin/sh\nexit 0\n")
+        run(["git", "add", "."], cwd=self.repo)
+        run(["git", "commit", "-q", "-m", "chore: init"], cwd=self.repo)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_opencode_bwrap_protects_git_with_and_without_scope(self) -> None:
+        spec = {"model": "opencode/hy4-flash-free", "effort": None}
+        # Without scope: cwd is writable, .git must still be bound read-only *after* cwd bind.
+        unscoped = engines.opencode_command("opencode", spec, "do it", str(self.repo), write=True, plan=None)
+        cwd_bind_idx = unscoped.index("--bind")
+        ro_git_idx = max(i for i, tok in enumerate(unscoped) if tok == "--ro-bind" and ".git" in unscoped[i + 1])
+        self.assertGreater(ro_git_idx, cwd_bind_idx)
+
+        # With scope: only write path is bound writable, .git is ro-bound, docs is masked.
+        plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"]))
+        scoped = engines.opencode_command("opencode", spec, "do it", str(self.repo), write=True, plan=plan)
+        self.assertIn(str(self.repo / "src"), scoped)
+        self.assertIn("--tmpfs", scoped)
+        self.assertIn(str(self.repo / "docs"), scoped)
+        ro_git = [scoped[i + 1] for i, tok in enumerate(scoped) if tok == "--ro-bind" and ".git" in scoped[i + 1]]
+        self.assertTrue(ro_git)
+
+        parsed = engines.parse_opencode_events(
+            "\n".join(
+                [
+                    json.dumps({"type": "tool_use", "sessionID": "ses_1"}),
+                    json.dumps({"type": "text", "sessionID": "ses_1", "part": {"text": "done"}}),
+                    json.dumps(
+                        {
+                            "type": "step_finish",
+                            "sessionID": "ses_1",
+                            "part": {"cost": 0.0, "tokens": {"input": 10, "output": 5, "reasoning": 2, "cache": {"read": 3}}},
+                        }
+                    ),
+                ]
+            )
+        )
+        self.assertEqual(parsed["session_id"], "ses_1")
+        self.assertEqual(parsed["input_tokens"], 10)
+        self.assertEqual(parsed["cached_tokens"], 3)
+        self.assertEqual(parsed["output_tokens"], 7)
+        self.assertEqual(parsed["tool_calls"], 1)
+        self.assertEqual(parsed["text"], "done")
+
+    def test_make_mask_file_and_regular_file_binding(self) -> None:
+        mask = engines.make_mask_file()
+        try:
+            st = os.stat(mask)
+            self.assertTrue(stat.S_ISREG(st.st_mode))
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o444)
+            self.assertEqual(os.path.getsize(mask), 0)
+
+            plan = {"write": [], "outputs": [], "deny_read": ["docs/note.md"]}
+            cmd = engines.sandbox_prefix(
+                str(self.repo),
+                plan,
+                write=False,
+                home=str(self.tmp / "nohome"),
+                git_dirs=[],
+                mask_file=mask,
+                xdg_runtime_dir="",
+                docker_sockets=[],
+            )
+            self.assertNotIn("/dev/null", cmd)
+            idx = next(i for i in range(len(cmd) - 2) if cmd[i : i + 2] == ["--ro-bind", mask])
+            self.assertEqual(cmd[idx + 2], str(self.repo / "docs/note.md"))
+        finally:
+            os.unlink(mask)
+
+    def test_sandbox_prefix_masks_xdg_runtime_and_docker_sockets(self) -> None:
+        xdg = self.tmp / "runtime"
+        xdg.mkdir()
+        cmd = engines.sandbox_prefix(
+            str(self.repo),
+            None,
+            write=False,
+            home=str(self.tmp / "nohome"),
+            git_dirs=[],
+            xdg_runtime_dir=str(xdg),
+            docker_sockets=[],
+        )
+        self.assertIn(str(xdg), [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--tmpfs"])
+
+        # /run covers /run/systemd and must stay readable for DNS; / is never masked.
+        for unsafe in ("/", "/run"):
+            if not os.path.isdir(unsafe):
+                continue
+            unsafe_cmd = engines.sandbox_prefix(
+                str(self.repo),
+                None,
+                write=False,
+                home=str(self.tmp / "nohome"),
+                git_dirs=[],
+                xdg_runtime_dir=unsafe,
+                docker_sockets=[],
+            )
+            self.assertNotIn(unsafe, [unsafe_cmd[i + 1] for i, tok in enumerate(unsafe_cmd) if tok == "--tmpfs"])
+
+        # xdg overlapping cwd is not masked.
+        overlap_cmd = engines.sandbox_prefix(
+            str(self.repo),
+            None,
+            write=False,
+            home=str(self.tmp / "nohome"),
+            git_dirs=[],
+            xdg_runtime_dir=str(self.tmp),
+            docker_sockets=[],
+        )
+        self.assertNotIn(str(self.tmp), [overlap_cmd[i + 1] for i, tok in enumerate(overlap_cmd) if tok == "--tmpfs"])
+
+        # Docker sockets are masked with the regular mask file and deduplicated by realpath.
+        mask = engines.make_mask_file()
+        try:
+            run_dir = self.tmp / "run"
+            run_dir.mkdir()
+            sock = run_dir / "docker.sock"
+            sock.write_text("")
+            link = self.tmp / "var_run"
+            link.symlink_to(run_dir)
+            aliases = [str(link / "docker.sock"), str(sock)]
+            dock_cmd = engines.sandbox_prefix(
+                str(self.repo),
+                None,
+                write=False,
+                home=str(self.tmp / "nohome"),
+                git_dirs=[],
+                mask_file=mask,
+                xdg_runtime_dir="",
+                docker_sockets=aliases,
+            )
+            self.assertNotIn("/dev/null", dock_cmd)
+            binds = [dock_cmd[i + 1 : i + 3] for i, tok in enumerate(dock_cmd) if tok == "--ro-bind"]
+            masked_socks = [dest for src, dest in binds if src == mask]
+            self.assertEqual(len(masked_socks), 1)
+            self.assertIn(masked_socks[0], aliases)
+        finally:
+            os.unlink(mask)
+
+    def test_scope_keeps_scripts_readable_in_sandbox(self) -> None:
+        spec = {"model": "opencode/hy4-flash-free", "effort": None}
+        plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"]))
+        self.assertNotIn("scripts", plan["deny_read"])
+        self.assertIn("docs", plan["deny_read"])
+        scoped = engines.opencode_command("opencode", spec, "do it", str(self.repo), write=True, plan=plan)
+        masked = {scoped[i + 1] for i, tok in enumerate(scoped) if tok == "--tmpfs"}
+        self.assertNotIn(str(self.repo / "scripts"), masked)
+        self.assertIn(str(self.repo / "docs"), masked)
+
+    def test_opencode_bwrap_isolates_home_and_binary_binds(self) -> None:
+        home = self.tmp / "home"
+        (home / ".ssh").mkdir(parents=True)
+        (home / ".ssh/id_ed25519").write_text("secret\n")
+        oc_share = home / ".local/share/opencode"
+        oc_share.mkdir(parents=True)
+        oc_pkg = home / ".local/lib/node_modules/@opencode/cli"
+        (oc_pkg / "bin").mkdir(parents=True)
+        oc_exe = oc_pkg / "bin/opencode.exe"
+        oc_exe.write_text("#!/bin/sh\n")
+        oc_exe.chmod(0o755)
+        oc_bin_dir = home / ".local/bin"
+        oc_bin_dir.mkdir(parents=True)
+        oc_bin = oc_bin_dir / "opencode"
+        oc_bin.symlink_to("../lib/node_modules/@opencode/cli/bin/opencode.exe")
+
+        main_repo = home / "Projects/repo"
+        main_repo.mkdir(parents=True)
+        init_git_repo(main_repo)
+        (main_repo / "README.md").write_text("repo\n")
+        run(["git", "add", "."], cwd=main_repo)
+        run(["git", "commit", "-q", "-m", "chore: init"], cwd=main_repo)
+
+        wt = home / "Projects/repo.worktrees/wt"
+        wt.parent.mkdir(parents=True)
+        run(["git", "worktree", "add", "-q", "-b", "feat/1-wt", str(wt)], cwd=main_repo)
+        (wt / "src").mkdir()
+        (wt / "docs").mkdir()
+        (wt / "src/a.py").write_text("x = 1\n")
+        (wt / "docs/note.md").write_text("hi\n")
+        run(["git", "add", "."], cwd=wt)
+        run(["git", "commit", "-q", "-m", "feat: add files"], cwd=wt)
+
+        spec = {"model": "opencode/hy4-flash-free", "effort": None}
+
+        def pairs(cmd: list[str], flag: str) -> list[tuple[int, str]]:
+            out = []
+            i = 0
+            while i < len(cmd):
+                if cmd[i] == flag and i + 1 < len(cmd):
+                    out.append((i, cmd[i + 1]))
+                    i += 3 if flag in ("--bind", "--ro-bind") else 2
+                else:
+                    i += 1
+            return out
+
+        # Scoped write run in linked worktree inside $HOME.
+        plan = scoping.plan(str(wt), scoping.Scope(write=["src"]))
+        scoped = engines.opencode_command(str(oc_bin), spec, "do it", str(wt), write=True, plan=plan, home=str(home))
+        tmpfs_paths = pairs(scoped, "--tmpfs")
+        ro_paths = pairs(scoped, "--ro-bind")
+        rw_paths = pairs(scoped, "--bind")
+
+        home_tmpfs_idx = next(i for i, p in tmpfs_paths if p == str(home))
+        for expected_ro in (str(oc_bin_dir), str(oc_pkg), str(wt)):
+            idx = next(i for i, p in ro_paths if p == expected_ro)
+            self.assertGreater(idx, home_tmpfs_idx)
+        share_rw_idx = next(i for i, p in rw_paths if p == str(oc_share))
+        self.assertGreater(share_rw_idx, home_tmpfs_idx)
+        self.assertTrue(all(".ssh" not in tok for tok in scoped))
+
+        last_rw_idx = max(i for i, _ in rw_paths)
+        wt_git_idx = next(i for i, p in ro_paths if p == str(wt / ".git"))
+        common_git_idx = next(i for i, p in ro_paths if p == os.path.realpath(main_repo / ".git"))
+        self.assertGreater(wt_git_idx, last_rw_idx)
+        self.assertGreater(common_git_idx, last_rw_idx)
+        self.assertIn((str(wt / "docs")), [p for _, p in tmpfs_paths])
+
+        # Unscoped writable run: cwd is --bind'ed (no redundant --ro-bind cwd), .git stays ro after --bind.
+        unscoped = engines.opencode_command(str(oc_bin), spec, "do it", str(wt), write=True, plan=None, home=str(home))
+        self.assertIn(str(home), [p for _, p in pairs(unscoped, "--tmpfs")])
+        self.assertIn(str(wt), [p for _, p in pairs(unscoped, "--bind")])
+        self.assertNotIn(str(wt), [p for _, p in pairs(unscoped, "--ro-bind")])
+        unscoped_rw_idx = max(i for i, _ in pairs(unscoped, "--bind"))
+        unscoped_git_idx = max(i for i, p in pairs(unscoped, "--ro-bind") if ".git" in p)
+        self.assertGreater(unscoped_git_idx, unscoped_rw_idx)
+
+        # Read-only run: cwd is --ro-bind'ed and not --bind'ed writable.
+        readonly = engines.opencode_command(str(oc_bin), spec, "read it", str(wt), write=False, plan=None, home=str(home))
+        self.assertIn(str(wt), [p for _, p in pairs(readonly, "--ro-bind")])
+        self.assertNotIn(str(wt), [p for _, p in pairs(readonly, "--bind")])
+
+        # Degenerate: cwd == home or cwd ancestor of home must not mask home with --tmpfs.
+        at_home = engines.sandbox_prefix(str(home), None, write=True, home=str(home), git_dirs=[], binary=str(oc_bin))
+        self.assertNotIn(str(home), [p for _, p in pairs(at_home, "--tmpfs")])
+        above_home = engines.sandbox_prefix(str(home.parent), None, write=True, home=str(home), git_dirs=[], binary=str(oc_bin))
+        self.assertNotIn(str(home), [p for _, p in pairs(above_home, "--tmpfs")])
+
+        # Degenerate: symlinked cwd inside $HOME pointing outside $HOME is still re-bound.
+        ext_repo = self.tmp / "external-repo"
+        ext_repo.mkdir()
+        link_cwd = home / "linked-repo"
+        link_cwd.symlink_to(ext_repo)
+        link_cmd = engines.sandbox_prefix(str(link_cwd), None, write=False, home=str(home), git_dirs=[], binary=str(oc_bin))
+        self.assertIn(str(home), [p for _, p in pairs(link_cmd, "--tmpfs")])
+        self.assertIn(str(link_cwd), [p for _, p in pairs(link_cmd, "--ro-bind")])
+
+        # Degenerate: binary directly inside $HOME exposes only that file, never $HOME itself.
+        direct_bin = home / "opencode"
+        direct_bin.write_text("#!/bin/sh\n")
+        direct_cmd = engines.sandbox_prefix(str(wt), None, write=True, home=str(home), binary=str(direct_bin))
+        direct_ro = [p for _, p in pairs(direct_cmd, "--ro-bind")]
+        self.assertIn(str(direct_bin), direct_ro)
+        self.assertNotIn(str(home), direct_ro)
+
+        # Degenerate: shebang script `#!/usr/bin/env fake-node` binds interpreter dir inside $HOME.
+        tools_bin = home / "tools/bin"
+        tools_bin.mkdir(parents=True)
+        fake_node = tools_bin / "fake-node"
+        fake_node.write_text("#!/bin/sh\n")
+        fake_node.chmod(0o755)
+        shebang_bin = home / "bin/opencode-wrapper"
+        shebang_bin.parent.mkdir(parents=True)
+        shebang_bin.write_text("#!/usr/bin/env fake-node\n")
+        shebang_bin.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{tools_bin}:{os.environ.get('PATH', '')}"}):
+            shebang_cmd = engines.sandbox_prefix(str(wt), None, write=True, home=str(home), binary=str(shebang_bin))
+        shebang_ro = [p for _, p in pairs(shebang_cmd, "--ro-bind")]
+        self.assertIn(str(shebang_bin.parent), shebang_ro)
+        self.assertIn(str(tools_bin), shebang_ro)
+
+    def test_codex_command_resume_and_parser(self) -> None:
+        spec = {"model": "gpt-6.2-sol", "effort": "medium"}
+        plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"], read=["docs"]))
+        cmd = engines.codex_command(
+            "codex", spec, "build it", str(self.repo), write=True, plan=plan, check="pytest -q", schema="/tmp/s.json"
+        )
+        self.assertEqual(cmd[:2], ["codex", "exec"])
+        self.assertIn("default_permissions=\"delegate\"", cmd)
+        self.assertIn("permissions.delegate.network.enabled=false", cmd)
+        self.assertTrue(any("mcp_servers.delegate_check.command=" in x for x in cmd))
+        self.assertIn("--output-schema", cmd)
+
+        resumed = engines.codex_resume(cmd, "thr_9", "fix it")
+        self.assertEqual(resumed[:3], ["codex", "exec", "resume"])
+        self.assertIn("permissions.delegate.network.enabled=false", resumed)
+        self.assertEqual(resumed[-2:], ["thr_9", "fix it"])
+
+        unscoped = engines.codex_command("codex", spec, "build it", str(self.repo), write=True, plan=None)
+        self.assertNotIn("permissions.delegate.network.enabled=false", unscoped)
+        self.assertIn("-s", unscoped)
+        self.assertEqual(unscoped[unscoped.index("-s") + 1], "workspace-write")
+
+        parsed = engines.parse_codex_events(
+            "\n".join(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": "thr_9"}),
+                    json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}),
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}),
+                    json.dumps(
+                        {
+                            "type": "turn.completed",
+                            "usage": {"input_tokens": 20, "cached_input_tokens": 4, "output_tokens": 8},
+                        }
+                    ),
+                ]
+            )
+        )
+        self.assertEqual(parsed["session_id"], "thr_9")
+        self.assertEqual(parsed["tool_calls"], 1)
+        self.assertEqual(parsed["text"], "ok")
+
+    def test_claude_command_sandbox_and_parser(self) -> None:
+        spec = {"model": "claude-opus-5-5", "effort": "xhigh"}
+        plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"], read=["docs"]))
+        cmd = engines.claude_command(
+            "claude",
+            spec,
+            "implement",
+            str(self.repo),
+            write=True,
+            mode="auto",
+            plan=plan,
+            domains=["pypi.org"],
+            check="pytest",
+            budget=2.5,
+            session="cs_1",
+        )
+        self.assertIn("--permission-mode", cmd)
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
+        self.assertIn("--mcp-config", cmd)
+        self.assertIn("--max-budget-usd", cmd)
+        self.assertIn("--resume", cmd)
+        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        self.assertTrue(settings["sandbox"]["failIfUnavailable"])
+        self.assertFalse(settings["sandbox"]["allowUnsandboxedCommands"])
+        self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], ["pypi.org"])
+        self.assertIn(engines.CLAUDE_CHECK_TOOL, settings["permissions"]["allow"])
+        self.assertIn("Bash(git commit *)", settings["permissions"]["deny"])
+
+        ro_cmd = engines.claude_command("claude", spec, "review", str(self.repo), write=False)
+        self.assertEqual(ro_cmd[ro_cmd.index("--permission-mode") + 1], "plan")
+
+        parsed = engines.parse_claude_events(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "message": {"content": [{"type": "tool_use", "name": "Edit"}]},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "result",
+                            "session_id": "cs_2",
+                            "total_cost_usd": 0.12,
+                            "num_turns": 3,
+                            "result": "implemented",
+                            "is_error": False,
+                            "usage": {
+                                "input_tokens": 100,
+                                "cache_creation_input_tokens": 50,
+                                "cache_read_input_tokens": 25,
+                                "output_tokens": 40,
+                            },
+                        }
+                    ),
+                ]
+            )
+        )
+        self.assertEqual(parsed["session_id"], "cs_2")
+        self.assertEqual(parsed["input_tokens"], 175)
+        self.assertEqual(parsed["cached_tokens"], 25)
+        self.assertEqual(parsed["output_tokens"], 40)
+        self.assertEqual(parsed["cost_usd"], 0.12)
+        self.assertEqual(parsed["tool_calls"], 1)
+        self.assertEqual(parsed["text"], "implemented")
+
+
+class DelegateFlowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="delegate-flow-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo, branch="dev")
+        (self.repo / "src").mkdir()
+        (self.repo / "src/app.py").write_text("VALUE = 1\n")
+        run(["git", "add", "."], cwd=self.repo)
+        run(["git", "commit", "-q", "-m", "chore: init"], cwd=self.repo)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_fake_opencode(self, script_body: str) -> Path:
+        fake = self.tmp / "fake-opencode"
+        fake.write_text("#!/usr/bin/env python3\n" + script_body)
+        fake.chmod(0o755)
+        return fake
+
+    def test_routing_billing_and_co_author(self) -> None:
+        routing = self.tmp / "routing.toml"
+        routing.write_text(
+            'active = "paid"\n'
+            '[providers.metered-prov]\n'
+            'engine = "opencode"\n'
+            'billing = "metered"\n'
+            'co_author = "Bot <bot@example.com>"\n'
+            '[providers.sub-claude]\n'
+            'engine = "claude"\n'
+            'billing = "flat"\n'
+            '[profiles.paid]\n'
+            'easy = ["metered-prov:org/model-a", "metered-prov:org/model-b"]\n'
+            '[profiles.claude]\n'
+            'easy = [{ provider = "sub-claude", model = "claude-sonnet-5-5", effort = "low" }]\n'
+        )
+        name, tiers = delegate.load_routing(str(routing))
+        self.assertEqual(name, "paid")
+        self.assertEqual(tiers["easy"]["co_author"], "Bot <bot@example.com>")
+        with self.assertRaises(ValueError):
+            delegate.check_billing(tiers["easy"], allow_paid=False)
+        delegate.check_billing(tiers["easy"], allow_paid=True)
+
+        cname, ctiers = delegate.load_routing(str(routing), plan="claude")
+        self.assertEqual(cname, "claude")
+        self.assertEqual(ctiers["easy"]["engine"], "claude")
+        self.assertEqual(ctiers["easy"]["effort"], "low")
+
+    def test_gh_token_precedence_and_child_env_opt_in(self) -> None:
+        self.assertEqual(
+            delegate.gh_token({"DELEGATE_GH_TOKEN": "d", "GH_TOKEN": "h", "GITHUB_TOKEN": "g"}),
+            "d",
+        )
+        self.assertEqual(delegate.gh_token({"GH_TOKEN": "h", "GITHUB_TOKEN": "g"}), "h")
+        self.assertEqual(delegate.gh_token({"GITHUB_TOKEN": "g"}), "g")
+
+        fakebin = self.tmp / "bin"
+        fakebin.mkdir()
+        gh = fakebin / "gh"
+        gh.write_text("#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] && echo gho_test_token\n")
+        gh.chmod(0o755)
+        env = {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}", "HOME": str(self.tmp)}
+        self.assertEqual(delegate.gh_token(env), "gho_test_token")
+
+        # Default (opt-out): no token, no gh call, stripped host token vars and sockets.
+        host = {
+            **env,
+            "GH_TOKEN": "host_gh",
+            "GITHUB_TOKEN": "host_github",
+            "DELEGATE_GH_TOKEN": "host_delegate",
+            "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/bus",
+            "DELEGATE_DEPTH": "2",
+        }
+        with mock.patch.object(delegate.subprocess, "run") as run:
+            default = delegate.child_env(host)
+        run.assert_not_called()
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "DELEGATE_GH_TOKEN", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS"):
+            self.assertNotIn(key, default)
+        with mock.patch.object(delegate.subprocess, "run") as run:
+            no_tokens = delegate.child_env({"PATH": "/usr/bin"})
+        run.assert_not_called()
+        self.assertNotIn("GH_TOKEN", no_tokens)
+        self.assertEqual(default["DELEGATE_ACTIVE"], "1")
+        self.assertEqual(default["DELEGATE_DEPTH"], "3")
+
+        # Opt-in: prefer DELEGATE_GH_TOKEN, inject only GH_TOKEN, strip sockets and raw vars.
+        opted = delegate.child_env(host, allow_gh=True)
+        self.assertEqual(opted["GH_TOKEN"], "host_delegate")
+        self.assertNotIn("DELEGATE_GH_TOKEN", opted)
+        self.assertNotIn("GITHUB_TOKEN", opted)
+        self.assertNotIn("SSH_AUTH_SOCK", opted)
+        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", opted)
+
+        # Opt-in fallbacks: GH_TOKEN, GITHUB_TOKEN, then `gh auth token`.
+        self.assertEqual(delegate.child_env({**env, "GH_TOKEN": "h"}, allow_gh=True)["GH_TOKEN"], "h")
+        github_only = delegate.child_env({**env, "GITHUB_TOKEN": "g"}, allow_gh=True)
+        self.assertEqual(github_only["GH_TOKEN"], "g")
+        self.assertNotIn("GITHUB_TOKEN", github_only)
+        self.assertEqual(delegate.child_env(env, allow_gh=True)["GH_TOKEN"], "gho_test_token")
+
+        # Sockets preserved only when unsandboxed.
+        unsandboxed = delegate.child_env(host, sandboxed=False)
+        self.assertEqual(unsandboxed["SSH_AUTH_SOCK"], "/tmp/ssh.sock")
+        self.assertEqual(unsandboxed["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/tmp/bus")
+
+    def test_child_env_warns_on_suspect_secret_vars_names_only(self) -> None:
+        env = {
+            "AWS_SECRET_ACCESS_KEY": "super_secret_aws_value",
+            "OPENAI_API_KEY": "sk-secret-openai-value",
+            "PATH": "/usr/bin",
+        }
+        messages: list[str] = []
+        result = delegate.child_env(env, warn=messages.append)
+        self.assertIn("AWS_SECRET_ACCESS_KEY", result)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("AWS_SECRET_ACCESS_KEY", messages[0])
+        self.assertIn("OPENAI_API_KEY", messages[0])
+        self.assertNotIn("super_secret_aws_value", messages[0])
+        self.assertNotIn("sk-secret-openai-value", messages[0])
+
+        with mock.patch("sys.stderr", io.StringIO()) as buf:
+            delegate.child_env(env)
+        self.assertIn("AWS_SECRET_ACCESS_KEY", buf.getvalue())
+        self.assertNotIn("super_secret_aws_value", buf.getvalue())
+
+        clean_messages: list[str] = []
+        delegate.child_env({"PATH": "/usr/bin"}, warn=clean_messages.append)
+        self.assertEqual(clean_messages, [])
+
+    def test_redacts_gh_token_from_artifacts(self) -> None:
+        fake = self._make_fake_opencode(
+            "import json, os, sys\n"
+            "tok = os.environ.get('GH_TOKEN', '')\n"
+            "open('src/app.py', 'w').write('TOKEN = ' + repr(tok) + '\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 's_tok', 'part': {'text': 'leaked ' + tok}}))\n"
+            "print('err ' + tok, file=sys.stderr)\n"
+        )
+        prompt = self.tmp / "p.md"
+        prompt.write_text("Edit src.\n")
+        args = [
+            sys.executable,
+            str(DELEGATE_SCRIPTS / "delegate.py"),
+            "easy",
+            "--prompt-file",
+            str(prompt),
+            "--cwd",
+            str(self.repo),
+            "--write",
+            "src",
+            "--no-sandbox",
+            "--allow-gh",
+            "--json",
+        ]
+        env = clean_git_env({"OPENCODE_BIN": str(fake), "GH_TOKEN": "gho_secret_value_123"})
+        proc = run(
+            args
+            + [
+                "--check",
+                "python3 -c \"import os; print(os.environ.get('GH_TOKEN', ''))\"",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("gho_secret_value_123", proc.stdout)
+        data = json.loads(proc.stdout)
+        run_dir = self.repo / ".agent-delegate" / "runs" / data["id"]
+        for name in ("report.md", "events.jsonl", "stderr.log", "check.log", "diff.patch"):
+            text = (run_dir / name).read_text()
+            self.assertNotIn("gho_secret_value_123", text)
+            self.assertIn("***", text)
+
+        no_ledger = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--write",
+                "src",
+                "--no-sandbox",
+                "--allow-gh",
+                "--no-ledger",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(no_ledger.returncode, 0, no_ledger.stderr)
+        self.assertNotIn("gho_secret_value_123", no_ledger.stdout)
+        self.assertIn("***", no_ledger.stdout)
+
+    def test_claude_allow_gh_adds_github_domain_without_mutation(self) -> None:
+        spec = {"model": "claude-sonnet-5-5", "effort": "low"}
+        base = dict(engine="claude", read_only=True, dry_run=True, permission_mode="auto", max_budget_usd=None)
+        a = SimpleNamespace(**base, allow_domain=["example.com", "api.github.com"], allow_gh=True)
+        build, build_review, _ = delegate.engine_builders(a, str(self.repo), None, None, False)
+        for cmd in (build(spec, "msg"), build_review(spec, "msg")):
+            settings = json.loads(cmd[cmd.index("--settings") + 1])
+            self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], ["example.com", "api.github.com"])
+        self.assertEqual(a.allow_domain, ["example.com", "api.github.com"])
+
+        a_off = SimpleNamespace(**base, allow_domain=["example.com"], allow_gh=False)
+        build_off, _, _ = delegate.engine_builders(a_off, str(self.repo), None, None, False)
+        cmd_off = build_off(spec, "msg")
+        settings_off = json.loads(cmd_off[cmd_off.index("--settings") + 1])
+        self.assertEqual(settings_off["sandbox"]["network"]["allowedDomains"], ["example.com"])
+
+    def test_scoped_codex_allow_gh_warns_and_skips_token(self) -> None:
+        run(["git", "checkout", "-q", "-b", "feat/9-codex"], cwd=self.repo)
+        out_file = self.tmp / "codex_env.txt"
+        fake = self._make_fake_opencode(
+            "import json, os\n"
+            "vals = [os.environ.get(k, '') for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'DELEGATE_GH_TOKEN')]\n"
+            f"open({str(out_file)!r}, 'w').write('/'.join(vals))\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'thr_1'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}}))\n"
+        )
+        prompt = self.tmp / "codex.md"
+        prompt.write_text("Do nothing.\n")
+        env = clean_git_env(
+            {
+                "CODEX_BIN": str(fake),
+                "GH_TOKEN": "gho_host",
+                "GITHUB_TOKEN": "gh_github_host",
+                "DELEGATE_GH_TOKEN": "gho_delegate_host",
+                "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+            }
+        )
+        proc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--engine",
+                "codex",
+                "--write",
+                "src",
+                "--allow-gh",
+                "--no-ledger",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out_file.read_text(), "//")
+        self.assertIn("--allow-gh", proc.stderr)
+        self.assertIn("scoped codex", proc.stderr)
+        self.assertIn("GH_TOKEN", proc.stderr)
+
+    def test_unit_toml_allow_gh_forwarded(self) -> None:
+        unit_path = self.tmp / "allow.toml"
+        unit_path.write_text('id = "gh"\ntier = "easy"\nhandoff = "Use gh."\nallow_gh = true\n')
+        unit = delegate.load_unit(str(unit_path))
+        self.assertTrue(unit["allow_gh"])
+        argv = delegate.unit_argv(unit, str(unit_path), str(self.tmp / "p.md"))
+        self.assertIn("--allow-gh", argv)
+
+        unit_false = self.tmp / "no.toml"
+        unit_false.write_text('id = "nogh"\ntier = "easy"\nhandoff = "No gh."\nallow_gh = false\n')
+        argv_false = delegate.unit_argv(
+            delegate.load_unit(str(unit_false)),
+            str(unit_false),
+            str(self.tmp / "p.md"),
+        )
+        self.assertNotIn("--allow-gh", argv_false)
+
+        template = delegate.load_unit(str(ROOT / "skills/delegate/templates/unit.toml"))
+        self.assertNotIn("allow_gh", template)
+
+    def test_scoped_opencode_sets_mcp_isolation_env(self) -> None:
+        out_file = self.tmp / "opencode_env.txt"
+        fake = self._make_fake_opencode(
+            "import json, os\n"
+            "keys = ('OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_CONFIG_CONTENT')\n"
+            f"open({str(out_file)!r}, 'w').write('\\n'.join(os.environ.get(k, '') for k in keys))\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 'mcp_1', 'part': {'text': 'done'}}))\n"
+        )
+        prompt = self.tmp / "mcp.md"
+        prompt.write_text("Do nothing.\n")
+        proc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--write",
+                "src",
+                "--no-sandbox",
+                "--no-ledger",
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"OPENCODE_BIN": str(fake)}),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out_file.read_text().splitlines(), ["1", '{"mcp":{}}'])
+
+    def test_validate_cwd_refuses_root_and_home(self) -> None:
+        with self.assertRaises(ValueError):
+            delegate.validate_cwd("/")
+        home = os.path.expanduser("~")
+        with self.assertRaises(ValueError):
+            delegate.validate_cwd(home)
+        with self.assertRaises(ValueError):
+            delegate.validate_cwd(home, home=home)
+
+        prompt = self.tmp / "cwd.md"
+        prompt.write_text("hi\n")
+        for bad in ("/", home):
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                code = delegate.main(["easy", "--prompt-file", str(prompt), "--cwd", bad, "--dry-run"])
+            self.assertEqual(code, 2)
+            self.assertIn("cwd", err.getvalue())
+
+    def test_execute_removes_temp_mask_file(self) -> None:
+        created: list[str] = []
+        real_make = engines.make_mask_file
+
+        def track() -> str:
+            path = real_make()
+            created.append(path)
+            return path
+
+        a = SimpleNamespace(
+            engine="opencode",
+            no_sandbox=False,
+            read_only=False,
+            explore=False,
+            allow_paid=False,
+            dry_run=True,
+            tier="easy",
+        )
+        spec = {"model": "opencode/hy4-flash-free", "effort": None}
+        with (
+            mock.patch.object(engines, "make_mask_file", side_effect=track),
+            mock.patch("sys.stdout", new=io.StringIO()),
+        ):
+            code = delegate.execute(a, spec, "hi", str(self.repo), None, None, None)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(created), 1)
+        self.assertFalse(os.path.exists(created[0]))
+
+    def test_anti_recursion_and_protected_branches(self) -> None:
+        prompt = self.tmp / "p.md"
+        prompt.write_text("Task\n")
+        proc = run(
+            [sys.executable, str(DELEGATE_SCRIPTS / "delegate.py"), "easy", "--prompt-file", str(prompt), "--dry-run"],
+            cwd=self.repo,
+            env=clean_git_env({"DELEGATE_DEPTH": "1"}),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("refusing nested delegation", proc.stderr)
+
+        allowed = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--allow-nested",
+                "--dry-run",
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"DELEGATE_DEPTH": "1"}),
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+        (self.repo / ".standard.toml").write_text('integration_branch = "trunk"\nrelease_branch = "prod"\n')
+        self.assertTrue(delegate.is_protected_branch("trunk", str(self.repo)))
+        self.assertTrue(delegate.is_protected_branch("prod", str(self.repo)))
+        self.assertTrue(delegate.is_protected_branch("milestone/1-core", str(self.repo)))
+        self.assertFalse(delegate.is_protected_branch("feat/12-demo", str(self.repo)))
+
+    def test_check_fix_loop_review_and_replay(self) -> None:
+        run(["git", "checkout", "-q", "-b", "feat/5-work"], cwd=self.repo)
+        state_file = self.tmp / "calls.txt"
+        fake = self._make_fake_opencode(
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "prompt = args[-1]\n"
+            "sf = os.environ['TEST_STATE']\n"
+            "count = int(open(sf).read()) + 1 if os.path.exists(sf) else 1\n"
+            "open(sf, 'w').write(str(count))\n"
+            "if 'Review a delegated change' in prompt:\n"
+            "    print(json.dumps({'type': 'text', 'sessionID': 'rev_1', 'part': {'text': json.dumps({'verdict': 'pass', 'findings': [], 'notes': 'ok'})}}))\n"
+            "    sys.exit(0)\n"
+            "if count == 1:\n"
+            "    open('src/app.py', 'w').write('VALUE = 0\\n')\n"
+            "else:\n"
+            "    open('src/app.py', 'w').write('VALUE = 42\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 'ses_work', 'part': {'text': 'updated'}}))\n"
+            "print(json.dumps({'type': 'step_finish', 'sessionID': 'ses_work', 'part': {'cost': 0.0, 'tokens': {'input': 5, 'output': 3, 'cache': {'read': 1}}}}))\n"
+        )
+        prompt = self.tmp / "handoff.md"
+        prompt.write_text("Set VALUE to 42.\n")
+        env = clean_git_env({"OPENCODE_BIN": str(fake), "TEST_STATE": str(state_file)})
+        proc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--write",
+                "src",
+                "--check",
+                "python3 -c 'import sys; sys.path.insert(0, \"src\"); import app; assert app.VALUE == 42'",
+                "--review",
+                "always",
+                "--no-sandbox",
+                "--json",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["status"], "passed")
+        self.assertEqual(data["attempts"], 2)
+        self.assertEqual(data["review"]["verdict"], "pass")
+        self.assertTrue(data["check_passed"])
+
+        # Ledger stats use needs_orchestrator
+        stats = ledger.stats(ledger.entries(str(self.repo)))
+        self.assertEqual(stats[0]["needs_orchestrator"], 0)
+        self.assertEqual(stats[0]["passed"], 1)
+
+        # Replay at base commit in a temporary worktree
+        replay = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "--replay",
+                data["id"],
+                "--cwd",
+                str(self.repo),
+                "--no-sandbox",
+                "--json",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        rdata = json.loads(replay.stdout)
+        self.assertEqual(rdata["replay_of"], data["id"])
+
+    def test_scope_breach_and_unit_escalation_and_batch(self) -> None:
+        run(["git", "checkout", "-q", "-b", "feat/6-unit"], cwd=self.repo)
+        (self.repo / "other.txt").write_text("base\n")
+        run(["git", "add", "other.txt"], cwd=self.repo)
+        run(["git", "commit", "-q", "-m", "chore: other"], cwd=self.repo)
+
+        breach_bin = self._make_fake_opencode(
+            "import json\n"
+            "open('other.txt', 'w').write('oops\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 's1', 'part': {'text': 'done'}}))\n"
+        )
+        prompt = self.tmp / "p.md"
+        prompt.write_text("Edit src only.\n")
+        breach = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--write",
+                "src",
+                "--no-sandbox",
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"OPENCODE_BIN": str(breach_bin)}),
+        )
+        self.assertEqual(breach.returncode, 4)
+        run(["git", "checkout", "--", "other.txt"], cwd=self.repo)
+
+        # Unit escalation easy -> medium with on_fail = "next-tier"
+        esc_bin = self._make_fake_opencode(
+            "import json, sys\n"
+            "model = sys.argv[sys.argv.index('-m') + 1]\n"
+            "if 'hy4-flash-free' in model:\n"
+            "    open('src/app.py', 'w').write('VALUE = 1\\n')\n"
+            "else:\n"
+            "    open('src/app.py', 'w').write('VALUE = 99\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 's2', 'part': {'text': 'ok'}}))\n"
+        )
+        unit = self.tmp / "unit.toml"
+        unit.write_text(
+            'id = "u1"\n'
+            'tier = "easy"\n'
+            'handoff = "Set VALUE to 99."\n'
+            'write = ["src"]\n'
+            'check = "python3 -c \'import sys; sys.path.insert(0, \\"src\\"); import app; assert app.VALUE == 99\'"\n'
+            'max_attempts = 1\n'
+            'on_fail = "next-tier"\n'
+        )
+        esc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "--unit",
+                str(unit),
+                "--cwd",
+                str(self.repo),
+                "--no-sandbox",
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"OPENCODE_BIN": str(esc_bin)}),
+        )
+        self.assertEqual(esc.returncode, 0, esc.stderr)
+        entries = ledger.entries(str(self.repo))
+        self.assertEqual([e["tier"] for e in entries[-2:]], ["easy", "medium"])
+
+        # Batch dependency order & clash check
+        u_a = self.tmp / "a.toml"
+        u_b = self.tmp / "b.toml"
+        u_a.write_text('id = "a"\ntier = "easy"\nhandoff = "A"\nwrite = ["src/a"]\n')
+        u_b.write_text('id = "b"\ntier = "easy"\nhandoff = "B"\nwrite = ["src/b"]\ndepends_on = ["a"]\n')
+        units, order = delegate.batch_plan([str(u_b), str(u_a)], str(self.repo))
+        self.assertEqual(order, ["a", "b"])
+        self.assertTrue(delegate.clash(units["a"], units["b"]))  # same tree
+
+
+class ScopeValidationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="delegate-scopes-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        (self.repo / "src").mkdir()
+        (self.repo / "src/app.py").write_text("x = 1\n")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/guide.md").write_text("# Guide\n")
+        self.scopes = self.repo / ".agent-scopes.toml"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_scopes(self, text: str) -> list[str]:
+        self.scopes.write_text(text)
+        return scoping.validate_scopes(str(self.repo))
+
+    def test_validate_scopes_absent_and_valid(self) -> None:
+        self.assertEqual(scoping.validate_scopes(str(self.repo)), [])
+        errors = self.write_scopes(
+            '[scope.app]\nwrite = ["src"]\nread = ["docs"]\ncheck = "echo ok"\n'
+        )
+        self.assertEqual(errors, [])
+
+    def test_validate_scopes_syntax_keys_types_and_empty_scope(self) -> None:
+        errors = self.write_scopes("[scope.app\nwrite = [")
+        self.assertTrue(any("invalid TOML" in e for e in errors), errors)
+
+        errors = self.write_scopes('extra = "x"\n[scope.app]\nwrite = ["src"]\n')
+        self.assertTrue(any("unknown top-level keys" in e for e in errors), errors)
+
+        errors = self.write_scopes('scope = "nope"\n')
+        self.assertTrue(any("must be a table of named scopes" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope]\napp = "src"\n')
+        self.assertTrue(any("must be a table" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src"]\nfoo = 1\n')
+        self.assertTrue(any("unknown keys" in e for e in errors), errors)
+
+        for text, needle in [
+            ('[scope.app]\nwrite = "src"\n', "write must be a list"),
+            ('[scope.app]\nwrite = [123]\n', "non-empty strings"),
+            ('[scope.app]\nwrite = [""]\n', "non-empty strings"),
+            ('[scope.app]\nwrite = ["src"]\nread = [true]\n', "non-empty strings"),
+            ('[scope.app]\nwrite = ["src"]\ncheck = ["cmd"]\n', "check must be a non-empty string"),
+            ('[scope.app]\nwrite = ["src"]\ncheck = ""\n', "check must be a non-empty string"),
+            ('[scope.app]\ncheck = "echo ok"\n', "at least one write or read"),
+            ('[scope.app]\nwrite = []\n', "at least one write or read"),
+        ]:
+            errors = self.write_scopes(text)
+            self.assertTrue(any(needle in e for e in errors), (text, errors))
+
+    def test_validate_scopes_rejects_bad_paths_and_overlaps(self) -> None:
+        for path in ("/etc/passwd", r"\etc\passwd", "C:/tmp/file"):
+            errors = self.write_scopes(f"[scope.app]\nwrite = ['{path}']\n")
+            self.assertTrue(any("must be repository-relative" in e for e in errors), (path, errors))
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src/../docs"]\n')
+        self.assertTrue(any("must not contain '..'" in e for e in errors), errors)
+
+        for path in (".git", ".git/config", ".agent-delegate", ".agent-delegate/ledger.jsonl"):
+            errors = self.write_scopes(f'[scope.app]\nwrite = ["{path}"]\n')
+            self.assertTrue(any("targets protected path" in e for e in errors), (path, errors))
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["missing-path"]\n')
+        self.assertTrue(any("does not exist" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src", "./src/"]\n')
+        self.assertTrue(any("duplicate write path" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nread = ["docs", "docs/**"]\n')
+        self.assertTrue(any("duplicate read path" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src"]\nread = ["src/app.py"]\n')
+        self.assertTrue(any("already covered by write" in e for e in errors), errors)
+
+        errors = self.write_scopes('[scope.app]\nwrite = ["src"]\nread = ["docs"]\n')
+        self.assertEqual(errors, [])
+
+    def _summary_entry(self, scope, guard):
+        return {
+            "id": "run-1",
+            "harness": "opencode",
+            "model": "model",
+            "tier": "easy",
+            "result": {"secs": 1, "input_tokens": 10, "cached_tokens": 0, "output_tokens": 5},
+            "status": "scope_breach" if guard else "passed",
+            "attempts": 1,
+            "scope": scope,
+            "guard": guard,
+        }
+
+    def test_suggest_adjustment_unnamed_empty_named_and_no_mutation(self) -> None:
+        unnamed = scoping.suggest_adjustment(
+            scoping.Scope(write=["src"]),
+            ["other.txt", "./other.txt", "docs/guide.md", ""],
+        )
+        self.assertEqual(
+            unnamed["flags"],
+            ["--write docs/guide.md", "--write other.txt", "--write src"],
+        )
+        self.assertIsNone(unnamed["toml"])
+
+        empty = scoping.suggest_adjustment(scoping.Scope(write=["src"], name="app"), ["", "./"])
+        self.assertEqual(empty, {"flags": [], "toml": None})
+
+        self.scopes.write_text('[scope.app]\nwrite = ["src"]\nread = ["docs"]\n')
+        before = self.scopes.read_text()
+        named = scoping.suggest_adjustment(
+            {"name": "app", "write": ["src", "./src/"], "read": ["docs"]},
+            ["other.txt", "src", "docs/guide.md"],
+        )
+        self.assertEqual(
+            named["flags"],
+            ["--write docs/guide.md", "--write other.txt", "--write src"],
+        )
+        self.assertEqual(
+            named["toml"],
+            '[scope.app]\nwrite = ["docs/guide.md", "other.txt", "src"]',
+        )
+        self.assertEqual(self.scopes.read_text(), before)
+
+    def test_summary_scope_breach_suggests_read_only_adjustment(self) -> None:
+        self.scopes.write_text('[scope.app]\nwrite = ["src"]\nread = ["docs"]\n')
+        before = self.scopes.read_text()
+        inline = delegate.summary(
+            self._summary_entry({"name": None, "write": ["src"], "read": []}, ["other.txt"]),
+            "",
+            "done",
+            ".agent-delegate/runs/run-1",
+        )
+        self.assertIn("guard: outside the scope: other.txt", inline)
+        self.assertIn("suggest (inspect diff first; .agent-scopes.toml is not modified):", inline)
+        self.assertIn("flags: --write other.txt --write src", inline)
+        self.assertNotIn("[scope.", inline)
+
+        named = delegate.summary(
+            self._summary_entry({"name": "app", "write": ["src"], "read": ["docs"]}, ["other.txt"]),
+            "",
+            "done",
+            ".agent-delegate/runs/run-1",
+        )
+        self.assertIn("suggest (inspect diff first; .agent-scopes.toml is not modified):", named)
+        self.assertIn("flags: --write other.txt --write src", named)
+        self.assertIn("[scope.app]\n    write = [\"other.txt\", \"src\"]", named)
+        self.assertEqual(self.scopes.read_text(), before)
+
+        clean = delegate.summary(
+            self._summary_entry({"name": "app", "write": ["src"], "read": []}, []),
+            "",
+            "done",
+            ".agent-delegate/runs/run-1",
+        )
+        self.assertEqual(
+            clean,
+            "status: passed after 1 attempt(s)\n"
+            "run: run-1  opencode model  tier easy  1s  tokens in 10 cached 0 out 5\n"
+            "guard: ok\n"
+            "changed: nothing\n"
+            "report:\n"
+            "  done\n"
+            "artifacts: .agent-delegate/runs/run-1  "
+            "(ledger.py show run-1 --diff | --log | --check | --report)",
+        )
+        self.assertNotIn("suggest", clean)
+        self.assertNotIn("--write", clean)
+        self.assertNotIn("[scope.", clean)
+
+    def test_scope_and_delegate_validate_cli(self) -> None:
+        scope_script = DELEGATE_SCRIPTS / "scope.py"
+        delegate_script = DELEGATE_SCRIPTS / "delegate.py"
+        scope_cmd = [sys.executable, str(scope_script), "--validate", "--cwd", str(self.repo)]
+        delegate_cmd = [sys.executable, str(delegate_script), "--validate-scopes", "--cwd", str(self.repo)]
+
+        for cmd in (scope_cmd, delegate_cmd):
+            proc = run(cmd, cwd=self.tmp, env=clean_git_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        self.scopes.write_text('[scope.app]\nwrite = ["src"]\nread = ["docs"]\ncheck = "echo ok"\n')
+        for cmd in (scope_cmd, delegate_cmd):
+            proc = run(cmd, cwd=self.tmp, env=clean_git_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        self.scopes.write_text('[scope.app]\nwrite = ["missing-path"]\n')
+        proc = run(scope_cmd, cwd=self.tmp, env=clean_git_env())
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("does not exist", proc.stderr)
+
+        self.scopes.write_text("[scope.app\nwrite = [")
+        proc = run(delegate_cmd, cwd=self.tmp, env=clean_git_env())
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("invalid TOML", proc.stderr)
+
+
+class ToolsAndIntegrationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="delegate-int-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_run_check_mcp_and_jobs(self) -> None:
+        init = run_check_mcp.handle({"method": "initialize", "id": 1, "params": {}}, str(self.tmp), "echo hi")
+        self.assertEqual(init["serverInfo"]["name"], "delegate-check")
+        lst = run_check_mcp.handle({"method": "tools/list", "id": 2}, str(self.tmp), "echo hi")
+        self.assertEqual(lst["tools"][0]["name"], "run_check")
+        res = run_check_mcp.handle(
+            {"method": "tools/call", "id": 3, "params": {"name": "run_check"}}, str(self.tmp), "echo ok"
+        )
+        self.assertFalse(res["isError"])
+        self.assertIn("ok", res["content"][0]["text"])
+
+        repo = self.tmp / "jobrepo"
+        repo.mkdir()
+        init_git_repo(repo)
+        jobs.write(str(repo), "20261217T000000-abcd", status="done", exit=0, label="easy")
+        tbl = jobs.table(jobs.jobs(str(repo)))
+        self.assertIn("20261217T000000-abcd", tbl)
+        self.assertIn("done", tbl)
+
+    def test_install_script_links_prunes_and_skips(self) -> None:
+        agents_home = self.tmp / "agents_home"
+        claude_home = self.tmp / "claude_home"
+        (agents_home / "skills").mkdir(parents=True)
+        (claude_home / "skills").mkdir(parents=True)
+
+        # Existing non-symlink in claude_home should be skipped, stale symlink into ROOT pruned
+        (claude_home / "skills/delegate").mkdir()
+        stale = agents_home / "skills/removed-skill"
+        stale.symlink_to(ROOT / "skills/does-not-exist")
+
+        proc = run(
+            ["sh", str(INSTALL_SH)],
+            cwd=ROOT,
+            env=clean_git_env({"AGENTS_HOME": str(agents_home), "CLAUDE_HOME": str(claude_home)}),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((agents_home / "skills/delegate").is_symlink())
+        self.assertEqual((agents_home / "skills/delegate").resolve(), (ROOT / "skills/delegate").resolve())
+        self.assertFalse(stale.exists() or stale.is_symlink())
+        self.assertIn("skipped", proc.stderr)
+        self.assertFalse((claude_home / "skills/delegate").is_symlink())
+
+    def test_end_to_end_repo_standard_integration(self) -> None:
+        repo = self.tmp / "consumer"
+        proc = run([sys.executable, str(STANDARD), "new", str(repo), "--name", "consumer"], cwd=ROOT)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        init_git_repo(repo, branch="dev")
+        run(["git", "config", "core.hooksPath", "scripts/hooks"], cwd=repo)
+        (repo / "src").mkdir()
+        (repo / "src/mod.py").write_text("x = 1\n")
+        run(["git", "add", "."], cwd=repo)
+        run(["git", "commit", "-q", "-m", "chore: initial"], cwd=repo)
+        run(["git", "checkout", "-q", "-b", "feat/42-demo"], cwd=repo)
+
+        fake_opencode = self.tmp / "fake-opencode"
+        fake_opencode.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "open('src/mod.py', 'w').write('x = 2\\n')\n"
+            "print(json.dumps({'type': 'text', 'sessionID': 's42', 'part': {'text': 'done'}}))\n"
+        )
+        fake_opencode.chmod(0o755)
+
+        # Prompt includes a broken relative markdown link to prove docs.py skips committed handoffs.
+        prompt = self.tmp / "handoff.md"
+        prompt.write_text("Update `src/mod.py` ([broken-ref](nonexistent.md)).\n")
+        del_proc = run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(repo),
+                "--write",
+                "src",
+                "--check",
+                "python3 -c 'import sys; sys.path.insert(0, \"src\"); import mod; assert mod.x == 2'",
+                "--commit",
+                "feat(mod): set x to 2",
+                "--co-author",
+                "DeepSeek <noreply@opencode.ai>",
+                "--orchestrator",
+                "antigravity/gemini",
+                "--no-sandbox",
+            ],
+            cwd=repo,
+            env=clean_git_env({"OPENCODE_BIN": str(fake_opencode)}),
+        )
+        self.assertEqual(del_proc.returncode, 0, del_proc.stdout + del_proc.stderr)
+        self.assertIn("commit:", del_proc.stdout)
+
+        # 1) commit-msg injected Refs #42 and kept Co-Authored-By + AI-* trailers
+        msg = run(["git", "log", "-1", "--format=%B"], cwd=repo).stdout
+        self.assertIn("Refs #42", msg)
+        self.assertIn("Co-Authored-By: DeepSeek <noreply@opencode.ai>", msg)
+        self.assertIn("AI-Delegation-ID:", msg)
+
+        # 2) commits.sh passes
+        commits_chk = run(["sh", "scripts/check/commits.sh", "dev..HEAD"], cwd=repo)
+        self.assertEqual(commits_chk.returncode, 0, commits_chk.stdout + commits_chk.stderr)
+
+        # 3) docs.py passes despite broken link in committed .agent-delegate/handoffs/<sha>.md
+        docs_chk = run([sys.executable, "scripts/check/docs.py"], cwd=repo)
+        self.assertEqual(docs_chk.returncode, 0, docs_chk.stdout)
+
+        # 4) review_tier.py classifies .agent-delegate/* as light
+        tier_chk = run([sys.executable, "scripts/check/review_tier.py", "--files", ".agent-delegate/ledger.jsonl"], cwd=repo)
+        self.assertIn("tier=light", tier_chk.stdout)
+
+        # 5) history.py joins delegation trailer with git log cleanly
+        h_stats = history.stats(ledger.entries(str(repo)), history.rework(history.commits(str(repo))))
+        self.assertEqual(h_stats[0]["landed"], 1)
+        self.assertEqual(h_stats[0]["needs_orchestrator"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

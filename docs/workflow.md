@@ -30,12 +30,12 @@ flowchart TD
 
 1. File an issue if none exists. Small requests have one issue, one branch and one pull request.
 2. Branch `<type>/<n>-<slug>` from `dev`. Use `sh scripts/dev/start.sh <n>` (or `--new "<title>" --body-file <file>`) to create or continue the issue worktree.
-3. Commit by logical step with Conventional Commits, `Refs #n` and a `Co-Authored-By: <model> <noreply@vendor>` trailer like Anthropic's format, for example `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`. The commit-msg hook adds `Refs #n` from the branch and refuses a missing or malformed attribution trailer; CI checks the range. Name the model and vendor that actually wrote the commit.
-4. Push and open a draft PR with `sh scripts/dev/pr.sh --body-file <file>`. The script adds `Closes #n`, chooses `dev` or the issue's milestone branch as base, and prints the review tier. Agent-written bodies end with a line naming the generating tool.
-5. CI runs `check`. Run the reviewer agent named by `python3 scripts/dev/review_tier.py --pr <n>`, post its comment review with `gh pr review <n> --comment --body-file <file>`, and apply findings in one push.
+3. Commit by logical step with Conventional Commits and `Refs #n`. The `commit-msg` hook adds `Refs #n` from the branch; agent commits end with `Co-Authored-By: <Model> <noreply@vendor>`. Malformed `Co-Authored-By` trailers are always rejected; `require_attribution = true` in `.standard.toml` makes agent attribution mandatory on every commit and PR.
+4. Push and open a draft PR with `sh scripts/dev/pr.sh --body-file <file>`. The script adds `Closes #n`, chooses `dev` or the issue's milestone branch as base, and prints the review tier. Agent-written bodies end with a line naming the generating tool (`Generated with <tool>`).
+5. CI runs `check`. Run the reviewer agent named by `python3 scripts/check/review_tier.py --pr <n>`, post its comment review with `sh scripts/dev/review.sh <n> --body-file <file>`, and apply findings in one push.
 6. Mark the PR ready, run `sh scripts/dev/finish.sh <n>`, and let GitHub auto-merge once `check` and `review` pass on the head. Run `finish.sh` again or with `--wait` to remove the worktree/branch, fast-forward `dev` and close an issue left open by a milestone merge.
 7. Never merge locally, never push directly to `dev`, `master` or a milestone branch, never force-push one of those branches. On a conflict merge the base into the branch; do not rebase a pushed branch.
-8. Merge `dev` into `master` only by pull request. Include it in the same run when the request asks for release; otherwise wait for that request.
+8. Merge `dev` into `master` only by pull request via `sh scripts/dev/release.sh`. Include it in the same run when the request asks for release; otherwise wait for that request.
 
 ## Branch and worktree cleanup
 
@@ -80,6 +80,6 @@ flowchart LR
 
 ## Local tools
 
-`setup.sh` enables `scripts/hooks`. The hooks run the fast checks; CI is authoritative. `ci.sh` waits for checks and prints failed logs. `finish.sh --sweep` removes clean merged worktrees/branches whose remote branch is gone and keeps dirty or unmerged work.
+`setup.sh` enables `scripts/hooks`. The hooks run the fast checks; CI is authoritative. `ci.sh` waits for checks and prints failed logs. `review.sh` computes tiers or validates and posts verdicts. `release.sh` opens the `dev` into `master` release PR. `finish.sh --sweep` removes clean merged worktrees/branches whose remote branch is gone and keeps dirty or unmerged work. Shared `.standard.toml` lookups live in `scripts/lib/config.py`.
 
 See [testing.md](testing.md) and [review.md](review.md).

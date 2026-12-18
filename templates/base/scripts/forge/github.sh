@@ -7,22 +7,36 @@ case $cmd in setup | audit) ;; *) echo "usage: sh scripts/forge/github.sh setup|
 cd "$(git rev-parse --show-toplevel)"
 command -v gh >/dev/null 2>&1 || { echo "github.sh: gh is required" >&2; exit 1; }
 cfg() {
-    python3 - "$1" <<'PY'
-import sys, tomllib
-data = tomllib.load(open(".standard.toml", "rb"))
-key = sys.argv[1]
-value = data[key]
-if isinstance(value, bool):
-    print("true" if value else "false")
-elif isinstance(value, list):
-    print("\n".join(str(x) for x in value))
-else:
-    print(value)
-PY
+    python3 -B scripts/lib/config.py get "$@"
 }
-integration=$(cfg integration_branch)
-release=$(cfg release_branch)
-required=$(cfg required_checks | tr '\n' ' ')
+integration=$(cfg integration_branch dev)
+release=$(cfg release_branch master)
+required=$(cfg required_checks "check review" | tr '\n' ' ')
+merge_method=$(cfg merge_method merge)
+auto_merge=$(cfg auto_merge true)
+delete_head_branch=$(cfg delete_head_branch true)
+enforce_admins=$(cfg enforce_admins true)
+rulesets=$(cfg rulesets true)
+allow_merge=false
+allow_squash=false
+allow_rebase=false
+case $merge_method in
+    merge) allow_merge=true ;;
+    squash) allow_squash=true ;;
+    rebase) allow_rebase=true ;;
+    *) echo "github.sh: unsupported merge_method $merge_method" >&2; exit 1 ;;
+esac
+checks_json=$(python3 -B - <<'PY'
+import json
+import sys
+
+sys.path.insert(0, "scripts/lib")
+import config  # noqa: E402
+
+checks = config.load_config().get("required_checks", ["check", "review"])
+print(json.dumps([{"context": str(c)} for c in checks]))
+PY
+)
 labels="review:light review:standard review:deep bug enhancement documentation"
 
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)
@@ -34,6 +48,17 @@ ensure_label() {
         gh label create "$name" --color "$color" --description "$desc" >/dev/null
         echo "github.sh: created label $name"
     fi
+}
+
+ruleset_fail() {
+    err=$1
+    case $err in
+        *403* | *"Upgrade to GitHub Pro"*)
+            echo "github.sh: rulesets require GitHub Pro or a public repository; set rulesets = false in .standard.toml for private GitHub Free repositories" >&2
+            ;;
+    esac
+    [ -z "$err" ] || printf '%s\n' "$err" >&2
+    exit 1
 }
 
 ruleset_payload() {
@@ -65,10 +90,7 @@ ruleset_payload() {
       "parameters": {
         "strict_required_status_checks_policy": false,
         "do_not_enforce_on_create": false,
-        "required_status_checks": [
-          {"context": "check"},
-          {"context": "review"}
-        ]
+        "required_status_checks": $checks_json
       }
     },
     {"type": "deletion"},
@@ -81,11 +103,11 @@ EOF
 
 if [ "$cmd" = setup ]; then
     gh api --method PATCH "repos/$repo" \
-        -F allow_auto_merge=true \
-        -F delete_branch_on_merge=true \
-        -F allow_merge_commit=true \
-        -F allow_squash_merge=false \
-        -F allow_rebase_merge=false >/dev/null
+        -F "allow_auto_merge=$auto_merge" \
+        -F "delete_branch_on_merge=$delete_head_branch" \
+        -F "allow_merge_commit=$allow_merge" \
+        -F "allow_squash_merge=$allow_squash" \
+        -F "allow_rebase_merge=$allow_rebase" >/dev/null
     found=$(gh api "repos/$repo/branches/$release" --jq .name 2>/dev/null || true)
     if [ "$found" != "$release" ]; then
         base_sha=$(gh api "repos/$repo/git/ref/heads/$integration" --jq .object.sha)
@@ -99,17 +121,22 @@ if [ "$cmd" = setup ]; then
     ensure_label bug d73a4a "Something is not working"
     ensure_label enhancement a2eeef "New feature or request"
     ensure_label documentation 0075ca "Docs improvement"
-    includes=$(printf '"refs/heads/%s", "refs/heads/%s", "refs/heads/milestone/*"' "$integration" "$release")
-    payload=$(mktemp)
-    trap 'rm -f "$payload"' EXIT
-    ruleset_payload "$includes" > "$payload"
-    id=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' | head -n 1)
-    if [ -n "$id" ]; then
-        gh api --method PUT "repos/$repo/rulesets/$id" --input "$payload" >/dev/null
-        echo "github.sh: updated ruleset repo-standard"
+    if [ "$rulesets" = false ]; then
+        echo "github.sh: skipping rulesets (rulesets = false in .standard.toml)"
     else
-        gh api --method POST "repos/$repo/rulesets" --input "$payload" >/dev/null
-        echo "github.sh: created ruleset repo-standard"
+        includes=$(printf '"refs/heads/%s", "refs/heads/%s", "refs/heads/milestone/*"' "$integration" "$release")
+        payload=$(mktemp)
+        trap 'rm -f "$payload"' EXIT
+        ruleset_payload "$includes" > "$payload"
+        out=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' 2>&1) || ruleset_fail "$out"
+        id=$(printf '%s\n' "$out" | head -n 1)
+        if [ -n "$id" ]; then
+            out=$(gh api --method PUT "repos/$repo/rulesets/$id" --input "$payload" 2>&1) || ruleset_fail "$out"
+            echo "github.sh: updated ruleset repo-standard"
+        else
+            out=$(gh api --method POST "repos/$repo/rulesets" --input "$payload" 2>&1) || ruleset_fail "$out"
+            echo "github.sh: created ruleset repo-standard"
+        fi
     fi
     echo "github.sh: GitHub settings applied for $repo"
     exit 0
@@ -124,32 +151,39 @@ check_bool() {
     got=$(printf '%s' "$settings" | jq -r ".$field")
     [ "$got" = "$want" ] || bad "$field is $got, want $want"
 }
-check_bool allow_auto_merge true
-check_bool delete_branch_on_merge true
-check_bool allow_merge_commit true
-check_bool allow_squash_merge false
-check_bool allow_rebase_merge false
+check_bool allow_auto_merge "$auto_merge"
+check_bool delete_branch_on_merge "$delete_head_branch"
+check_bool allow_merge_commit "$allow_merge"
+check_bool allow_squash_merge "$allow_squash"
+check_bool allow_rebase_merge "$allow_rebase"
 got_default=$(printf '%s' "$settings" | jq -r .default_branch)
 [ "$got_default" = "$release" ] || bad "default_branch is $got_default, want $release"
 for l in $labels; do
     gh label list --limit 100 --json name --jq '.[].name' | grep -qx "$l" || bad "missing label $l"
 done
-rules=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' | head -n 1)
-if [ -z "$rules" ]; then
-    bad "ruleset repo-standard is missing"
+if [ "$rulesets" = false ]; then
+    echo "github.sh: skipping rulesets audit (rulesets = false in .standard.toml)"
 else
-    rs=$(gh api "repos/$repo/rulesets/$rules")
-    [ "$(printf '%s' "$rs" | jq -r .enforcement)" = active ] || bad "ruleset enforcement is not active"
-    [ "$(printf '%s' "$rs" | jq -r '.bypass_actors | length')" = 0 ] || bad "ruleset has bypass actors"
-    for ref in "refs/heads/$integration" "refs/heads/$release" "refs/heads/milestone/*"; do
-        printf '%s' "$rs" | jq -e --arg r "$ref" '.conditions.ref_name.include | index($r)' >/dev/null || bad "ruleset does not include $ref"
-    done
-    for ctx in $required; do
-        printf '%s' "$rs" | jq -e --arg c "$ctx" '.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == $c)' >/dev/null || bad "required check $ctx missing from ruleset"
-    done
-    printf '%s' "$rs" | jq -e '.rules[] | select(.type == "pull_request") | .parameters.required_review_thread_resolution == true' >/dev/null || bad "ruleset does not resolve conversations"
-    printf '%s' "$rs" | jq -e '.rules[] | select(.type == "deletion")' >/dev/null || bad "ruleset does not block deletions"
-    printf '%s' "$rs" | jq -e '.rules[] | select(.type == "non_fast_forward")' >/dev/null || bad "ruleset does not block force-push"
+    out=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "repo-standard") | .id' 2>&1) || ruleset_fail "$out"
+    rules=$(printf '%s\n' "$out" | head -n 1)
+    if [ -z "$rules" ]; then
+        bad "ruleset repo-standard is missing"
+    else
+        rs=$(gh api "repos/$repo/rulesets/$rules")
+        [ "$(printf '%s' "$rs" | jq -r .enforcement)" = active ] || bad "ruleset enforcement is not active"
+        if [ "$enforce_admins" = true ]; then
+            [ "$(printf '%s' "$rs" | jq -r '.bypass_actors | length')" = 0 ] || bad "ruleset has bypass actors"
+        fi
+        for ref in "refs/heads/$integration" "refs/heads/$release" "refs/heads/milestone/*"; do
+            printf '%s' "$rs" | jq -e --arg r "$ref" '.conditions.ref_name.include | index($r)' >/dev/null || bad "ruleset does not include $ref"
+        done
+        for ctx in $required; do
+            printf '%s' "$rs" | jq -e --arg c "$ctx" '.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == $c)' >/dev/null || bad "required check $ctx missing from ruleset"
+        done
+        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "pull_request") | .parameters.required_review_thread_resolution == true' >/dev/null || bad "ruleset does not resolve conversations"
+        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "deletion")' >/dev/null || bad "ruleset does not block deletions"
+        printf '%s' "$rs" | jq -e '.rules[] | select(.type == "non_fast_forward")' >/dev/null || bad "ruleset does not block force-push"
+    fi
 fi
 [ "$problems" = 0 ] || exit 1
 echo "github.sh: audit ok for $repo"

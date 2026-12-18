@@ -1,10 +1,11 @@
 #!/bin/sh
 # Fails when a non-merge commit in the range has a bad header, no issue reference (#n)
-# or no Co-Authored-By model/vendor trailer.
-# Usage: sh scripts/check/commits.sh [base..head]   (default: origin/dev..HEAD)
+# or an invalid/missing Co-Authored-By trailer when required.
+# Usage: sh scripts/check/commits.sh [base..head]   (default: origin/{{integration_branch}}..HEAD)
 set -eu
 cd "$(git rev-parse --show-toplevel)"
-range=${1:-origin/dev..HEAD}
+range=${1:-origin/{{integration_branch}}..HEAD}
+require_attr=$(python3 scripts/lib/config.py get require_attribution false)
 bad=0
 for sha in $(git rev-list --no-merges "$range"); do
     header=$(git log -1 --format=%s "$sha")
@@ -14,9 +15,11 @@ for sha in $(git rev-list --no-merges "$range"); do
         continue
     fi
     body=$(git log -1 --format=%B "$sha")
-    if ! printf '%s\n' "$body" | grep -Eq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then
-        echo "$(git log -1 --format='%h %s' "$sha") has no Co-Authored-By model/vendor trailer"
-        bad=1
+    if printf '%s\n' "$body" | grep -Eiq '^Co-Authored-By:' || [ "$require_attr" = true ]; then
+        if ! printf '%s\n' "$body" | grep -Eiq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then
+            echo "$(git log -1 --format='%h %s' "$sha") has missing or invalid Co-Authored-By trailer"
+            bad=1
+        fi
     fi
     case $header in 'Revert "'*) continue ;; esac
     if ! printf '%s\n' "$body" | grep -Eq '(^|[^[:alnum:]])#[0-9]+([^[:alnum:]_]|$)'; then
@@ -25,6 +28,6 @@ for sha in $(git rev-list --no-merges "$range"); do
     fi
 done
 [ "$bad" = 0 ] || {
-    echo "commits must use Conventional Commits headers, carry Refs #n and end with Co-Authored-By: <model> <noreply@vendor>" >&2
+    echo "commits must use Conventional Commits headers and carry Refs #n (and valid Co-Authored-By when attributed or required)" >&2
     exit 1
 }

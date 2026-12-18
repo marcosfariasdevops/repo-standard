@@ -1,0 +1,24 @@
+# A unit contract: run it with `python3 scripts/delegate.py --unit <this file>`.
+# Paths are relative to this file. Only id, tier and one of handoff / handoff_file are required;
+# flags given beside --unit override what the file says.
+
+id = "feed-offline"                  # letters, digits, . _ -; recorded in the ledger as unit
+goal = "Feed works offline"          # one line, for people reading the plan; not sent to the engine
+tier = "medium"                      # easy, medium, hard (explore and review with a routing profile)
+# engine = "opencode"                # opencode, codex or claude (else profile's, else DELEGATE_ENGINE)
+# plan = "free"                      # routing profile
+handoff_file = "feed-offline.md"     # or: handoff = """..."""  (templates/handoff.md is the shape)
+# explore = true                     # read-only exploration with the short report
+# continue = "feed-explore"          # continue the engine session of that unit's last run
+# allow_gh = false                   # opt-in: inject host GitHub token as GH_TOKEN (needs network)
+write = ["app/feed"]                 # or: scope = "<name in .agent-scopes.toml>"
+read = ["core/net"]
+check = "python3 -m unittest discover -s tests -t tests"
+max_attempts = 3
+timeout = 1800
+review = "auto"                      # auto (hard units), always, never
+on_fail = "stop"                     # or next-tier: one more run a tier up after a failed check or review
+commit = "feat(feed): work offline"  # commit on pass, on the unit's branch (hooks add Refs #n)
+# co_author = "Model <noreply@vendor>" # optional Co-Authored-By trailer
+# cwd = "../repo.worktrees/feat-142-feed-offline"
+depends_on = []                      # unit ids that must pass first (batch runs)

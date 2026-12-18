@@ -7,7 +7,22 @@ import sys
 from pathlib import Path
 
 LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
-SKIP_DIRS = {".git", "node_modules", ".venv", "build", "target", "__pycache__", ".gradle", ".kotlin"}
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+SKIP_DIRS = {
+    ".git",
+    ".agent-delegate",
+    "node_modules",
+    ".venv",
+    "build",
+    "target",
+    "dist",
+    ".astro",
+    ".serena",
+    "__pycache__",
+    ".gradle",
+    ".kotlin",
+}
 
 
 def main() -> int:
@@ -17,7 +32,18 @@ def main() -> int:
         if any(part in SKIP_DIRS for part in path.parts):
             continue
         text = path.read_text(errors="replace")
+        fence = None
         for lineno, line in enumerate(text.splitlines(), 1):
+            match = FENCE.match(line)
+            if fence is not None:
+                char, length = fence
+                if match and match.group(1)[0] == char and len(match.group(1)) >= length and not match.group(2).strip():
+                    fence = None
+                continue
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                fence = (match.group(1)[0], len(match.group(1)))
+                continue
+            line = INLINE_CODE.sub("", line)
             for match in LINK.finditer(line):
                 target = match.group(1)
                 if target.startswith(("http://", "https://", "mailto:", "#", "{{")):

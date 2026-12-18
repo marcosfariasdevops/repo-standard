@@ -2,7 +2,7 @@
 
 Standalone standard for GitHub repositories: one workflow, formal checks, automatic review tiers and GitHub configuration as code. It has no dependency on `claude-dev-skills` or any other repository. It works with any coding agent and with plain `git`/`gh`.
 
-- `AGENTS.md` is the portable rule file. `CLAUDE.md` imports it for Claude Code. Codex, Antigravity and other agents use `AGENTS.md` and the generated role files.
+- `AGENTS.md` is the portable rule file. `CLAUDE.md` imports it for Claude Code. Codex and other tools read `AGENTS.md` and the generated role files configured in `.standard.toml`.
 - `standard.py` creates, syncs and checks repositories. A repo consumes the standard through managed files and blocks, not by importing this project.
 - Every adopted repo gets git hooks, CI checks, a required `review` status, scripts for issues/worktrees/PRs/merge/cleanup, and a forge setup/audit script for GitHub.
 
@@ -10,10 +10,13 @@ Standalone standard for GitHub repositories: one workflow, formal checks, automa
 
 - `standard.py`: CLI (`new`, `sync`, `check`, `profiles`).
 - `templates/base/`: managed files written into a repo: hooks, checks, workflow scripts, GitHub workflows/templates, role prompts and `AGENTS.md` blocks.
+- `skills/`: optional companion Agent Skills kept outside `templates/base/` (starting with `skills/delegate/`), installed globally via `scripts/skills/install.sh`.
 - `profiles/`: stack profiles. `generic` ships no stack check; add `scripts/check/stack.sh` in the repo for its tests/lint/build.
 - `docs/workflow.md`: the flow and invariants.
+- `docs/testing.md`: local checks, hooks, CI gates and review tier scope.
 - `docs/review.md`: light, standard and deep review tiers.
 - `docs/agents.md`: universal agent files and generators.
+- `docs/skill/delegate.md`: delegate skill sandbox model and flow diagrams.
 - `docs/forge.md`: GitHub rulesets, labels and audit.
 - `docs/adr/`: decisions behind the standard.
 
@@ -22,7 +25,6 @@ Standalone standard for GitHub repositories: one workflow, formal checks, automa
 ```sh
 python3 /path/to/repo-standard/standard.py new ../my-project --name my-project --description "What it is"
 cd ../my-project
-git init -b dev                  # new does this when .git is absent
 # create the GitHub repo (private by default) and push dev
 gh repo create <owner>/my-project --private --source . --remote origin --push
 sh scripts/dev/setup.sh
@@ -39,12 +41,14 @@ python3 /path/to/repo-standard/standard.py check /path/to/repo
 
 `sync` updates managed files and `<!-- standard:begin ... -->` blocks, preserves text outside blocks, regenerates agent files and refreshes `.standard.lock`. `check` fails on drift, missing executable bits or stale generated agents. Files or blocks listed in `.standard.toml` `own` are left to the repository.
 
+Optional `.standard.toml` keys customize generated agents and enforcement: `agents`, `[agent_adapters.<target>.<tier>]`, `require_attribution`, `required_checks`, and `own`. See [docs/agents.md](docs/agents.md) and [.standard.toml](.standard.toml).
+
 ## Standard checks
 
 CI requires `check` and `review` on protected branches:
 
-- `check`: Conventional Commits, `Refs #n` and `Co-Authored-By: <model> <noreply@vendor>` trailers, PR branch/base/body policy, secret scan, docs links, shell/Python lint, generated-agent drift, `.standard.lock` and `scripts/check/stack.sh`.
-- `review`: a verdict on the current head at the tier `review_tier.py` computes from the diff. Light, standard and deep roles come from `.agents/roles/` and are rendered for Claude Code, Codex and Antigravity.
+- `check`: Conventional Commits, `Refs #n`, optional `Co-Authored-By` / tool attribution (`require_attribution`), PR branch/base/body policy, secret scan, docs links, shell/Python lint, generated-agent drift, `.standard.lock` and `scripts/check/stack.sh`.
+- `review`: a verdict on the current head at the tier `scripts/check/review_tier.py` computes from the diff. Light, standard and deep roles come from `.agents/roles/` and are rendered for the configured `agents` targets.
 
 ## GitHub protection
 
@@ -59,4 +63,12 @@ python3 standard.py check .
 
 Run `standard.py sync .` after changing templates, then commit the managed files and `.standard.lock` together.
 
-Generated with Claude Code
+## Companion skills
+
+`skills/delegate/` provides an orchestrator-neutral multi-engine delegation skill (`opencode`, `codex`, `claude`) that complements the repository workflow without being copied into consumer repos or `.standard.lock`. Install it into `~/.agents/skills/` and `~/.claude/skills/` with:
+
+```sh
+sh scripts/skills/install.sh
+```
+
+See [docs/skill/delegate.md](docs/skill/delegate.md), [skills/delegate/README.md](skills/delegate/README.md) and [docs/agents.md](docs/agents.md).

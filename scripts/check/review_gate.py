@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """Checks the review gate for a pull request.
 
-Usage: python3 scripts/dev/review_gate.py --pr <n> [--head <sha>]
+Usage: python3 scripts/check/review_gate.py --pr <n> [--head <sha>]
 Exits 0 only when the current head has an approving verdict at the tier the round needs.
 """
 from __future__ import annotations
 
 import argparse
-import json
-import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import review_tier  # noqa: E402
 
@@ -41,10 +40,10 @@ def main() -> int:
     reviews = result.get("reviews", [])
     latest = None
     for review in reviews:
-        if (review.get("author") or {}).get("login") == author:
+        if review_tier.is_trusted_reviewer(review, author):
             latest = review
     if latest is None:
-        return fail(f"#{args.pr} has no review by its author; run {review_tier.AGENTS.get(need, 'reviewer-standard')} (needs {need})")
+        return fail(f"#{args.pr} has no trusted review; run {review_tier.AGENTS.get(need, 'reviewer-standard')} (needs {need})")
     parsed = review_tier.parse_verdict(latest.get("body") or "")
     if parsed is None:
         return fail(f"#{args.pr}: latest review has no valid verdict first line; needs {need} ({review_tier.AGENTS.get(need, '')})")

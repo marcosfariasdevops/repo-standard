@@ -1,0 +1,55 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "summary",
+    "files",
+    "symbols",
+    "risks",
+    "questions",
+    "check"
+  ],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "What the code does where the task lands, in at most five sentences."
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "why"],
+        "properties": {
+          "path": { "type": "string" },
+          "why": { "type": "string" }
+        }
+      }
+    },
+    "symbols": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "path", "why"],
+        "properties": {
+          "name": { "type": "string" },
+          "path": { "type": "string" },
+          "why": { "type": "string" }
+        }
+      }
+    },
+    "risks": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "questions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "check": {
+      "type": ["string", "null"],
+      "description": "The command that would prove the task done, if the repository has one."
+    }
+  }
+}
