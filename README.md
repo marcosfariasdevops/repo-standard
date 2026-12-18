@@ -16,6 +16,7 @@ Standalone standard for GitHub repositories: one workflow, formal checks, automa
 - `docs/testing.md`: local checks, hooks, CI gates and review tier scope.
 - `docs/review.md`: light, standard and deep review tiers.
 - `docs/agents.md`: universal agent files and generators.
+- `docs/skill/delegate.md`: delegate skill sandbox model and flow diagrams.
 - `docs/forge.md`: GitHub rulesets, labels and audit.
 - `docs/adr/`: decisions behind the standard.
 
@@ -70,4 +71,4 @@ Run `standard.py sync .` after changing templates, then commit the managed files
 sh scripts/skills/install.sh
 ```
 
-See [skills/delegate/README.md](skills/delegate/README.md) and [docs/agents.md](docs/agents.md).
+See [docs/skill/delegate.md](docs/skill/delegate.md), [skills/delegate/README.md](skills/delegate/README.md) and [docs/agents.md](docs/agents.md).

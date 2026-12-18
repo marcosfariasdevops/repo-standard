@@ -48,4 +48,4 @@ CI checks that the generated files match the role source.
 - `.agent-delegate/`: committed `ledger.jsonl` and `handoffs/<sha256>.md` (`docs.py` ignores `.agent-delegate/`, and `review_tier.py` classifies `.agent-delegate/*` as `light`).
 - `scripts/hooks/commit-msg` and `scripts/check/commits.sh`: automatically inject `Refs #n` on `<type>/<n>-<slug>` branches and validate `Co-Authored-By:` case-insensitively.
 
-See [skills/delegate/README.md](../skills/delegate/README.md).
+See [skill/delegate.md](skill/delegate.md) for the sandbox model and Mermaid flows, and [skills/delegate/README.md](../skills/delegate/README.md) for install and skill entry points.
