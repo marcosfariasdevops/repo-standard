@@ -1268,6 +1268,11 @@ class ToolsAndIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue((agents_home / "skills/delegate").is_symlink())
+        for home in (agents_home, claude_home):
+            skill = home / "skills/milestone"
+            self.assertTrue(skill.is_symlink())
+            for path in ("SKILL.md", "assets/milestone-template.md", "assets/issue-template.md"):
+                self.assertTrue((skill / path).is_file(), path)
         self.assertEqual((agents_home / "skills/delegate").resolve(), (ROOT / "skills/delegate").resolve())
         self.assertFalse(stale.exists() or stale.is_symlink())
         self.assertIn("skipped", proc.stderr)
