@@ -9,20 +9,21 @@ How a run reaches an engine, how tiers map to models, and how each unit is held 
 | `opencode` (default) | `opencode run --standalone --auto --format json` | `bwrap` (read-only `/`, `$HOME` masked via `--tmpfs` exposing only OpenCode dirs/binary and the worktree, writable `--write` + build outputs, `.git` read-only, masked reads; denied files and Docker sockets overlaid with an empty regular `0o444` mask file instead of `/dev/null`; `$XDG_RUNTIME_DIR` masked via `--tmpfs` when safe) | Uses free models by default (`--show-models`); non-free or metered models require a flat routing profile or `--allow-paid`. Accepts optional `effort` (`low`, `medium`, `high`, `xhigh`, `max`), passed as `-m <model>#<effort>`. Scoped runs set `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_CONFIG_CONTENT='{"mcp":{}}'` to ignore project config and host MCP servers. |
 | `codex` | `codex exec --json` | `permissions.delegate.filesystem` + `permissions.delegate.network.enabled=false` profile (or `workspace-write` / `read-only`) | Takes `model` and `effort` (`low`, `medium`, `high`, `xhigh`, `max`). Supports `run_check` MCP tool and `--output-schema`. Scoped runs cannot clear inherited MCP servers: Codex CLI merges `-c` overrides into `~/.codex/config.toml` tables, so `-c mcp_servers={}` does not remove host `mcp_servers`. |
 | `claude` | `claude -p --output-format stream-json` | `--settings` sandbox (`failIfUnavailable: true`, `allowUnsandboxedCommands: false`, `Edit`/`Read` rules, `WebFetch`/`WebSearch`/`git commit`/`git push` denied) | Takes `model` and `effort`. Supports `run_check` MCP tool, `--allow-domain`, `--permission-mode`, and `--max-budget-usd`. Always passes `--strict-mcp-config` so host/project MCP servers stay out. |
+| `agy` | `agy --output-format json --mode accept-edits --no-server --settings <session JSON> -p <prompt>`, resumed with `--conversation <id>` | `bwrap`, as for `opencode`, but exposing under the masked `$HOME` only `~/.gemini/antigravity-cli` (auth and state) and the `agy` binary. `--no-server` keeps a shared `agy` server outside the sandbox from running the turn. agy's own `--sandbox` has no effect nested in `bwrap` (tested with agy 1.6.1: commands were still soft-denied), so it is not passed and `enableTerminalSandbox` is `false`. | Model IDs carry the effort (`gemini-4-carbon-medium`, from `agy models`), so `agy` is not an effort engine: an optional `effort` replaces the model's effort suffix, or goes to `--effort` when the model has none. The session `--settings` (never saved) allow `write_file` only on the unit's write paths and outputs, plus `command(<check>)`; they deny `mcp(*)` (host MCP servers stay out), `read_url`/`execute_url`/`download_url`, `git commit`, `git push`, writes to `.git` and reads of blocked paths, and set `trustedWorkspaces = []`, `useG1Credits = false`. Every other shell command is soft-denied in headless mode, and the prompt says so. agy exits `0` when it soft-denies a tool; delegate reads `denied_actions`, a status other than `SUCCESS` and the stderr notice, and fails the round. Sandboxed runs set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` because the desktop keyring (D-Bus) is masked: run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` once so a file token exists in `~/.gemini/antigravity-cli`. A sign-in failure is not retried. `--no-sandbox` skips `bwrap` and uses the keyring login. |
 
 ## Built-in tier defaults
 
 Used when `~/.config/delegate/routing.toml` is absent or `--tiers` is passed:
 
-| Tier | `opencode` | `codex` | `claude` |
-| --- | --- | --- | --- |
-| `easy` | `opencode/hy4-flash-free` | `gpt-6.2-sol`, `low` | `claude-sonnet-5-5`, `low` |
-| `medium` | `opencode/deepseek-v4.1-flash-free` | `gpt-6.2-sol`, `medium` | `claude-opus-5-5`, `medium` |
-| `hard` | `opencode/deepseek-v4.1-flash-free` | `gpt-6.2-sol`, `high` | `claude-opus-5-5`, `xhigh` |
+| Tier | `opencode` | `codex` | `claude` | `agy` |
+| --- | --- | --- | --- | --- |
+| `easy` | `opencode/hy4-flash-free` | `gpt-6.2-sol`, `low` | `claude-sonnet-5-5`, `low` | `gemini-4-hydrogen-low` |
+| `medium` | `opencode/deepseek-v4.1-flash-free` | `gpt-6.2-sol`, `medium` | `claude-opus-5-5`, `medium` | `gemini-4-carbon-medium` |
+| `hard` | `opencode/deepseek-v4.1-flash-free` | `gpt-6.2-sol`, `high` | `claude-opus-5-5`, `xhigh` | `gemini-4-neon-high` |
 
 Override defaults in `~/.config/delegate/tiers.json` (`$DELEGATE_TIERS` or `--tiers`) or use a routing profile in `~/.config/delegate/routing.toml` (`$DELEGATE_ROUTING` or `--plan`), copied from [templates/routing.toml](../templates/routing.toml).
 
-- Each provider specifies `engine` (`opencode`, `codex`, `claude`) and `billing` (`free`, `flat`, `metered`), and optional `co_author = "Name <email>"`.
+- Each provider specifies `engine` (`opencode`, `codex`, `claude`, `agy`) and `billing` (`free`, `flat`, `metered`), and optional `co_author = "Name <email>"`.
 - Each tier in a profile maps to an ordered list of models on a single engine: the first runs, and the rest act as fallbacks on rate/usage limits or transient errors.
 
 ## Scope and `.agent-scopes.toml`

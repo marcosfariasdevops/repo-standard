@@ -6,7 +6,7 @@ Command-line flags, execution loop, background jobs, unit contracts, batches, an
 
 ```sh
 python3 scripts/delegate.py <easy|medium|hard> --prompt-file <handoff.md> --cwd <worktree> \
-  [--engine opencode|codex|claude] [--plan <profile>] \
+  [--engine opencode|codex|claude|agy] [--plan <profile>] \
   [--scope <name> | --write <path>... --read <path>...] [--check "<cmd>"] \
   [--no-read-block] [--model <m>] [--effort <e>] \
   [--max-attempts <n>] [--timeout <s>] [--max-retries <n>] [--max-wait <s>] \

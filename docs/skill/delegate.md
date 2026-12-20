@@ -1,6 +1,6 @@
 # Delegate skill
 
-`skills/delegate/` is a portable, orchestrator-neutral skill for bounded implementation work. The orchestrator plans and reviews; an implementer engine (`opencode`, `codex` or `claude`) explores, edits within a strict file scope, runs its check, fixes failures and leaves changes in the unit's worktree.
+`skills/delegate/` is a portable, orchestrator-neutral skill for bounded implementation work. The orchestrator plans and reviews; an implementer engine (`opencode`, `codex`, `claude` or `agy`) explores, edits within a strict file scope, runs its check, fixes failures and leaves changes in the unit's worktree.
 
 Skill entry points:
 
@@ -68,8 +68,9 @@ Validate `.agent-scopes.toml` before delegating with `python3 skills/delegate/sc
 | `opencode` (default) | `opencode run --standalone --auto --format json --archived` wrapped in `bwrap` | Read-only `/`; only write paths and toolchain outputs bound writable; `$HOME` replaced by `--tmpfs` with only OpenCode directories writable and minimal read-only binds for the binary and its shebang interpreter; `/tmp` masked unless the worktree lives under `/tmp`; denied reads become a `--tmpfs` directory or an empty regular `0o444` mask file (never `/dev/null`); `$XDG_RUNTIME_DIR` masked by `--tmpfs` when it does not cover `/run/systemd`, is not `/`, and does not overlap `--cwd`; existing `/var/run/docker.sock` and `/run/docker.sock` masked with the same regular file (deduplicated by realpath); `.git` paths re-bound read-only after writable binds | Network stays open for model API and `gh`. Scoped runs set `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_CONFIG_CONTENT='{"mcp":{}}'` to ignore project config and host MCP servers. `bwrap` missing exits `3` unless `--no-sandbox` is passed; `--no-sandbox` skips bubblewrap and leaves only the post-run guard. |
 | `codex` | `codex exec -C <cwd> --json` with `approval_policy="never"` | Scoped runs use `default_permissions="delegate"` and `permissions.delegate.filesystem`: `:root` read, `:tmpdir`/`:slash_tmp` write, write paths and outputs `write`, denied reads `deny`. Unscoped runs use `-s workspace-write`, or `-s read-only` for review. | Scoped runs set `permissions.delegate.network.enabled=false` and cannot isolate MCP servers: Codex CLI merges `-c` overrides into the `~/.codex/config.toml` tables, so `-c mcp_servers={}` does not clear inherited host MCP servers. |
 | `claude` | `claude -p --output-format stream-json` with `--settings` and `--strict-mcp-config` | Sandbox is enabled with `failIfUnavailable: true`, `autoAllowBashIfSandboxed: true` and `allowUnsandboxedCommands: false`. Scoped runs allow `Edit` only on write paths and outputs, deny `Read` on blocked paths, and deny writes to `.git` and paths outside the scope. Read-only runs use `--permission-mode plan`; scoped writes use `dontAsk`. | Network is a strict allowlist, empty by default unless `--allow-domain <host>` is repeated. `WebFetch`, `WebSearch`, `Bash(git commit *)` and `Bash(git push *)` are denied. |
+| `agy` | `agy --output-format json --mode accept-edits --no-server --settings <session JSON> -p <prompt>` wrapped in `bwrap`; fix rounds resume with `--conversation <id>` | Same `bwrap` prefix as OpenCode, but under the masked `$HOME` only `~/.gemini/antigravity-cli` is bound writable (auth, conversations, logs) besides the read-only binary. The session `--settings` (never saved) allow `write_file` only on write paths and outputs, deny writes to `.git` and reads of blocked paths, and set `trustedWorkspaces = []` so workspace MCP servers and hooks stay off. agy auto-approves workspace edits in `accept-edits` mode, so `bwrap` and the guard hold the scope. agy's own `--sandbox` has no effect nested in `bwrap` (tested with agy 1.6.1) and is not passed. | Network stays open for the model API. `mcp(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, `command(git commit)` and `command(git push)` are denied; the only allowed command is the check. `--no-server` keeps a shared agy server, which runs outside the sandbox, from running the turn. Sandboxed runs set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`: the keyring is on the masked D-Bus session bus, so sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login`. `--no-sandbox` skips `bwrap` and uses the keyring. |
 
-`--no-sandbox` applies to the OpenCode `bwrap` wrapper. Codex and Claude rely on their own native permission profiles. Claude always passes `--strict-mcp-config`, so host and project MCP servers stay out unless `run_check` is configured. Scoped OpenCode runs set `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_CONFIG_CONTENT='{"mcp":{}}'`, ignoring project config and host MCP servers by default. Scoped Codex runs cannot clear inherited MCP servers: Codex CLI merges `-c` overrides into the `~/.codex/config.toml` tables, so `-c mcp_servers={}` does not replace host `mcp_servers` entries. `--cwd /` and `--cwd "$HOME"` are refused with exit `2`, even with `--dry-run`.
+`--no-sandbox` applies to the OpenCode and agy `bwrap` wrappers. Codex and Claude rely on their own native permission profiles. Claude always passes `--strict-mcp-config`, so host and project MCP servers stay out unless `run_check` is configured. Scoped OpenCode runs set `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_CONFIG_CONTENT='{"mcp":{}}'`, ignoring project config and host MCP servers by default. Scoped Codex runs cannot clear inherited MCP servers: Codex CLI merges `-c` overrides into the `~/.codex/config.toml` tables, so `-c mcp_servers={}` does not replace host `mcp_servers` entries. `--cwd /` and `--cwd "$HOME"` are refused with exit `2`, even with `--dry-run`.
 
 ### Check execution
 
@@ -87,9 +88,11 @@ flowchart LR
     D -->|"opencode"| B["bwrap: ro /, tmpfs HOME, writable write paths, ro .git"]
     D -->|"codex"| C["permissions.delegate filesystem + no network"]
     D -->|"claude"| L["--settings sandbox + deny rules + domain allowlist"]
+    D -->|"agy"| Y["bwrap: tmpfs HOME + agy state dir; session --settings rules"]
     B --> W["Unit worktree"]
     C --> W
     L --> W
+    Y --> W
     W --> G{"scope.guard()"}
     G -->|"only write paths"| K["Check outside sandbox"]
     G -->|"outside write"| X["scope_breach: exit 4"]
@@ -109,7 +112,7 @@ flowchart LR
 | `review_failed` | `7` | Independent review still found blocking findings after retry rounds. |
 | `not committed` | `6` | `--commit` refused a protected branch or a git hook failed. |
 | `timeout` | `124` | Engine exceeded `--timeout` after its one wrap-up resume. |
-| `engine_error` | engine code | Engine failed with a non-transient error. |
+| `engine_error` | engine code | Engine failed with a non-transient error. agy also ends here, with exit `1`, when it soft-denies a tool (exit `0`) or reports a status other than `SUCCESS`. |
 
 Protected branches for `--commit` are `main`, `master`, `dev`, `develop`, `milestone/*`, plus `integration_branch` and `release_branch` from `.standard.toml`. The commit includes the changed files, `.agent-delegate/ledger.jsonl`, `.agent-delegate/.gitignore` and the saved handoff; trailers include `Co-Authored-By` when configured and `AI-*` metadata from the run.
 

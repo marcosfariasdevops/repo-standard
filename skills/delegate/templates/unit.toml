@@ -5,7 +5,7 @@
 id = "feed-offline"                  # letters, digits, . _ -; recorded in the ledger as unit
 goal = "Feed works offline"          # one line, for people reading the plan; not sent to the engine
 tier = "medium"                      # easy, medium, hard (explore and review with a routing profile)
-# engine = "opencode"                # opencode, codex or claude (else profile's, else DELEGATE_ENGINE)
+# engine = "opencode"                # opencode, codex, claude or agy (else profile's, else DELEGATE_ENGINE)
 # plan = "free"                      # routing profile
 handoff_file = "feed-offline.md"     # or: handoff = """..."""  (templates/handoff.md is the shape)
 # explore = true                     # read-only exploration with the short report

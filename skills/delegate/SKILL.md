@@ -1,11 +1,11 @@
 ---
 name: delegate
-description: Hand bounded coding tasks from any orchestrator (Antigravity, OpenCode, Codex, Claude Code, or CLI) to an implementer engine (OpenCode, Codex, or Claude Code) at a tier's model, held to a file scope in its own worktree, with check/fix retries, unit review, ledger tracking, and repo-standard git workflow integration. Use for /delegate, or when splitting planning/review from bounded implementation on cheaper, free, or specialized models.
+description: Hand bounded coding tasks from any orchestrator (Antigravity, OpenCode, Codex, Claude Code, or CLI) to an implementer engine (OpenCode, Codex, Claude Code, or the Antigravity CLI `agy`) at a tier's model, held to a file scope in its own worktree, with check/fix retries, unit review, ledger tracking, and repo-standard git workflow integration. Use for /delegate, or when splitting planning/review from bounded implementation on cheaper, free, or specialized models.
 ---
 
 # delegate
 
-Orchestrator plans, settles design, and reviews; an implementer engine (`opencode`, `codex`, or `claude`) explores, writes code, runs checks, fixes failures, and leaves clean changes on the unit's branch. Paths below are relative to this skill's directory. Requires Python 3.11+, Git, and at least one engine (`opencode` + `bwrap`, `codex`, or `claude`). Details: [references/engines.md](references/engines.md) and [references/running.md](references/running.md).
+Orchestrator plans, settles design, and reviews; an implementer engine (`opencode`, `codex`, `claude`, or `agy`) explores, writes code, runs checks, fixes failures, and leaves clean changes on the unit's branch. Paths below are relative to this skill's directory. Requires Python 3.11+, Git, and at least one engine (`opencode` + `bwrap`, `codex`, `claude`, or `agy` + `bwrap`). Details: [references/engines.md](references/engines.md) and [references/running.md](references/running.md).
 
 ## When to delegate
 
@@ -30,7 +30,7 @@ Pick the lowest tier that fits every requirement; one doubt moves it up. Check a
 5. **Run.**
    ```sh
    python3 scripts/delegate.py <easy|medium|hard> --prompt-file <handoff.md> --cwd <worktree> \
-     [--engine opencode|codex|claude] [--scope <name> | --write <path>... --read <path>...] \
+     [--engine opencode|codex|claude|agy] [--scope <name> | --write <path>... --read <path>...] \
      --check "<cmd>" [--continue <explore-id>] [--commit "<subject>" [--co-author "Name <email>"]]
    ```
    For long runs (`> 2` min), add `--submit` and wait in a background shell via `--wait <job>`. Multiple units run via `--batch <dir> [--parallel N]`.
