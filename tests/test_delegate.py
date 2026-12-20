@@ -1476,6 +1476,103 @@ class DelegateFlowTest(unittest.TestCase):
             env=clean_git_env({"AGY_BIN": str(fake), **(env or {})}),
         )
 
+    def test_agy_command_passes_report_schema_and_binds_it_in_the_sandbox(self) -> None:
+        home = self.tmp / "home"
+        (home / ".gemini/antigravity-cli").mkdir(parents=True)
+        skill = home / ".claude/skills/delegate/templates"
+        skill.mkdir(parents=True)
+        schema = skill / "explore-report.schema.json"
+        schema.write_text("{}\n")
+        spec = {"model": "gemini-4-carbon-medium", "effort": None}
+        plain = engines.agy_command("agy", spec, "x", str(self.repo), write=False, sandbox=False, schema=str(schema))
+        self.assertEqual(plain[plain.index("--json-schema") + 1], str(schema))
+        self.assertNotIn("--json-schema", engines.agy_command("agy", spec, "x", str(self.repo), sandbox=False))
+        boxed = engines.agy_command("agy", spec, "x", str(self.repo), write=False, home=str(home), schema=str(schema))
+        start = boxed.index("agy")
+        self.assertEqual(boxed[start + boxed[start:].index("--json-schema") + 1], str(schema))
+        # The skill sits under the masked $HOME, so the sandbox must bind the schema file read-only after the tmpfs.
+        binds = [(boxed[i + 1], boxed[i + 2]) for i, t in enumerate(boxed[:start]) if t == "--ro-bind"]
+        self.assertIn((str(schema), str(schema)), binds)
+        home_tmpfs = next(i for i in range(start) if boxed[i : i + 2] == ["--tmpfs", str(home)])
+        self.assertGreater(boxed.index("--ro-bind", boxed.index(str(schema)) - 1), home_tmpfs)
+
+    def test_parse_agy_events_structured_output(self) -> None:
+        report = {"verdict": "pass", "findings": [], "notes": "ok"}
+        env = {"conversation_id": "c-3", "status": "SUCCESS", "response": "free text", "usage": {}}
+        good = engines.parse_agy_events(json.dumps(dict(env, structured_output=report)), structured=True)
+        self.assertFalse(good["failed"])
+        self.assertEqual(json.loads(good["text"]), report)
+        self.assertEqual(delegate.parse_report(good["text"]), report)
+        for missing in (env, dict(env, structured_output=None), dict(env, structured_output="not an object")):
+            bad = engines.parse_agy_events(json.dumps(missing), structured=True)
+            self.assertTrue(bad["failed"])
+            self.assertIn("no structured_output", bad["error"])
+        # A round without a schema keeps the free-text response, even when agy adds structured_output.
+        plain = engines.parse_agy_events(json.dumps(env))
+        self.assertFalse(plain["failed"])
+        self.assertEqual(plain["text"], "free text")
+        self.assertEqual(engines.parse_agy_events(json.dumps(dict(env, structured_output=report)))["text"], "free text")
+        # An error envelope keeps its own error.
+        err = engines.parse_agy_events(json.dumps({"status": "ERROR", "error": "boom"}), structured=True)
+        self.assertEqual(err["error"], "boom")
+
+    def test_agy_explore_and_review_use_schema_reports(self) -> None:
+        run(["git", "checkout", "-q", "-b", "feat/9-agy"], cwd=self.repo)
+        calls = self.tmp / "agy-schema-calls.jsonl"
+        explore = {"summary": "s", "files": [], "findings": [], "open_questions": []}
+        fake = self._make_fake_agy(
+            "with open(os.environ['TEST_CALLS'], 'a') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "schema = args[args.index('--json-schema') + 1] if '--json-schema' in args else ''\n"
+            "assert not schema or os.path.isfile(schema)\n"
+            "if schema.endswith('review-report.schema.json'):\n"
+            "    envelope(response='', structured_output={'verdict': 'pass', 'findings': [], 'notes': 'fine'})\n"
+            "elif schema:\n"
+            "    envelope(response='', structured_output=json.loads(os.environ['TEST_EXPLORE']))\n"
+            "else:\n"
+            "    open('src/app.py', 'w').write('VALUE = 42\\n')\n"
+            "    envelope()\n"
+        )
+        env = {"TEST_CALLS": str(calls), "TEST_EXPLORE": json.dumps(explore)}
+        proc = self._delegate(fake, "--review", "always", "--no-sandbox", "--json", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["review"]["verdict"], "pass")
+        argv = [json.loads(line) for line in calls.read_text().splitlines()]
+        self.assertEqual(len(argv), 2)
+        self.assertNotIn("--json-schema", argv[0])
+        self.assertEqual(argv[1][argv[1].index("--json-schema") + 1], delegate.REVIEW_SCHEMA)
+
+        calls.write_text("")
+        proc = self._delegate(fake, "--explore", "--no-sandbox", "--json", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = [json.loads(line) for line in calls.read_text().splitlines()]
+        self.assertEqual(argv[0][argv[0].index("--json-schema") + 1], delegate.EXPLORE_SCHEMA)
+        report = ledger.entries(str(self.repo))[-1]
+        self.assertEqual(report["kind"], "explore")
+        self.assertEqual(report["status"], "unchecked")
+        saved = Path(ledger.run_dir(str(self.repo), report["id"])) / "report.json"
+        self.assertEqual(json.loads(saved.read_text()), explore)
+
+        # Without structured_output the explore report fails clearly.
+        nofield = self._make_fake_agy("envelope(response='free text, not JSON')\n")
+        proc = self._delegate(nofield, "--explore", "--no-sandbox", "--json")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("no structured_output", json.loads(proc.stdout)["error"])
+
+        # A review round without structured_output is recorded as an unclear verdict.
+        calls.write_text("")
+        noreview = self._make_fake_agy(
+            "schema = args[args.index('--json-schema') + 1] if '--json-schema' in args else ''\n"
+            "if schema:\n"
+            "    envelope(response='looks fine to me')\n"
+            "else:\n"
+            "    open('src/app.py', 'w').write('VALUE = 43\\n')\n"
+            "    envelope()\n"
+        )
+        proc = self._delegate(noreview, "--review", "always", "--no-sandbox", "--json")
+        self.assertEqual(json.loads(proc.stdout)["review"]["verdict"], "unclear", proc.stderr)
+
     def test_agy_dry_run_wraps_in_bwrap_with_state_dir_only(self) -> None:
         home = self.tmp / "home"
         (home / ".gemini/antigravity-cli").mkdir(parents=True)
