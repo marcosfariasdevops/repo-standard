@@ -1023,6 +1023,45 @@ def _agy_open_parent(state_fd: int, rel: str) -> tuple[int, str]:
     return fd, parts[-1]
 
 
+def _agy_dest_dir(root_fd: int, parts: list[str]) -> int:
+    """Create (mode 0700) and open each level of `parts` below `root_fd` without following symlinks.
+
+    A symlink at any level, such as one an earlier pass quarantined, raises OSError (ELOOP), so a move never
+    lands outside the quarantine tree.
+    """
+    fd = os.dup(root_fd)
+    try:
+        for part in parts:
+            if part in ("", os.curdir, os.pardir):
+                raise OSError(errno.EINVAL, "bad quarantine path component", part)
+            try:
+                os.mkdir(part, 0o700, dir_fd=fd)
+                created = True
+            except FileExistsError:
+                created = False
+            child = _agy_open_dir(part, fd)
+            os.close(fd)
+            fd = child
+            if created:
+                os.fchmod(fd, 0o700)  # why: whatever the umask
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _agy_free_name(dir_fd: int, name: str) -> str:
+    """`name`, or `name.<n>` for the first n not taken in `dir_fd`: a re-planted entry never replaces a copy."""
+    candidate, n = name, 0
+    while True:
+        try:
+            os.lstat(candidate, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return candidate
+        n += 1
+        candidate = f"{name}.{n}"
+
+
 def _agy_move(src_fd: int, name: str, dst_fd: int, dest: str) -> None:
     """Rename `name` in `src_fd` to `dest` in `dst_fd`; across filesystems copy it (symlinks as links, mode
     and mtime kept, links never followed), then delete it."""
@@ -1065,19 +1104,30 @@ def agy_quarantine(
     when nothing was moved into it). A path it could not reach or remove is left out, so the caller can retry
     and report it. Each entry is reached through directory fds opened without
     following symlinks, so a parent swapped for a symlink after the scan is skipped (agy_scan_persisted's next
-    pass finds the symlink itself) and the move or delete never acts on a path outside the state dir. An entry
-    that can be neither moved nor copied is deleted, so it never stays where host agy loads it.
+    pass finds the symlink itself) and the move or delete never acts on a path outside the state dir. Each
+    destination level is created and opened by fd with O_NOFOLLOW, so a symlink in the quarantine tree (one an
+    earlier pass moved there) fails the move, and a name already taken gets a `.<n>` suffix. An entry that
+    can be neither moved nor copied is deleted, so it never stays where host agy loads it.
     """
     state = agy_state_dir(home)
     # why: UTC, like ledger ids, so quarantine dirs and ledger entries sort and match on one clock
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f"-{os.getpid()}-{time.monotonic_ns() % 1000000}"
-    where = target or agy_delegate_dir(home, os.path.join("quarantine", stamp))
+    root = agy_delegate_dir(home, "quarantine")
+    where = target or os.path.join(root, stamp)
     removed: list[str] = []
     moved = False
     try:
         state_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
         return removed, target
+    try:
+        # why: the quarantine root is delegate's own, outside every dir the sandbox can write; each level below
+        # it is created and opened by fd, never by path
+        _agy_private_dirs(root, home)
+        root_fd = _agy_open_dir(root)
+    except BaseException:
+        os.close(state_fd)
+        raise
     try:
         for path in paths:
             rel = os.path.relpath(path, state)
@@ -1086,12 +1136,10 @@ def agy_quarantine(
             except OSError:
                 continue
             try:
-                dest = os.path.join(where, rel)
                 try:
-                    _agy_private_dirs(os.path.dirname(dest), home)
-                    dest_fd = _agy_open_dir(os.path.dirname(dest))
+                    dest_fd = _agy_dest_dir(root_fd, [os.path.basename(where)] + rel.split(os.sep)[:-1])
                     try:
-                        _agy_move(parent, name, dest_fd, os.path.basename(dest))
+                        _agy_move(parent, name, dest_fd, _agy_free_name(dest_fd, name))
                     finally:
                         os.close(dest_fd)
                     moved = True
@@ -1104,6 +1152,7 @@ def agy_quarantine(
             finally:
                 os.close(parent)
     finally:
+        os.close(root_fd)
         os.close(state_fd)
     return removed, (where if moved else target)
 
