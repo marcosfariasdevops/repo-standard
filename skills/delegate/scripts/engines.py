@@ -1062,6 +1062,10 @@ def _agy_free_name(dir_fd: int, name: str) -> str:
         candidate = f"{name}.{n}"
 
 
+class _AgyCopiedError(OSError):
+    """The cross-filesystem copy finished, but the source could not be deleted."""
+
+
 def _agy_move(src_fd: int, name: str, dst_fd: int, dest: str) -> None:
     """Rename `name` in `src_fd` to `dest` in `dst_fd`; across filesystems copy it (symlinks as links, mode
     and mtime kept, links never followed), then delete it."""
@@ -1092,7 +1096,10 @@ def _agy_move(src_fd: int, name: str, dst_fd: int, dest: str) -> None:
             os.close(src)
     else:
         raise OSError(errno.EXDEV, "cannot copy a special file across filesystems", name)
-    os.unlink(name, dir_fd=src_fd)
+    try:
+        os.unlink(name, dir_fd=src_fd)
+    except OSError as error:
+        raise _AgyCopiedError(error.errno, error.strerror, name) from error
 
 
 def agy_quarantine(
@@ -1120,11 +1127,14 @@ def agy_quarantine(
         state_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
         return removed, target
+    root_fd = None
     try:
         # why: the quarantine root is delegate's own, outside every dir the sandbox can write; each level below
         # it is created and opened by fd, never by path
         _agy_private_dirs(root, home)
         root_fd = _agy_open_dir(root)
+    except OSError:
+        pass  # why: no usable quarantine root (a symlink, say): fail toward removal, every entry is deleted
     except BaseException:
         os.close(state_fd)
         raise
@@ -1137,13 +1147,17 @@ def agy_quarantine(
                 continue
             try:
                 try:
+                    if root_fd is None:
+                        raise OSError(errno.ENOENT, "no quarantine root", root)
                     dest_fd = _agy_dest_dir(root_fd, [os.path.basename(where)] + rel.split(os.sep)[:-1])
                     try:
                         _agy_move(parent, name, dest_fd, _agy_free_name(dest_fd, name))
                     finally:
                         os.close(dest_fd)
                     moved = True
-                except OSError:
+                except OSError as error:
+                    if isinstance(error, _AgyCopiedError):
+                        moved = True  # why: the copy is in `where`, so the note names it even if the source stays
                     try:
                         os.unlink(name, dir_fd=parent)
                     except OSError:
@@ -1152,7 +1166,8 @@ def agy_quarantine(
             finally:
                 os.close(parent)
     finally:
-        os.close(root_fd)
+        if root_fd is not None:
+            os.close(root_fd)
         os.close(state_fd)
     return removed, (where if moved else target)
 

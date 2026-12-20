@@ -1233,6 +1233,45 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual((Path(where) / "brain/hooks.json").read_text(), "first")
         self.assertEqual((Path(where) / "brain/hooks.json.1").read_text(), "second")
 
+    def test_agy_quarantine_deletes_when_the_quarantine_root_is_a_symlink(self) -> None:
+        home = self.tmp / "rootlinkhome"
+        hooks = home / ".gemini/antigravity-cli/brain/hooks.json"
+        hooks.parent.mkdir(parents=True)
+        hooks.write_text("{}")
+        outside = home / "host"
+        outside.mkdir()
+        root = Path(engines.agy_delegate_dir(str(home), "quarantine"))
+        root.parent.mkdir(parents=True)
+        os.symlink(str(outside), root)
+        removed, where, left = engines.agy_scan_persisted(str(home), baseline={})
+        self.assertEqual((removed, where, left), ([str(hooks)], None, []))
+        self.assertFalse(os.path.lexists(hooks))
+        self.assertEqual(os.listdir(outside), [])
+
+    def test_agy_quarantine_names_the_copy_when_the_source_cannot_be_deleted(self) -> None:
+        home = self.tmp / "stuckcopyhome"
+        brain = home / ".gemini/antigravity-cli/brain"
+        brain.mkdir(parents=True)
+        (brain / "run.sh").write_text("#!/bin/sh\n")
+        os.chmod(brain / "run.sh", 0o755)
+        real_rename, real_unlink = os.rename, os.unlink
+
+        def rename(src, dst, *args, **kwargs):
+            if kwargs.get("dst_dir_fd") is not None:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def unlink(path, *args, **kwargs):
+            if path == "run.sh" and kwargs.get("dir_fd") is not None:
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(engines.os, "rename", side_effect=rename), mock.patch.object(engines.os, "unlink", side_effect=unlink):
+            removed, where, left = engines.agy_scan_persisted(str(home), baseline={})
+        self.assertEqual((removed, left), ([], [str(brain / "run.sh")]))
+        self.assertIsNotNone(where)
+        self.assertEqual((Path(where) / "brain/run.sh").read_text(), "#!/bin/sh\n")
+
     def test_agy_quarantine_never_acts_outside_the_writable_state_dirs(self) -> None:
         home = self.tmp / "outsidehome"
         state = home / ".gemini/antigravity-cli"
