@@ -130,7 +130,7 @@ class NewRepoTest(unittest.TestCase):
         proc = run([sys.executable, str(self.repo / "scripts/agents/render.py"), "--write"], cwd=self.repo)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue((self.repo / ".agents/agents/reviewer-standard.md").is_file())
-        # Front matter must use only what agy 1.5.27 accepts: model is inherit|flash|pro, tools are real tool names.
+        # Front matter must use only what agy 1.6.1 accepts: model is inherit|flash|pro, tools are real tool names.
         expected_models = {"light": "flash", "standard": "inherit", "deep": "pro"}
         for tier, model in expected_models.items():
             lines = (self.repo / f".agents/agents/reviewer-{tier}.md").read_text().splitlines()
