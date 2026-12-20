@@ -911,9 +911,13 @@ def _agy_suspect(entry: str, st: os.stat_result) -> bool:
     )
 
 
-def _agy_key(st: os.stat_result) -> list[int]:
+def _agy_key(st: os.stat_result, entry: str, dir_fd: int) -> list:
     # why: ctime cannot be set from user space, so a rewrite in place never keeps the key of the original
-    return [st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    key: list = [st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    if stat.S_ISLNK(st.st_mode):
+        # why: a symlink recreated with a new target can reuse the inode within one coarse ctime tick
+        key.append(os.readlink(entry, dir_fd=dir_fd))
+    return key
 
 
 def agy_suspects(home: str | None = None) -> dict[str, list[int]]:
@@ -934,10 +938,10 @@ def agy_suspects(home: str | None = None) -> dict[str, list[int]]:
             for entry in dirnames + filenames:
                 try:
                     st = os.lstat(entry, dir_fd=dirfd)
+                    if _agy_suspect(entry, st):
+                        found[os.path.join(dirpath, entry)] = _agy_key(st, entry, dirfd)
                 except OSError:
                     continue  # why: host agy renames and removes files here while the run is scanned
-                if _agy_suspect(entry, st):
-                    found[os.path.join(dirpath, entry)] = _agy_key(st)
     return found
 
 

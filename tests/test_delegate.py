@@ -776,6 +776,23 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertTrue(os.access(brain / "scratch/run.sh", os.X_OK))
         self.assertEqual(engines.agy_scan_persisted(str(home), baseline=baseline), ([], None))
 
+    def test_agy_scan_flags_a_baseline_symlink_whose_target_changed(self) -> None:
+        home = self.tmp / "retargethome"
+        brain = home / ".gemini/antigravity-cli/brain/c0"
+        brain.mkdir(parents=True)
+        link = brain / "current"
+        os.symlink("v1", link)
+        baseline = engines.agy_suspects(str(home))
+        self.assertEqual(baseline[str(link)][-1], "v1")
+        self.assertEqual(engines.agy_find_persisted(str(home), baseline), [])
+        # Same inode, mode, size and times (a recreate within one ctime tick), new target: flagged.
+        real = os.readlink
+        with mock.patch.object(engines.os, "readlink", side_effect=lambda p, *a, **k: "v2" if p == "current" else real(p, *a, **k)):
+            self.assertEqual(engines.agy_find_persisted(str(home), baseline), [str(link)])
+        # A baseline key from before targets were recorded no longer matches: the link is quarantined.
+        legacy = {path: key[:5] for path, key in baseline.items()}
+        self.assertEqual(engines.agy_find_persisted(str(home), legacy), [str(link)])
+
     def test_agy_scan_flags_a_baseline_entry_moved_by_a_directory_rename(self) -> None:
         home = self.tmp / "renamehome"
         brain = home / ".gemini/antigravity-cli/brain"
