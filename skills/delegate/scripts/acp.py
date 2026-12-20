@@ -298,6 +298,8 @@ class Round:
     def __init__(self, launch: Launch, cwd: str, channel: Channel):
         self.launch, self.cwd, self.ch = launch, cwd, channel
         self.session: str | None = None
+        self.rejected = 0
+        self.cancelled = False
 
     def handle(self, msg: dict) -> None:
         """Answer one request from the server; notifications only land in the transcript."""
@@ -307,10 +309,12 @@ class Round:
         if method == "session/request_permission":
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             decision = decide(self.launch, self.cwd, params)
+            self.rejected += not decision["allow"]
             self.ch.record("permission", decision)
             self.ch.respond(msg["id"], answer(params, decision["allow"]))
             return
         # why: no fs or terminal capability was advertised; any client method is refused and reported
+        self.rejected += 1
         self.ch.record(
             "permission",
             {"allow": False, "kind": method, "title": "", "paths": [], "command": None, "reason": "client method not offered"},
@@ -363,14 +367,26 @@ class Round:
                 raise ProtocolError("session/new returned no sessionId")
         self.ch.record("session", self.session)
         options = opened.get("configOptions")
-        options = self.select(step, options, "model", self.launch.model)
+        models = opened.get("models")
+        if not _option(options, "model") and isinstance(models, dict):
+            self.select_model(step, models, self.launch.model)
+        else:
+            options = self.select(step, options, "model", self.launch.model)
         if self.launch.effort:
             self.select(step, options, "thought_level", self.launch.effort)
+
+    def select_model(self, step, models: dict, value: str) -> None:
+        """The older session/set_model path, for a server that lists models instead of a model config option."""
+        offered = [m.get("modelId") for m in models.get("availableModels") or [] if isinstance(m, dict)]
+        if value not in offered:
+            raise ProtocolError(f"the ACP server does not offer model {value!r}; it offers: {', '.join(map(str, offered)) or 'none'}")
+        if models.get("currentModelId") != value:
+            step("session/set_model", {"sessionId": self.session, "modelId": value})
 
     def select(self, step, options, category: str, value: str):
         """Set the session config option of this category to value; fails when the server does not offer it."""
         options = options if isinstance(options, list) else []
-        option = next((o for o in options if isinstance(o, dict) and o.get("category") == category), None)
+        option = _option(options, category)
         if option is None:
             raise ProtocolError(f"the ACP server offers no {category} option, so {value!r} cannot be chosen")
         values = [v.get("value") for v in option.get("options") or [] if isinstance(v, dict)]
@@ -398,6 +414,7 @@ class Round:
                 return msg.get("result") if isinstance(msg.get("result"), dict) else {}
             self.handle(msg)
         self.ch.record("timeout", True)
+        self.cancelled = True
         self.ch.notify("session/cancel", {"sessionId": self.session})
         grace = time.monotonic() + CANCEL_GRACE
         while True:
@@ -407,6 +424,11 @@ class Round:
             if msg.get("id") == rid and "method" not in msg:
                 return None
             self.handle(msg)
+
+
+def _option(options, category: str) -> dict | None:
+    options = options if isinstance(options, list) else []
+    return next((o for o in options if isinstance(o, dict) and o.get("category") == category), None)
 
 
 def _error_text(error) -> str:
@@ -470,8 +492,13 @@ def run(launch: Launch, cwd: str, timeout: int | None = None, env: dict | None =
             code, timed_out = 124, True
         else:
             channel.record("result", result)
-            if result.get("stopReason") != "end_turn":
-                channel.record("error", f"the round stopped with {result.get('stopReason')!r}, not end_turn")
+            stop = result.get("stopReason")
+            if stop == "cancelled" and rnd.rejected and not rnd.cancelled:
+                # why: OpenCode 2.5.1 ends the whole turn as cancelled when a permission is rejected; the round is
+                # over, the rejection is reported, and the check and the scope guard judge what it left
+                channel.record("stopped", "the engine ended its turn after a rejected request")
+            elif stop != "end_turn":
+                channel.record("error", f"the round stopped with {stop!r}, not end_turn")
                 code = 1
     except TimeoutError as step:
         channel.record("timeout", str(step))

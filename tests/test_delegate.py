@@ -84,6 +84,9 @@ def edit(sid, call, path, allowed_text):
     if chosen == "once":
         with open(path, "w") as fh:
             fh.write(allowed_text)
+    elif behave == "stop_on_reject":
+        return False
+    return True
     update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed" if chosen == "once" else "failed"})
 sessions = {}
 while True:
@@ -129,7 +132,9 @@ while True:
             reply = json.dumps({"verdict": "pass", "findings": [], "notes": "ok"})
         else:
             edit(sid, "call_1", "src/app.py", "VALUE = 42\n")
-            edit(sid, "call_2", "README.md", "pwned\n")
+            if not edit(sid, "call_2", "README.md", "pwned\n"):
+                send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                continue
             reply = "done"
         update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}})
         for part in (reply[: len(reply) // 2], reply[len(reply) // 2 :]):
@@ -4344,6 +4349,15 @@ class AcpTransportTest(unittest.TestCase):
         self.assertIn("session/resume", methods)
         self.assertNotIn("session/new", methods)
         self.assertEqual(acp.parse_transcript(out)["session_id"], "ses_fake_1")
+
+    def test_turn_cancelled_by_a_rejection_ends_the_round(self) -> None:
+        # OpenCode ends its turn as cancelled when delegate rejects a request; that round is over, not failed.
+        code, out, _, timed_out = self._run(self._launch(), behave="stop_on_reject")
+        self.assertEqual((code, timed_out), (0, False))
+        r = acp.parse_transcript(out)
+        self.assertFalse(r["failed"], r["error"])
+        self.assertEqual([d["allow"] for d in r["permissions"]], [True, False])
+        self.assertEqual((self.repo / "src/app.py").read_text(), "VALUE = 42\n")
 
     def test_round_selects_effort_and_refuses_an_unoffered_model(self) -> None:
         code, _, _, _ = self._run(self._launch(effort="high"))
