@@ -769,6 +769,17 @@ def engine_builders(
             )
             return 3
 
+        if not a.dry_run and not a.no_sandbox and unit_scope:
+            bad = engines.agy_mask_conflicts(cwd, list(unit_scope.write) + list(unit_scope.read))
+            if bad:
+                print(
+                    f"{NAME}: scope path(s) {', '.join(bad)} lie under agy workspace config that the sandbox masks "
+                    "(.agents, .agent, _agents, _agent: mcp_config.json, hooks.json, plugins.json, skills.json, plugins/); "
+                    "they would be empty and read-only. Edit them by hand, or pass --no-sandbox",
+                    file=sys.stderr,
+                )
+                return 2
+
         def build(model_spec, message, thread=None):
             return engines.agy_command(
                 agy or "agy",
