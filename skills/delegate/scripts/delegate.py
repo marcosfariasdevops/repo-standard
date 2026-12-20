@@ -886,8 +886,14 @@ class _SigtermGuard:
         raise SystemExit(128 + signum)
 
     def install(self) -> bool:
+        self.previous = {}
         try:
-            self.previous = {signum: signal.signal(signum, self) for signum in self.SIGNALS}
+            for signum in self.SIGNALS:
+                # why: a signal the parent ignores (a run started with `&` from a script ignores SIGINT) stays
+                # ignored, so the run never ends on a signal it was never meant to receive
+                if signal.getsignal(signum) is signal.SIG_IGN:
+                    continue
+                self.previous[signum] = signal.signal(signum, self)
         except ValueError:  # why: not the main thread; job mode installs its own handler
             return False
         return True
@@ -900,8 +906,13 @@ class _SigtermGuard:
             signal.raise_signal(self.pending)
 
 
-def _quarantine_note(paths, where) -> str:
-    return ", ".join(paths) + (f" (moved to {where})" if where else "")
+def _quarantine_note(paths, where, left=()) -> str:
+    notes = []
+    if paths:
+        notes.append(", ".join(paths) + (f" (moved to {where})" if where else ""))
+    if left:
+        notes.append("not removed, still where host agy loads them (remove them by hand): " + ", ".join(left))
+    return "; ".join(notes)
 
 
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
@@ -951,10 +962,11 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             # why: backstop for every path (--no-ledger, no repo, signals, errors); _execute() already scanned the
             # ledger path, so a second scan finding nothing is the normal case
             if stage is not None:
-                planted, where = engines.agy_scan_persisted(baseline=baseline)
-                if planted:
-                    print(f"{NAME}: {PERSISTED_MESSAGE}" + _quarantine_note(planted, where), file=sys.stderr)
-                scanned = True
+                planted, where, left = engines.agy_scan_persisted(baseline=baseline)
+                if planted or left:
+                    print(f"{NAME}: {PERSISTED_MESSAGE}" + _quarantine_note(planted, where, left), file=sys.stderr)
+                planted = planted + left
+                scanned = not left  # why: keep the journal, so the next run's recovery retries what is left
         finally:
             if stage is not None:
                 shutil.rmtree(stage, ignore_errors=True)
@@ -1074,12 +1086,16 @@ def _execute(
         """Remove what an agy round planted in its host-persistent state and mark the run failed."""
         if stage is None:
             return False
-        planted, where = engines.agy_scan_persisted(baseline=baseline)
+        planted, where, left = engines.agy_scan_persisted(baseline=baseline)
         if planted:
             entry["persisted"] = sorted(set(entry.get("persisted", []) + planted))
+        if where:
             entry["quarantine"] = entry.get("quarantine", []) + [where]
+        if left:
+            entry["not_removed"] = sorted(set(entry.get("not_removed", []) + left))
+        if planted or left:
             entry["status"] = "persisted"
-        return bool(planted)
+        return bool(planted or left)
 
     def review_round():
         if not wants_review:
@@ -1250,9 +1266,12 @@ def _execute(
     if entry["guard"]:
         print(f"{NAME}: changed outside the write scope: " + ", ".join(entry["guard"]), file=sys.stderr)
         return 4
-    if entry.get("persisted"):
+    if entry.get("persisted") or entry.get("not_removed"):
         print(
-            f"{NAME}: {PERSISTED_MESSAGE}" + _quarantine_note(entry["persisted"], ", ".join(entry.get("quarantine", []))),
+            f"{NAME}: {PERSISTED_MESSAGE}"
+            + _quarantine_note(
+                entry.get("persisted", []), ", ".join(entry.get("quarantine", [])), entry.get("not_removed", [])
+            ),
             file=sys.stderr,
         )
         return 4

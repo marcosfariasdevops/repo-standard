@@ -940,33 +940,37 @@ def _agy_suspect(entry: str, st: os.stat_result) -> bool:
     )
 
 
-def _agy_key(st: os.stat_result) -> list[int]:
+def _agy_key(st: os.stat_result, entry: str, dir_fd: int) -> list:
     # why: ctime cannot be set from user space, so a rewrite in place never keeps the key of the original
-    return [st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    key: list = [st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    if stat.S_ISLNK(st.st_mode):
+        # why: a symlink recreated with a new target can reuse the inode within one coarse ctime tick
+        key.append(os.readlink(entry, dir_fd=dir_fd))
+    return key
 
 
-def agy_suspects(home: str | None = None) -> dict[str, list[int]]:
+def agy_suspects(home: str | None = None) -> dict[str, list]:
     """Every entry in the writable state dirs that host agy could load or follow, mapped to its identity key.
 
     Suspect: symlinks, device files, FIFOs and sockets, files with any exec bit, and files named like config or
     code host agy loads (AGY_RW_DENY_NAMES, *.so). Regular data files of any other name are agy's own.
     """
     state = agy_state_dir(home)
-    found: dict[str, list[int]] = {}
+    found: dict[str, list] = {}
     for name in AGY_RW_DIRS:
         root = os.path.join(state, name)
         if os.path.islink(root) or not os.path.isdir(root):
             continue
-        for dirpath, dirnames, filenames in os.walk(root):
+        # why: fwalk opens each directory through its parent's fd and never descends into a symlink, even one
+        # swapped in for a directory during the walk, so the scan never leaves the state dir
+        for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False):
             for entry in dirnames + filenames:
-                path = os.path.join(dirpath, entry)
                 try:
-                    st = os.lstat(path)
+                    st = os.lstat(entry, dir_fd=dirfd)
+                    if _agy_suspect(entry, st):
+                        found[os.path.join(dirpath, entry)] = _agy_key(st, entry, dirfd)
                 except OSError:
                     continue  # why: host agy renames and removes files here while the run is scanned
-                if _agy_suspect(entry, st):
-                    found[path] = _agy_key(st)
-            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
     return found
 
 
@@ -993,54 +997,205 @@ def _agy_private_dirs(path: str, home: str | None = None) -> None:
         os.chmod(level, 0o700)
 
 
-def _agy_move(path: str, dest: str) -> None:
-    """Rename `path` to `dest`; across filesystems copy it (symlinks as links, mode kept), then delete it."""
+def _agy_open_dir(path: str, dir_fd: int | None = None) -> int:
+    """An fd for the directory `path` (relative to `dir_fd`), failing if its last component is a symlink."""
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+
+
+def _agy_open_parent(state_fd: int, rel: str) -> tuple[int, str]:
+    """Open the parent of `rel` (relative to agy's state dir) one level at a time without following symlinks.
+
+    Returns (parent fd, entry name). `rel` must lie inside one of AGY_RW_DIRS; a parent that is a symlink or
+    gone raises OSError, so nothing outside the state dir is ever reached through it.
+    """
+    parts = rel.split(os.sep)
+    if len(parts) < 2 or parts[0] not in AGY_RW_DIRS or any(p in ("", os.curdir, os.pardir) for p in parts):
+        raise OSError(errno.EINVAL, "not inside a writable agy state dir", rel)
+    fd = os.dup(state_fd)
     try:
-        os.rename(path, dest)
+        for part in parts[:-1]:
+            child = _agy_open_dir(part, fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, parts[-1]
+
+
+def _agy_dest_dir(root_fd: int, parts: list[str]) -> int:
+    """Create (mode 0700) and open each level of `parts` below `root_fd` without following symlinks.
+
+    A symlink at any level, such as one an earlier pass quarantined, raises OSError (ELOOP), so a move never
+    lands outside the quarantine tree.
+    """
+    fd = os.dup(root_fd)
+    try:
+        for part in parts:
+            if part in ("", os.curdir, os.pardir):
+                raise OSError(errno.EINVAL, "bad quarantine path component", part)
+            try:
+                os.mkdir(part, 0o700, dir_fd=fd)
+                created = True
+            except FileExistsError:
+                created = False
+            child = _agy_open_dir(part, fd)
+            os.close(fd)
+            fd = child
+            if created:
+                os.fchmod(fd, 0o700)  # why: whatever the umask
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _agy_free_name(dir_fd: int, name: str) -> str:
+    """`name`, or `name.<n>` for the first n not taken in `dir_fd`: a re-planted entry never replaces a copy."""
+    candidate, n = name, 0
+    while True:
+        try:
+            os.lstat(candidate, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return candidate
+        n += 1
+        candidate = f"{name}.{n}"
+
+
+class _AgyCopiedError(OSError):
+    """The cross-filesystem copy finished, but the source could not be deleted."""
+
+
+def _agy_move(src_fd: int, name: str, dst_fd: int, dest: str) -> None:
+    """Rename `name` in `src_fd` to `dest` in `dst_fd`; across filesystems copy it (symlinks as links, mode
+    and mtime kept, links never followed), then delete it."""
+    try:
+        os.rename(name, dest, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
         return
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
-    st = os.lstat(path)
+    st = os.lstat(name, dir_fd=src_fd)
     if stat.S_ISLNK(st.st_mode):
-        os.symlink(os.readlink(path), dest)
+        os.symlink(os.readlink(name, dir_fd=src_fd), dest, dir_fd=dst_fd)
     elif stat.S_ISREG(st.st_mode):
-        shutil.copy2(path, dest, follow_symlinks=False)
+        src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=src_fd)
+        try:
+            # why: the entry may have been swapped for a FIFO or device since the lstat; never read one
+            if not stat.S_ISREG(os.fstat(src).st_mode):
+                raise OSError(errno.EXDEV, "cannot copy a special file across filesystems", name)
+            dst = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dst_fd)
+            try:
+                with os.fdopen(src, "rb", closefd=False) as fin, os.fdopen(dst, "wb", closefd=False) as fout:
+                    shutil.copyfileobj(fin, fout)
+                os.fchmod(dst, stat.S_IMODE(st.st_mode))
+                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+            finally:
+                os.close(dst)
+        finally:
+            os.close(src)
     else:
-        raise OSError(errno.EXDEV, "cannot copy a special file across filesystems", path)
-    os.unlink(path)
+        raise OSError(errno.EXDEV, "cannot copy a special file across filesystems", name)
+    try:
+        os.unlink(name, dir_fd=src_fd)
+    except OSError as error:
+        raise _AgyCopiedError(error.errno, error.strerror, name) from error
 
 
-def agy_quarantine(paths: list[str], home: str | None = None) -> str:
-    """Move `paths` out of agy's state into a fresh quarantine dir (every level 0700), which nothing loads.
+def agy_quarantine(
+    paths: list[str], home: str | None = None, target: str | None = None
+) -> tuple[list[str], str | None]:
+    """Move `paths` out of agy's state into a quarantine dir (every level 0700), which nothing loads.
 
-    Returns that dir. An entry that can be neither moved nor copied is deleted, so it never stays where host agy
-    loads it.
+    Returns (the paths actually removed, moved or deleted; the quarantine dir, `target` or a fresh one, or None
+    when nothing was moved into it). A path it could not reach or remove is left out, so the caller can retry
+    and report it. Each entry is reached through directory fds opened without
+    following symlinks, so a parent swapped for a symlink after the scan is skipped (agy_scan_persisted's next
+    pass finds the symlink itself) and the move or delete never acts on a path outside the state dir. Each
+    destination level is created and opened by fd with O_NOFOLLOW, so a symlink in the quarantine tree (one an
+    earlier pass moved there) fails the move, and a name already taken gets a `.<n>` suffix. An entry that
+    can be neither moved nor copied is deleted, so it never stays where host agy loads it.
     """
     state = agy_state_dir(home)
-    stamp = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}-{time.monotonic_ns() % 1000000}"
-    target = agy_delegate_dir(home, os.path.join("quarantine", stamp))
-    for path in paths:
-        dest = os.path.join(target, os.path.relpath(path, state))
-        try:
-            _agy_private_dirs(os.path.dirname(dest), home)
-            _agy_move(path, dest)
-        except OSError:
+    # why: UTC, like ledger ids, so quarantine dirs and ledger entries sort and match on one clock
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f"-{os.getpid()}-{time.monotonic_ns() % 1000000}"
+    root = agy_delegate_dir(home, "quarantine")
+    where = target or os.path.join(root, stamp)
+    removed: list[str] = []
+    moved = False
+    try:
+        state_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return removed, target
+    root_fd = None
+    try:
+        # why: the quarantine root is delegate's own, outside every dir the sandbox can write; each level below
+        # it is created and opened by fd, never by path
+        _agy_private_dirs(root, home)
+        root_fd = _agy_open_dir(root)
+    except OSError:
+        pass  # why: no usable quarantine root (a symlink, say): fail toward removal, every entry is deleted
+    except BaseException:
+        os.close(state_fd)
+        raise
+    try:
+        for path in paths:
+            rel = os.path.relpath(path, state)
             try:
-                os.unlink(path)
+                parent, name = _agy_open_parent(state_fd, rel)
             except OSError:
-                pass
-    return target
+                continue
+            try:
+                try:
+                    if root_fd is None:
+                        raise OSError(errno.ENOENT, "no quarantine root", root)
+                    dest_fd = _agy_dest_dir(root_fd, [os.path.basename(where)] + rel.split(os.sep)[:-1])
+                    try:
+                        _agy_move(parent, name, dest_fd, _agy_free_name(dest_fd, name))
+                    finally:
+                        os.close(dest_fd)
+                    moved = True
+                except OSError as error:
+                    if isinstance(error, _AgyCopiedError):
+                        moved = True  # why: the copy is in `where`, so the note names it even if the source stays
+                    try:
+                        os.unlink(name, dir_fd=parent)
+                    except OSError:
+                        continue
+                removed.append(path)
+            finally:
+                os.close(parent)
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+        os.close(state_fd)
+    return removed, (where if moved else target)
 
 
-def agy_scan_persisted(home: str | None = None, baseline: dict | None = None) -> tuple[list[str], str | None]:
-    """Quarantine the suspect entries a run left in the writable state dirs; return (paths, quarantine dir).
+AGY_SCAN_PASSES = 3
 
+
+def agy_scan_persisted(
+    home: str | None = None, baseline: dict | None = None
+) -> tuple[list[str], str | None, list[str]]:
+    """Quarantine the suspect entries a run left in the writable state dirs.
+
+    Returns (paths removed, quarantine dir or None if nothing was moved, suspect paths still in place).
     `baseline` is agy_suspects() taken before the run: entries in it, unchanged at the same path, were there
-    before the run (host agy's own) and stay. Idempotent.
+    before the run (host agy's own) and stay. Each pass rescans, so an entry skipped because its parent was
+    swapped for a symlink is retried at its path (restored or not) and the swapped-in symlink is caught too;
+    after AGY_SCAN_PASSES a last scan names what is still in place. Idempotent.
     """
-    bad = agy_find_persisted(home, baseline)
-    return bad, (agy_quarantine(bad, home) if bad else None)
+    removed: list[str] = []
+    where = None
+    for _ in range(AGY_SCAN_PASSES):
+        bad = agy_find_persisted(home, baseline)
+        if not bad:
+            return sorted(removed), where, []
+        gone, target = agy_quarantine(bad, home, where)
+        where = where or target
+        removed += [path for path in gone if path not in removed]
+    return sorted(removed), where, agy_find_persisted(home, baseline)
 
 
 AGY_JOURNAL = re.compile(r"run-\d+-\d+\.json")
@@ -1139,11 +1294,15 @@ def agy_recover(home: str | None = None, warn=None) -> tuple[list[str], str | No
         bad: set[str] = set()
         for _path, _fd, baseline in stale:
             bad.update(agy_find_persisted(home, baseline))
-        paths = sorted(bad)
-        where = agy_quarantine(paths, home) if paths else None
+        removed, where = agy_quarantine(sorted(bad), home) if bad else ([], None)
+        left = sorted({path for _path, _fd, baseline in stale for path in agy_find_persisted(home, baseline)})
+        if left:
+            # why: keep the journals, so the next run's recovery retries what this one could not remove
+            warn("delegate: could not quarantine, still in place (remove them before running host agy): " + ", ".join(left))
+            return sorted(removed), where
         for path, _fd, _baseline in stale:
             _remove_quietly(path)
-        return paths, where
+        return sorted(removed), where
     finally:
         for _path, fd, _baseline in stale:
             os.close(fd)
