@@ -1,5 +1,5 @@
 # repo-standard lock v1
-file	.agents/roles/reviewer-standard.md	9ec47982e6f4ef796b62ea893180ac102f165a69e6e0f6eed72b9f71937a36b6
+file	.agents/roles/reviewer-standard.md	80d77b9db92a1cbdbe7bd760502da1467a0a49c71d42d3b69db33fe40caae23f
 file	.github/ISSUE_TEMPLATE/bug_report.yml	397ce7c6b86a130010d6c1a548adc3d1e412d28db9db6df78b464ccb93fea5a5
 file	.github/ISSUE_TEMPLATE/config.yml	1f103c6a9dd07cd13a9a6f17ace6b813f47747eb9cb7e00488cb2073caaf91bb
 file	.github/ISSUE_TEMPLATE/feature_request.yml	ffdad76704c815d6a6e649bdd551d39e15975823c3db6cbf648b627073cfae47
