@@ -145,6 +145,103 @@ class NewRepoTest(unittest.TestCase):
         self.assertIn('globs: "pkg/**"', rule)
         self.assertTrue((self.repo / ".agents/rules/pkg.md").is_file())
         self.assertFalse((self.repo / ".agents/rules/templates-base.md").exists())
+        # No MCP config without the delegate server and the gate script.
+        self.assertFalse((self.repo / ".agents/mcp_config.json").exists())
+
+    def _antigravity_repo(self, with_server: bool = True) -> list[str]:
+        cfg = self.repo / ".standard.toml"
+        cfg.write_text(cfg.read_text().replace('agents = ["claude", "codex"]', 'agents = ["claude", "codex", "antigravity"]'))
+        if with_server:
+            server = self.repo / "skills/delegate/scripts/run_check_mcp.py"
+            server.parent.mkdir(parents=True)
+            server.write_text("# stub\n")
+            gate = self.repo / "scripts/check/gate.sh"
+            gate.parent.mkdir(parents=True, exist_ok=True)
+            gate.write_text("exit 0\n")
+        return [sys.executable, str(self.repo / "scripts/agents/render.py")]
+
+    def test_antigravity_mcp_config_drift(self) -> None:
+        render = self._antigravity_repo()
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        path = self.repo / ".agents/mcp_config.json"
+        entry = json.loads(path.read_text())["mcpServers"]["run_check"]
+        self.assertEqual(entry["command"], "sh")
+        self.assertIn("run_check_mcp.py", entry["args"][1])
+        self.assertIn("scripts/check/gate.sh", entry["args"][1])
+        self.assertEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+        path.write_text(path.read_text().replace("run_check_mcp.py", "other.py"))
+        proc = run(render + ["--check"], cwd=self.repo)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("out of step: .agents/mcp_config.json entry run_check", proc.stdout)
+        path.unlink()
+        self.assertIn("missing .agents/mcp_config.json", run(render + ["--check"], cwd=self.repo).stdout)
+
+    def test_antigravity_mcp_config_keeps_user_servers(self) -> None:
+        render = self._antigravity_repo()
+        path = self.repo / ".agents/mcp_config.json"
+        path.parent.mkdir(exist_ok=True)
+        user = {"extra": 1, "mcpServers": {"github": {"command": "gh-mcp", "env": {"TOKEN": "x"}}}}
+        path.write_text(json.dumps(user))
+        # drift is reported only on our entry, not on the user's other servers
+        self.assertIn("entry run_check", run(render + ["--check"], cwd=self.repo).stdout)
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        data = json.loads(path.read_text())
+        self.assertEqual(data["extra"], 1)
+        self.assertEqual(data["mcpServers"]["github"], user["mcpServers"]["github"])
+        self.assertIn("run_check", data["mcpServers"])
+        self.assertEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+        # a user edit elsewhere is not drift
+        data["mcpServers"]["other"] = {"url": "https://example.com/mcp"}
+        path.write_text(json.dumps(data))
+        self.assertEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+        # target off: only our key goes
+        cfg = self.repo / ".standard.toml"
+        cfg.write_text(cfg.read_text().replace(', "antigravity"', ""))
+        self.assertIn("entry run_check", run(render + ["--check"], cwd=self.repo).stdout)
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        after = json.loads(path.read_text())
+        self.assertEqual(after, {"extra": 1, "mcpServers": {"github": user["mcpServers"]["github"], "other": data["mcpServers"]["other"]}})
+        self.assertEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+
+    def test_antigravity_mcp_config_off_leaves_user_file_and_removes_empty_one(self) -> None:
+        render = self._antigravity_repo(with_server=False)
+        path = self.repo / ".agents/mcp_config.json"
+        path.parent.mkdir(exist_ok=True)
+        text = '{"mcpServers": {"github": {"command": "x"}}}'
+        path.write_text(text)
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        self.assertEqual(path.read_text(), text)
+        self.assertEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+        path.write_text("not json")
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        self.assertEqual(path.read_text(), "not json")
+        # a file holding only our entry is removed when the target goes off
+        server = self.repo / "skills/delegate/scripts/run_check_mcp.py"
+        server.parent.mkdir(parents=True)
+        server.write_text("# stub\n")
+        gate = self.repo / "scripts/check/gate.sh"
+        gate.parent.mkdir(parents=True, exist_ok=True)
+        gate.write_text("exit 0\n")
+        path.unlink()
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        self.assertTrue(path.is_file())
+        cfg = self.repo / ".standard.toml"
+        cfg.write_text(cfg.read_text().replace(', "antigravity"', ""))
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        self.assertFalse(path.exists())
+
+    def test_antigravity_command_execution_policy_is_opt_in_and_validated(self) -> None:
+        render = self._antigravity_repo(with_server=False)
+        cfg = self.repo / ".standard.toml"
+        base = cfg.read_text()
+        cfg.write_text(base + '\n[agent_adapters.antigravity.deep]\ncommand_execution_policy = "eager"\n')
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        self.assertIn("commandExecutionPolicy: eager", (self.repo / ".agents/agents/reviewer-deep.md").read_text())
+        self.assertNotIn("commandExecutionPolicy", (self.repo / ".agents/agents/reviewer-light.md").read_text())
+        cfg.write_text(base + '\n[agent_adapters.antigravity.deep]\ncommand_execution_policy = "unrestricted"\n')
+        proc = run(render + ["--write"], cwd=self.repo)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("command_execution_policy", proc.stderr)
 
     def test_check_passes_then_detects_drift(self) -> None:
         self.assertEqual(run([sys.executable, str(STANDARD), "check", str(self.repo)]).returncode, 0)
