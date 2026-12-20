@@ -476,12 +476,20 @@ def backoff(retries: int, retry_after: float | None = None) -> int:
     return int(retry_after) if retry_after else BACKOFF[min(retries, len(BACKOFF) - 1)]
 
 
-def stop_engine(signum, _frame):
+def kill_engines() -> None:
+    """SIGKILL every live engine process group and reap it, so nothing writes after this returns."""
     for proc in ENGINE:
+        if proc.poll() is not None:
+            continue
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        proc.wait()
+
+
+def stop_engine(signum, _frame):
+    kill_engines()
     sys.exit(128 + signum)
 
 
@@ -850,7 +858,6 @@ def _raise_on_sigterm():
 
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
     bwrapped = a.engine in BWRAP_ENGINES and not a.no_sandbox
-    mask_file = engines.make_mask_file() if bwrapped else None
     tokens = engines.agy_token_files() if a.engine == "agy" and bwrapped and not a.dry_run else []
     stage, planted, code = None, [], 1
     if tokens:
@@ -862,6 +869,7 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
                 file=sys.stderr,
             )
             return 4
+    mask_file = engines.make_mask_file() if bwrapped else None
     started = time.time() - 1
     restore = _raise_on_sigterm() if tokens else None
     try:
@@ -880,6 +888,8 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             stage=stage,
         )
     finally:
+        # why: the engine must be dead before the scan, or it could plant files after it
+        kill_engines()
         # why: backstop for every path (--no-ledger, no repo, signals, errors); _execute() already scanned the
         # ledger path, so a second scan finding nothing is the normal case
         if stage is not None:

@@ -1728,9 +1728,12 @@ class DelegateFlowTest(unittest.TestCase):
         prompt = self.tmp / "agy-pre.md"
         prompt.write_text("Review only.\n")
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        code, err, captured = self._agy_main(argv, {"HOME": str(home)})
+        with mock.patch.object(engines, "make_mask_file", wraps=engines.make_mask_file) as make_mask:
+            code, err, captured = self._agy_main(argv, {"HOME": str(home)})
         self.assertEqual(code, 4, err)
         self.assertEqual(captured, [])
+        # The refusal comes before the mask file, so no /tmp/delegate-mask-* is left behind.
+        make_mask.assert_not_called()
         self.assertIn("already holds", err)
         self.assertIn(str(link), err)
         self.assertIn(str(hooks), err)
@@ -1750,6 +1753,29 @@ class DelegateFlowTest(unittest.TestCase):
 
         with mock.patch.object(engines.os, "lstat", side_effect=racing):
             self.assertEqual(engines.agy_find_persisted(str(home)), [])
+
+    def test_agy_engine_is_killed_before_the_final_scan(self) -> None:
+        home, link, hooks = self._planting_home("killhome")
+        prompt = self.tmp / "agy-kill.md"
+        prompt.write_text("Review only.\n")
+        late = home / ".gemini/antigravity-cli/brain/late.so"
+        procs = []
+
+        def interrupted_run_engine(cmd, cwd, timeout=None, env=None):
+            # A detached engine that would plant a file after the scan if it were left running.
+            proc = subprocess.Popen(["/bin/sh", "-c", f"sleep 0.5; echo x > '{late}'"], start_new_session=True)
+            procs.append(proc)
+            delegate.ENGINE[:] = [proc]
+            raise SystemExit(143)
+
+        self.addCleanup(delegate.ENGINE.clear)
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        with self.assertRaises(SystemExit):
+            self._agy_main(argv, {"HOME": str(home)}, run_engine=interrupted_run_engine)
+        self.assertIsNotNone(procs[0].poll())
+        self.assertEqual(procs[0].returncode, -signal.SIGKILL)
+        time.sleep(0.8)
+        self.assertFalse(late.exists())
 
     def test_agy_sigterm_runs_the_scan(self) -> None:
         home, link, hooks = self._planting_home("termhome")
