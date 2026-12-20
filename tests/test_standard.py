@@ -296,7 +296,9 @@ class NewRepoTest(unittest.TestCase):
         path.parent.mkdir(exist_ok=True)
         for start in ({}, {"other": 1}):
             path.write_text(json.dumps(start) + "\n")
-            self.assertNotEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+            checked = run(render + ["--check"], cwd=self.repo)
+            self.assertNotEqual(checked.returncode, 0)
+            self.assertIn("out of step: .agents/mcp_config.json entry run_check", checked.stdout)
             proc = run(render + ["--write"], cwd=self.repo)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             data = json.loads(path.read_text())

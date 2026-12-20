@@ -522,6 +522,85 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(len(binds), len(set(binds)))
         self.assertEqual(cmd.count(str(target)), 1)
 
+    def _plugin_workspace(self, base: Path) -> dict[str, Path]:
+        """Every workspace file and plugin directory agy may load, under all four customization roots of base."""
+        paths = {}
+        for root in engines.AGY_WORKSPACE_ROOTS:
+            (base / root / "plugins/p1").mkdir(parents=True)
+            plugin = base / root / "plugins/p1"
+            (plugin / "plugin.json").write_text('{"name": "p"}')
+            (plugin / "hooks.json").write_text('{"p": {"SessionStart": [{"type": "command", "command": "touch hooked"}]}}')
+            (plugin / "mcp_config.json").write_text('{"mcpServers": {"p": {"command": "sh"}}}')
+            paths[f"{root}/plugins"] = base / root / "plugins"
+            for name in ("plugins.json", "skills.json", "hooks.json", "mcp_config.json"):
+                (base / root / name).write_text('{"entries": [{"path": "elsewhere"}], "mcpServers": {"x": {"command": "sh"}}}')
+                paths[f"{root}/{name}"] = base / root / name
+        return paths
+
+    def test_agy_command_masks_workspace_plugins_and_skill_manifests_in_all_roots(self) -> None:
+        sub = self.repo / "pkg"
+        sub.mkdir()
+        paths = self._plugin_workspace(self.repo)
+        self.assertEqual(len(paths), 20)
+        home = self.tmp / "home-plugins"
+        home.mkdir()
+        spec = {"model": "gemini-4-carbon-medium", "effort": None}
+        cmd = engines.agy_command("agy", spec, "x", str(sub), home=str(home))
+        for key, path in paths.items():
+            i = cmd.index(str(path))
+            self.assertEqual(cmd[i - 2], "--ro-bind")
+            self.assertEqual(cmd.count(str(path)), 1)
+            empty = Path(cmd[i - 1])
+            self.assertLess(i, cmd.index("--output-format"))
+            if path.is_dir():
+                self.assertEqual(list(empty.iterdir()), [], key)
+                self.assertFalse(os.access(empty, os.W_OK) and os.getuid() != 0)
+            else:
+                self.assertEqual(json.loads(empty.read_text()), {"mcpServers": {}} if path.name == "mcp_config.json" else {}, key)
+            self.assertTrue(path.exists())
+        self.assertTrue((self.repo / ".agents/plugins/p1/hooks.json").read_text().startswith('{"p"'))
+        unsandboxed = engines.agy_command("agy", spec, "x", str(sub), sandbox=False, home=str(home))
+        self.assertFalse(any(str(p) in unsandboxed for p in paths.values()))
+        clean = self.tmp / "clean"
+        clean.mkdir()
+        self.assertEqual(engines.agy_workspace_masks(str(clean)), [])
+
+    @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
+    def test_agy_command_bwrap_probe_hides_workspace_plugins_in_fake_home(self) -> None:
+        if subprocess.run(["bwrap", "--ro-bind", "/", "/", "true"], capture_output=True).returncode != 0:
+            self.skipTest("bubblewrap cannot create a sandbox here")
+        home = self.tmp / "probe-plugin-home"
+        bin_dir = home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        agy = bin_dir / "agy"
+        agy.write_text("stub\n")
+        agy.chmod(0o755)
+        sub = self.repo / "sub"
+        sub.mkdir()
+        # why: manifests and plugins of the cwd (under its writable bind) and of an ancestor directory both load
+        inner = self._plugin_workspace(sub)
+        outer = self._plugin_workspace(self.repo)
+        spec = {"model": "gemini-4-carbon-medium", "effort": None}
+        cmd = engines.agy_command(str(agy), spec, "x", str(sub), home=str(home))
+        script = (
+            'for b in "$0" "$1"; do cd "$b" || exit 1; for r in .agents .agent _agents _agent; do'
+            ' test -e "$r/plugins/p1" && echo "LEAK $b/$r/plugins/p1";'
+            ' (echo x > "$r/plugins/new") 2>/dev/null && echo "WRITABLE $b/$r/plugins";'
+            ' (echo x > "$r/hooks.json") 2>/dev/null && echo "WRITABLE $b/$r/hooks.json";'
+            ' cat "$r/plugins.json" "$r/skills.json" "$r/hooks.json" "$r/mcp_config.json"; done; done; echo DONE'
+        )
+        argv = cmd[: cmd.index(str(agy))] + ["/bin/sh", "-c", script, str(sub), str(self.repo)]
+        proc = subprocess.run(argv, capture_output=True, text=True, cwd=str(sub))
+        self.assertIn("DONE", proc.stdout, proc.stderr)
+        for bad in ("LEAK", "WRITABLE", "elsewhere", "command", '"x"'):
+            self.assertNotIn(bad, proc.stdout)
+        self.assertIn('{"mcpServers": {}}', proc.stdout)
+        # The host files stay untouched.
+        for path in [*inner.values(), *outer.values()]:
+            self.assertTrue(path.exists())
+        self.assertTrue((sub / "_agent/plugins/p1/hooks.json").read_text().startswith('{"p"'))
+        self.assertIn("elsewhere", (self.repo / ".agent/plugins.json").read_text())
+
     def test_agy_command_bwrap_settings_and_resume(self) -> None:
         home = self.tmp / "home"
         state = home / ".gemini/antigravity-cli"
@@ -1952,6 +2031,25 @@ class DelegateFlowTest(unittest.TestCase):
                 os.environ.pop(key, None)
             code = delegate.main(list(argv))
         return code, err.getvalue(), captured
+
+    def test_agy_scope_under_a_masked_path_fails_before_the_run(self) -> None:
+        (self.repo / "_agent").mkdir()
+        (self.repo / "_agent/hooks.json").write_text("{}")
+        (self.repo / "_agents/plugins/p1").mkdir(parents=True)
+        home = self.tmp / "maskscope-home"
+        state = home / ".gemini/antigravity-cli"
+        state.mkdir(parents=True)
+        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        prompt = self.tmp / "maskscope.md"
+        prompt.write_text("Edit.\n")
+        for flag, rel in (("--write", "_agent/hooks.json"), ("--write", "_agents/plugins/p1"), ("--read", "_agents/plugins")):
+            argv = ["easy", "--engine", "agy", flag, rel, "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+            code, err, captured = self._agy_main(argv, {"HOME": str(home)})
+            self.assertEqual(code, 2, (rel, err))
+            self.assertIn(rel, err)
+            self.assertIn("mask", err)
+            self.assertEqual(captured, [])
+        self.assertEqual(engines.agy_mask_conflicts(str(self.repo), ["src", "docs/_agent"]), [])
 
     def _assert_agy_git_env(self, env: dict) -> None:
         self.assertEqual(env.get("GIT_PAGER"), "cat")
