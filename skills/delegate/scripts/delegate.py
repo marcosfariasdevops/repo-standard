@@ -945,11 +945,11 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
         if tokens:
             try:
                 box = engines.agy_box_open(session=session)
+                stage = engines.agy_state_stage()
             except engines.AgyStateError as error:
                 print(f"{NAME}: {error}", file=sys.stderr)
                 code = 3
                 return code
-            stage = engines.agy_state_stage()
         code = _execute(
             a,
             spec,
@@ -971,10 +971,18 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             # why: the engine must be dead before the copy-back, or it could change the box while it is validated
             kill_engines()
             if box is not None:
-                _copied, refused, kept = engines.agy_copy_back(box)
+                copied, refused, kept, failed = engines.agy_copy_back(box)
                 new = [p for p in refused if p not in box.reported]
                 if new:
                     print(f"{NAME}: {STATE_MESSAGE}" + ", ".join(new), file=sys.stderr)
+                if failed:
+                    refused = failed
+                    print(
+                        f"{NAME}: copying agy conversation {box.session} back to ~/.gemini/antigravity-cli failed: "
+                        + ", ".join(failed)
+                        + ("; already replaced on the host: " + ", ".join(copied) if copied else "; nothing was replaced"),
+                        file=sys.stderr,
+                    )
                 if kept:
                     print(
                         f"{NAME}: kept the host copy of agy conversation {box.session} and discarded the run's, so "
