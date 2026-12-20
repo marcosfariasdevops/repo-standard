@@ -115,9 +115,14 @@ def make_mask_file() -> str:
     return path
 
 
+# (path under a workspace directory, content of the empty file bound over it; None = an empty directory)
 AGY_WORKSPACE_MASKS = (
     (".agents/mcp_config.json", '{"mcpServers": {}}\n'),
     (".agents/hooks.json", "{}\n"),
+    (".agents/plugins.json", "{}\n"),
+    (".agents/skills.json", "{}\n"),
+    (".agents/plugins", None),
+    ("_agents/plugins", None),
 )
 
 
@@ -129,6 +134,21 @@ def make_empty_mcp_file(content: str = '{"mcpServers": {}}\n') -> str:
     os.chmod(path, 0o444)
     atexit.register(_remove_quietly, path)
     return path
+
+
+def make_empty_dir() -> str:
+    """An empty read-only directory, to bind over a workspace plugin directory."""
+    path = tempfile.mkdtemp(prefix="delegate-mcp-dir-")
+    os.chmod(path, 0o555)
+    atexit.register(_remove_quietly_dir, path)
+    return path
+
+
+def _remove_quietly_dir(path: str) -> None:
+    try:
+        os.rmdir(path)
+    except FileNotFoundError:
+        pass
 
 
 def _node_package_root(path: str) -> str | None:
@@ -1203,11 +1223,13 @@ def agy_settings(
 
 
 def agy_workspace_masks(cwd: str) -> list[str]:
-    """bwrap args hiding every workspace `.agents/mcp_config.json` and `.agents/hooks.json` agy would load.
+    """bwrap args hiding the workspace agy config that starts MCP servers or runs hooks (AGY_WORKSPACE_MASKS).
 
     why: with `trustedWorkspaces = []` agy 1.6.1 print mode still starts the MCP servers and runs the hooks of
-    the `.agents` directory of the cwd and of every ancestor directory (live-tested), while settings only
-    deny mcp(*). An empty read-only file is bound over each existing one.
+    the `.agents` directory of the cwd and of every ancestor directory, of every plugin in `.agents/plugins/`
+    and `_agents/plugins/`, and of the plugins and skills that `.agents/plugins.json` and `.agents/skills.json`
+    point at (live-tested), while settings only deny mcp(*). An empty read-only file (or directory) is bound
+    over each existing one.
     """
     args: list[str] = []
     seen: set[str] = set()
@@ -1217,13 +1239,13 @@ def agy_workspace_masks(cwd: str) -> list[str]:
         while True:
             for rel, content in AGY_WORKSPACE_MASKS:
                 path = os.path.join(directory, rel)
-                if not os.path.isfile(path):
+                if not (os.path.isfile(path) if content is not None else os.path.isdir(path)):
                     continue
                 # why: bwrap cannot mount on a symlink; bind over what it resolves to
                 real = os.path.realpath(path)
                 if real not in seen:
                     seen.add(real)
-                    args += ["--ro-bind", make_empty_mcp_file(content), real]
+                    args += ["--ro-bind", make_empty_mcp_file(content) if content is not None else make_empty_dir(), real]
             parent = os.path.dirname(directory)
             if parent == directory:
                 break
