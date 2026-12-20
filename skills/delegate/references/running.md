@@ -33,7 +33,8 @@ python3 scripts/scope.py --validate [--cwd <repo>]
 2. **Guard & check loop:** After each round, changes outside `write` fail immediately (exit `4`). If `--check` is set, the command runs outside the sandbox; failures feed filtered error output back to the same engine session up to `--max-attempts` (default `3`), stopping early (`no_progress`) on duplicate failure signatures (exit `5`).
 3. **Timeouts & transient errors:** Past `--timeout` (default `1800`s), the engine is stopped and resumed once with a wrap-up prompt (exit `124` if still running). Transient network/rate-limit errors retry with backoff (`--max-retries`, `--max-wait`), then fall back to the next model in the routing profile.
 4. **Unit review:** `--review auto` (default for `hard` units) runs a fresh read-only session over the diff (`review_failed` exits `7`).
-5. **Commit:** `--commit` stages the changed files plus `.agent-delegate/ledger.jsonl`, `.agent-delegate/.gitignore`, and `.agent-delegate/handoffs/<sha>.md`. It refuses protected branches (`main`, `master`, `dev`, `develop`, `milestone/*`, and `integration_branch`/`release_branch` from `.standard.toml`) with exit `6`.
+5. **ACP transport:** A provider with `transport = "acp"` runs each round over the engine's ACP server in the same sandbox (see [engines.md](engines.md#acp-transport-opt-in)). Permission requests outside the scope are rejected and listed under `permissions (acp)` in the report; the exit codes are the same as for the CLI transport.
+6. **Commit:** `--commit` stages the changed files plus `.agent-delegate/ledger.jsonl`, `.agent-delegate/.gitignore`, and `.agent-delegate/handoffs/<sha>.md`. It refuses protected branches (`main`, `master`, `dev`, `develop`, `milestone/*`, and `integration_branch`/`release_branch` from `.standard.toml`) with exit `6`.
 
 ## Background jobs and batches
 
