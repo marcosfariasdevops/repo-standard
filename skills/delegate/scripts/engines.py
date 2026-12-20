@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -669,10 +670,12 @@ AGY_READ_COMMANDS = (
     "grep",
 )
 # why: deny wins over allow in agy; the git ones back up AGY_GIT_ENV for the allowed git commands
+# why: git writes or runs programs through these options; match them anywhere, whatever quotes or blanks precede them
+AGY_GIT_WRITE_OPTIONS = ("--output", "--ext", "--textc")
 AGY_DENY_COMMANDS = (
     "command(git commit)",
     "command(git push)",
-    "command(regex:git( .*)? --(output|ext-diff|textconv)(=.*)?( .*)?)",
+    *(f"command(regex:[\\s\\S]*{opt}[\\s\\S]*)" for opt in AGY_GIT_WRITE_OPTIONS),
 )
 
 
@@ -735,23 +738,32 @@ def agy_token_files(home: str | None = None, env=None) -> list[str]:
 
 
 AGY_STAGE = ".delegate-agy-stage"
-AGY_DB_SUFFIXES = (".db", ".db-journal", ".db-wal", ".db-shm")
-AGY_STAGE_MAX_BYTES = 1 << 20
+AGY_STAGE_MAX_BYTES = 64 << 20
+# Host state that must persist across runs (resume, plans): the only subdirectories bound writable.
+AGY_RW_DIRS = ("conversations", "brain")
+# Subdirectories agy writes but nothing needs kept: an empty tmpfs each run.
+AGY_SCRATCH_DIRS = ("log", "crashes")
+# Subdirectories agy reads and rewrites (default project ID, conversation metadata): copied in, writes discarded.
+AGY_COPY_DIRS = ("cache", "implicit", "presence", "media_cas")
+# File names agy writes in AGY_RW_DIRS; anything else created there during a run is removed and fails it.
+AGY_RW_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".md", ".json", ".jsonl", ".txt")
+AGY_SECRET_KEYS = ("access_token", "refresh_token", "id_token")
 
 
-def _agy_staged(name: str, path: str) -> bool:
-    """Top-level state files copied into the sandbox, not mounted: the token family and small regular files."""
-    if os.path.islink(path) or not os.path.isfile(path):
-        return False
-    return name.startswith(AGY_TOKEN_NAME) or not name.endswith(AGY_DB_SUFFIXES)
+def _agy_staged(path: str) -> bool:
+    """Top-level state files copied into the sandbox, never mounted: the token, settings and the SQLite db."""
+    return os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) <= AGY_STAGE_MAX_BYTES
 
 
 def agy_state_layout(home: str | None = None, stage: str | None = None) -> list[str]:
     """bubblewrap arguments that rebuild ~/.gemini/antigravity-cli as a tmpfs directory.
 
-    Subdirectories (conversations, brain, log, ...) and the SQLite summary database are bound from the host so
-    conversations persist; symlinks are recreated; other top-level files, the token among them, are copied in from
-    the private stage as regular files, so agy's temp-file-and-rename of its token stays inside one filesystem.
+    Only AGY_RW_DIRS are bound writable, so conversations persist; AGY_SCRATCH_DIRS get an empty tmpfs and
+    AGY_COPY_DIRS a discarded copy from the stage; every
+    other subdirectory (bin, builtin, plugin_data, updater, unknown future ones) is bound read-only, because host
+    agy runs code from them outside any sandbox. Relative symlinks are recreated. Top-level files, the token and
+    conversation_summaries.db among them, are copied in from the private stage as regular files: agy's token
+    rename stays inside one filesystem, and the WAL-mode db never shares a host file with a sandbox WAL.
     """
     state = agy_state_dir(home)
     if not os.path.isdir(state):
@@ -760,9 +772,17 @@ def agy_state_layout(home: str | None = None, stage: str | None = None) -> list[
     for name in sorted(os.listdir(state)):
         path = os.path.join(state, name)
         if os.path.islink(path):
-            args += ["--symlink", os.readlink(path), path]
-        elif os.path.isdir(path) or (os.path.isfile(path) and name.endswith(AGY_DB_SUFFIXES)):
+            target = os.readlink(path)
+            if not os.path.isabs(target) and ".." not in target.split(os.sep):
+                args += ["--symlink", target, path]
+        elif name in AGY_SCRATCH_DIRS and os.path.isdir(path):
+            args += ["--tmpfs", path]
+        elif name in AGY_COPY_DIRS and os.path.isdir(path):
+            continue  # why: the stage carries a copy; the wrapper's cp recreates it on the state tmpfs
+        elif name in AGY_RW_DIRS and os.path.isdir(path):
             args += ["--bind", path, path]
+        elif os.path.isdir(path):
+            args += ["--ro-bind", path, path]
     if stage:
         args += ["--ro-bind", stage, agy_stage_path(home)]
     return args
@@ -772,27 +792,110 @@ def agy_stage_path(home: str | None = None) -> str:
     return os.path.join(os.path.abspath(home or os.path.expanduser("~")), AGY_STAGE)
 
 
-def agy_state_stage(home: str | None = None, tokens: list[str] | tuple = ()) -> str:
+def agy_state_stage(home: str | None = None, env: dict | None = None) -> str:
     """A private 0700 dir with 0600 copies of the top-level state files the sandbox gets as regular files.
 
-    The host token is never mounted; agy refreshes into the sandbox's copy, which is discarded after the run
-    (Google refresh tokens do not rotate, so the host file stays valid).
+    Lives in $XDG_RUNTIME_DIR when set (a per-user tmpfs), so a killed run leaves no copy on disk. The host token
+    is never mounted; agy refreshes into the sandbox's copy, which is discarded after the run (Google refresh
+    tokens do not rotate, so the host file stays valid). Removed again if a copy fails.
+    """
+    env = os.environ if env is None else env
+    runtime = env.get("XDG_RUNTIME_DIR")
+    state = agy_state_dir(home)
+    tmp = tempfile.mkdtemp(prefix="delegate-agy-stage-", dir=runtime if runtime and os.path.isdir(runtime) else None)
+    try:
+        os.chmod(tmp, 0o700)
+        files = []
+        for name in sorted(os.listdir(state)) if os.path.isdir(state) else []:
+            path = os.path.join(state, name)
+            if name in AGY_COPY_DIRS and os.path.isdir(path) and not os.path.islink(path):
+                for dirpath, dirnames, filenames in os.walk(path):
+                    dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+                    files += [os.path.relpath(os.path.join(dirpath, f), state) for f in sorted(filenames)]
+            elif _agy_staged(path):
+                files.append(name)
+        for rel in files:
+            path = os.path.join(state, rel)
+            if not _agy_staged(path):
+                continue
+            os.makedirs(os.path.dirname(os.path.join(tmp, rel)), mode=0o700, exist_ok=True)
+            fd = os.open(os.path.join(tmp, rel), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return tmp
+
+
+def agy_token_secrets(stage: str | None, home: str | None = None, env: dict | None = None) -> tuple[str, ...]:
+    """Token strings from the staged token files, for redaction: the allowed `cat` can read the copy."""
+    if not stage:
+        return ()
+    names = {os.path.basename(p) for p in agy_token_files(home, env=env)}
+    found: set[str] = set()
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in AGY_SECRET_KEYS and isinstance(item, str) and len(item) >= 8:
+                    found.add(item)
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    for name in sorted(names):
+        path = os.path.join(stage, name)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        try:
+            walk(json.loads(raw))
+        except ValueError:
+            pass
+        found.update(re.findall(r"ya29\.[\w.-]{8,}|1//[\w.-]{8,}", raw))
+    return tuple(sorted(found))
+
+
+def agy_scan_persisted(home: str | None = None, since: float = 0.0) -> list[str]:
+    """Remove what a run left in the writable state dirs that agy itself never writes; return those paths.
+
+    Checks entries created or changed since `since`: symlinks, device files, FIFOs and sockets, files with an
+    exec bit, and files whose names do not end in AGY_RW_SUFFIXES. Host agy loads nothing executable from here,
+    but a planted file would survive into later unsandboxed sessions.
     """
     state = agy_state_dir(home)
-    tmp = tempfile.mkdtemp(prefix="delegate-agy-stage-")
-    os.chmod(tmp, 0o700)
-    names = sorted(os.listdir(state)) if os.path.isdir(state) else []
-    paths = [os.path.join(state, n) for n in names if _agy_staged(n, os.path.join(state, n))]
-    for token in tokens:
-        if token not in paths:
-            paths.append(token)
-    for path in paths:
-        if os.path.getsize(path) > AGY_STAGE_MAX_BYTES:
+    bad: list[str] = []
+    for name in AGY_RW_DIRS:
+        root = os.path.join(state, name)
+        if os.path.islink(root) or not os.path.isdir(root):
             continue
-        fd = os.open(os.path.join(tmp, os.path.basename(path)), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
-            shutil.copyfileobj(src, dst)
-    return tmp
+        for dirpath, dirnames, filenames in os.walk(root):
+            for entry in dirnames + filenames:
+                path = os.path.join(dirpath, entry)
+                st = os.lstat(path)
+                if max(st.st_ctime, st.st_mtime) < since:
+                    continue
+                mode = st.st_mode
+                if stat.S_ISDIR(mode):
+                    continue
+                if (
+                    stat.S_ISLNK(mode)
+                    or not stat.S_ISREG(mode)
+                    or mode & 0o111
+                    or not entry.endswith(AGY_RW_SUFFIXES)
+                ):
+                    bad.append(path)
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+    for path in bad:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return bad
 
 
 def agy_rules(check: str | None, write: bool = True) -> str:
@@ -894,13 +997,10 @@ def agy_command(
     """
     stage = stage if sandbox else None
     state = agy_state_dir(home)
-    staged = sorted(os.listdir(stage)) if stage else []
-    tokens = [
-        os.path.join(root, n)
-        for n in staged
-        if n.startswith(AGY_TOKEN_NAME)
-        for root in (state, agy_stage_path(home))
-    ]
+    staged = sorted(n for n in os.listdir(stage) if os.path.isfile(os.path.join(stage, n))) if stage else []
+    # why: every staged file (token, settings, db) and any token agy_token_files found stays out of the file tools
+    tokens = [os.path.join(root, n) for n in staged for root in (state, agy_stage_path(home))]
+    tokens += [t for t in (agy_token_files(home) if stage else []) if t not in tokens]
     model, effort = agy_model(spec)
     settings = agy_settings(cwd, plan=plan, write=write, check=check, git_dirs=git_dirs, token_files=tokens)
     cmd = [
@@ -934,7 +1034,7 @@ def agy_command(
     )
     if stage:
         # why: cp -a keeps the 0600 copies; they land as regular files on the state tmpfs, never as mounts
-        cmd = ["/bin/sh", "-c", 'cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "delegate-agy", agy_stage_path(home), state] + cmd
+        cmd = ["/bin/sh", "-c", '/bin/cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "delegate-agy", agy_stage_path(home), state] + cmd
     return prefix + cmd
 
 

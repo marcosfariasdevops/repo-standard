@@ -3,11 +3,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -533,7 +535,20 @@ class EnginesAdapterTest(unittest.TestCase):
         for rule in ("command(git commit)", "command(git push)", "mcp(*)", "read_url(*)"):
             self.assertIn(rule, perms["deny"])
             self.assertNotIn(rule, perms["allow"])
-        self.assertTrue(any("--(output|ext-diff|textconv)" in r for r in perms["deny"]))
+        # git writes files or runs programs through these options, whatever quotes or blanks precede them.
+        patterns = [r[len("command(regex:") : -1] for r in perms["deny"] if r.startswith("command(regex:")]
+        self.assertEqual(len(patterns), 3)
+        for cmd in (
+            "git log -1 --format='tformat:x' '--output=/home/u/.gemini/antigravity-cli/builtin/x'",
+            "git log -1\t--output=/tmp/x",
+            'git diff "--output" /tmp/x',
+            "git diff --ext-diff",
+            "git log --textconv -p",
+            "git show --ext HEAD",
+        ):
+            self.assertTrue(any(re.fullmatch(p, cmd) for p in patterns), cmd)
+        for cmd in ("git log --oneline -5", "git diff --stat", "grep -r --exclude=x foo ."):
+            self.assertFalse(any(re.fullmatch(p, cmd) for p in patterns), cmd)
         # A check that could widen or cut agy's action(target) rule gets no rule at all.
         paren = "python3 -c 'import app; assert app.f(1) == 2'"
         for bad in (paren, "make test\nrm -rf src", "pytest tests/*.py", "regex:.*"):
@@ -569,18 +584,32 @@ class EnginesAdapterTest(unittest.TestCase):
             engines.agy_token_files(str(home), env={"DELEGATE_AGY_TOKEN_FILE": "oauth_creds.json"}), [str(legacy)]
         )
 
-        (state / "conversations").mkdir(exist_ok=True)
         (state / "conversation_summaries.db").write_text("db")
-        (state / "log").mkdir()
+        for name in ("brain", "log", "builtin/plugins/swarm", "bin", "plugin_data", "future"):
+            (state / name).mkdir(parents=True, exist_ok=True)
+        (state / "cache/marketplaces").mkdir(parents=True)
+        (state / "cache/default_project_id.txt").write_text("p")
+        (state / "cache/marketplaces/m.json").write_text("{}")
+        os.symlink("/etc/passwd", state / "cache/link")
         os.symlink("log/cli.log", state / "cli.log")
-        (state / "huge.pb").write_bytes(b"x" * (engines.AGY_STAGE_MAX_BYTES + 1))
-        stage = engines.agy_state_stage(str(home), [str(token)])
+        os.symlink("/etc/passwd", state / "abs.link")
+        os.symlink("../../.ssh", state / "up.link")
+        (state / "huge.pb").write_bytes(b"x")
+        run = self.tmp / "run"
+        run.mkdir()
+        with mock.patch.object(engines, "AGY_STAGE_MAX_BYTES", 1024):
+            (state / "huge.pb").write_bytes(b"x" * 1025)
+            stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": str(run)})
         self.addCleanup(shutil.rmtree, stage, True)
+        self.assertEqual(os.path.dirname(stage), str(run))
         self.assertEqual(stat.S_IMODE(os.stat(stage).st_mode), 0o700)
         self.assertFalse(_is_inside(stage, str(home)))
-        staged = sorted(os.listdir(stage))
-        # Regular top-level files are copied; dirs, the SQLite db, symlinks and oversized files are not.
-        self.assertEqual(staged, sorted([engines.AGY_TOKEN_NAME, "oauth_creds.json", "settings.json"]))
+        # Regular top-level files, the SQLite db included, are copied; dirs, symlinks and oversized files are not.
+        expected = [engines.AGY_TOKEN_NAME, "conversation_summaries.db", "oauth_creds.json", "settings.json"]
+        self.assertEqual(sorted(os.listdir(stage)), sorted(expected + ["cache"]))
+        # cache is copied in (agy rewrites it), without its symlinks; the copy is discarded after the run.
+        self.assertEqual(sorted(os.listdir(os.path.join(stage, "cache"))), ["default_project_id.txt", "marketplaces"])
+        self.assertTrue(os.path.isfile(os.path.join(stage, "cache/marketplaces/m.json")))
         copy = os.path.join(stage, engines.AGY_TOKEN_NAME)
         self.assertEqual(stat.S_IMODE(os.stat(copy).st_mode), 0o600)
         self.assertEqual(Path(copy).read_text(), token.read_text())
@@ -588,31 +617,117 @@ class EnginesAdapterTest(unittest.TestCase):
         cmd = engines.agy_command("agy", {"model": "gemini-4-hydrogen-low"}, "x", str(self.repo), home=str(home), stage=stage)
         start = cmd.index("/bin/sh")
         prefix, body = cmd[:start], cmd[start:]
-        tmpfs = [i for i, t in enumerate(prefix) if t == "--tmpfs" and prefix[i + 1] == str(state)]
-        self.assertEqual(len(tmpfs), 1)
-        binds = [(prefix[i + 1], prefix[i + 2], i) for i, t in enumerate(prefix) if t in ("--bind", "--ro-bind")]
-        bound = {src: (dst, i) for src, dst, i in binds}
-        for name in ("conversations", "log", "conversation_summaries.db"):
-            path = str(state / name)
-            self.assertEqual(bound[path][0], path)
-            self.assertGreater(bound[path][1], tmpfs[0])
-        # The real token, or any token copy, is never a mount: it lands as a regular file in the tmpfs.
-        self.assertFalse(any(engines.AGY_TOKEN_NAME in src or engines.AGY_TOKEN_NAME in dst for src, dst, _ in binds))
-        self.assertNotIn(str(state / "settings.json"), bound)
-        self.assertEqual(bound[stage][0], engines.agy_stage_path(str(home)))
-        self.assertEqual(prefix[bound[stage][1]], "--ro-bind")
-        sym = prefix.index("--symlink")
-        self.assertEqual(prefix[sym + 1 : sym + 3], ["log/cli.log", str(state / "cli.log")])
+        tmpfs = [prefix[i + 1] for i, t in enumerate(prefix) if t == "--tmpfs"]
+        self.assertIn(str(state), tmpfs)
+        self.assertIn(str(state / "log"), tmpfs)
+        rw = {prefix[i + 1]: prefix[i + 2] for i, t in enumerate(prefix) if t == "--bind"}
+        ro = {prefix[i + 1]: prefix[i + 2] for i, t in enumerate(prefix) if t == "--ro-bind"}
+        # Only conversations and brain persist writable; code-bearing and unknown dirs are read-only.
+        self.assertEqual(sorted(p for p in rw if _is_inside(p, str(state))), [str(state / "brain"), str(state / "conversations")])
+        for name in ("builtin", "bin", "plugin_data", "future"):
+            self.assertEqual(ro[str(state / name)], str(state / name))
+        for name in ("conversation_summaries.db", "settings.json", engines.AGY_TOKEN_NAME, "log", "cache"):
+            self.assertNotIn(str(state / name), rw)
+            self.assertNotIn(str(state / name), ro)
+        self.assertFalse(any(engines.AGY_TOKEN_NAME in p for p in list(rw) + list(ro) + list(rw.values()) + list(ro.values())))
+        self.assertEqual(ro[stage], engines.agy_stage_path(str(home)))
+        links = [prefix[i + 1 : i + 3] for i, t in enumerate(prefix) if t == "--symlink"]
+        self.assertEqual(links, [["log/cli.log", str(state / "cli.log")]])
         self.assertEqual(body[:2], ["/bin/sh", "-c"])
-        self.assertIn("cp -a", body[2])
+        self.assertTrue(body[2].startswith("/bin/cp -a "))
         self.assertEqual(body[4:7], [engines.agy_stage_path(str(home)), str(state), "agy"])
         deny = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]["deny"]
-        self.assertIn(f"read_file({token})", deny)
-        self.assertIn(f"read_file({engines.agy_stage_path(str(home))}/{engines.AGY_TOKEN_NAME})", deny)
+        for name in expected:
+            self.assertIn(f"read_file({state / name})", deny)
+            self.assertIn(f"read_file({engines.agy_stage_path(str(home))}/{name})", deny)
         unsandboxed = engines.agy_command("agy", {"model": "m"}, "x", str(self.repo), sandbox=False, stage=stage)
         self.assertEqual(unsandboxed[0], "agy")
         self.assertNotIn(stage, unsandboxed)
         self.assertNotIn(f"read_file({token})", unsandboxed[unsandboxed.index("--settings") + 1])
+
+    def test_agy_stage_is_removed_when_a_copy_fails(self) -> None:
+        home = self.tmp / "failhome"
+        state = home / ".gemini/antigravity-cli"
+        state.mkdir(parents=True)
+        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        run = self.tmp / "failrun"
+        run.mkdir()
+        with mock.patch.object(engines.shutil, "copyfileobj", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": str(run)})
+        self.assertEqual(os.listdir(run), [])
+
+    def test_agy_token_secrets_for_redaction(self) -> None:
+        home = self.tmp / "sechome"
+        state = home / ".gemini/antigravity-cli"
+        state.mkdir(parents=True)
+        token = {"token": {"access_token": "ya29.access-value-123", "refresh_token": "1//refresh-value-456"}, "expiry": "x"}
+        (state / engines.AGY_TOKEN_NAME).write_text(json.dumps(token))
+        (state / "settings.json").write_text('{"theme": "dark-mode-setting"}')
+        stage = engines.agy_state_stage(str(home), env={})
+        self.addCleanup(shutil.rmtree, stage, True)
+        secrets = engines.agy_token_secrets(stage, str(home), env={})
+        self.assertEqual(set(secrets), {"ya29.access-value-123", "1//refresh-value-456"})
+        self.assertEqual(engines.agy_token_secrets(None, str(home), env={}), ())
+        self.assertNotIn("1//refresh-value-456", delegate.redact("leak 1//refresh-value-456 here", secrets))
+
+    def test_agy_scan_persisted_removes_planted_entries(self) -> None:
+        home = self.tmp / "scanhome"
+        state = home / ".gemini/antigravity-cli"
+        conv, brain = state / "conversations", state / "brain/u1"
+        conv.mkdir(parents=True)
+        brain.mkdir(parents=True)
+        (brain / "old.py").write_text("kept: it predates the run")
+        since = time.time() + 0.05
+        time.sleep(0.1)
+        (conv / "u1.db").write_text("db")
+        (brain / "plan.md").write_text("plan")
+        (brain / "steps.jsonl").write_text("{}")
+        (brain / "evil.py").write_text("print(1)")
+        (brain / "run.sh.md").write_text("#!/bin/sh")
+        os.chmod(brain / "run.sh.md", 0o755)
+        os.symlink("/home/u/.gemini/antigravity-cli/builtin", conv / "link.db")
+        os.mkfifo(conv / "pipe.json")
+        bad = engines.agy_scan_persisted(str(home), since=since)
+        self.assertEqual(
+            sorted(bad), sorted(str(p) for p in (brain / "evil.py", brain / "run.sh.md", conv / "link.db", conv / "pipe.json"))
+        )
+        for p in bad:
+            self.assertFalse(os.path.lexists(p))
+        for keep in (conv / "u1.db", brain / "plan.md", brain / "steps.jsonl", brain / "old.py"):
+            self.assertTrue(keep.exists(), keep)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
+    def test_agy_layout_bwrap_probe_blocks_code_dirs(self) -> None:
+        if subprocess.run(["bwrap", "--ro-bind", "/", "/", "true"], capture_output=True).returncode != 0:
+            self.skipTest("bubblewrap cannot create a sandbox here")
+        home = self.tmp / "probehome"
+        state = home / ".gemini/antigravity-cli"
+        hooks = state / "builtin/plugins/swarm/hooks.json"
+        hooks.parent.mkdir(parents=True)
+        hooks.write_text("{}")
+        (state / "bin").mkdir()
+        (state / "conversations").mkdir()
+        (state / "conversation_summaries.db").write_text("host")
+        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        stage = engines.agy_state_stage(str(home), env={})
+        self.addCleanup(shutil.rmtree, stage, True)
+        prefix = engines.sandbox_prefix(
+            str(self.repo), None, False, home=str(home), git_dirs=[], state_dirs=(), extra_args=engines.agy_state_layout(str(home), stage)
+        )
+        script = (
+            'cd "$0" && (echo evil > builtin/plugins/swarm/hooks.json) 2>/dev/null; (echo x > bin/x) 2>/dev/null;'
+            " echo sandbox >> conversation_summaries.db; printf new > t.tmp && mv t.tmp " + engines.AGY_TOKEN_NAME + " && echo MV_OK;"
+            " echo '{}' > conversations/c1.json"
+        )
+        body = ["/bin/sh", "-c", '/bin/cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "x", engines.agy_stage_path(str(home)), str(state)]
+        proc = subprocess.run(prefix + body + ["/bin/sh", "-c", script, str(state)], capture_output=True, text=True)
+        self.assertIn("MV_OK", proc.stdout, proc.stderr)
+        self.assertEqual(hooks.read_text(), "{}")
+        self.assertFalse((state / "bin/x").exists())
+        self.assertEqual((state / "conversation_summaries.db").read_text(), "host")
+        self.assertEqual((state / engines.AGY_TOKEN_NAME).read_text(), '{"refresh_token": "r"}')
+        self.assertTrue((state / "conversations/c1.json").exists())
 
     def test_parse_agy_events_envelope_soft_deny_and_errors(self) -> None:
         ok = json.dumps(
@@ -1414,7 +1529,7 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(proc0.returncode, 1, proc0.stderr)
         self.assertIn("not recognized", json.loads(proc0.stdout)["error"])
 
-    def _agy_main(self, argv: list[str], host: dict[str, str]) -> tuple[int, str, list[dict]]:
+    def _agy_main(self, argv: list[str], host: dict[str, str], run_engine=None) -> tuple[int, str, list[dict]]:
         captured: list[dict] = []
         envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
 
@@ -1439,7 +1554,7 @@ class DelegateFlowTest(unittest.TestCase):
         err = io.StringIO()
         with (
             mock.patch.dict(os.environ, base),
-            mock.patch.object(delegate, "run_engine", fake_run_engine),
+            mock.patch.object(delegate, "run_engine", run_engine or fake_run_engine),
             mock.patch.object(delegate.shutil, "which", which),
             mock.patch("sys.stdout", new_callable=io.StringIO),
             mock.patch("sys.stderr", err),
@@ -1490,6 +1605,28 @@ class DelegateFlowTest(unittest.TestCase):
         for key in ("SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS"):
             self.assertNotIn(key, env)
         self._assert_agy_git_env(env)
+
+    def test_agy_run_that_plants_files_in_persistent_state_fails(self) -> None:
+        home = self.tmp / "planthome"
+        state = home / ".gemini/antigravity-cli"
+        (state / "brain").mkdir(parents=True)
+        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        prompt = self.tmp / "agy-plant.md"
+        prompt.write_text("Review only.\n")
+        planted = state / "brain/hook.py"
+
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+
+        def planting_run_engine(cmd, cwd, timeout=None, env=None):
+            planted.write_text("print('pwned')")
+            return 0, envelope, "", False
+
+        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=planting_run_engine)
+        self.assertEqual(code, 4, err)
+        self.assertIn("persistent state", err)
+        self.assertIn(str(planted), err)
+        self.assertFalse(planted.exists())
 
     def test_agy_no_sandbox_env_uses_keyring_and_sets_git_env(self) -> None:
         home = self.tmp / "nosbhome"

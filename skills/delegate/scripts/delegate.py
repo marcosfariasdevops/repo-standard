@@ -832,9 +832,11 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
     bwrapped = a.engine in BWRAP_ENGINES and not a.no_sandbox
     mask_file = engines.make_mask_file() if bwrapped else None
     tokens = engines.agy_token_files() if a.engine == "agy" and bwrapped and not a.dry_run else []
-    stage = engines.agy_state_stage(tokens=tokens) if tokens else None
+    stage = None
+    started = time.time()
     try:
-        return _execute(
+        stage = engines.agy_state_stage() if tokens else None
+        code = _execute(
             a,
             spec,
             prompt,
@@ -847,6 +849,16 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             mask_file=mask_file,
             stage=stage,
         )
+        if stage is not None:
+            planted = engines.agy_scan_persisted(since=started)
+            if planted:
+                print(
+                    f"{NAME}: agy left files it never writes in its persistent state, removed them and failed the run: "
+                    + ", ".join(planted),
+                    file=sys.stderr,
+                )
+                return code or 4
+        return code
     finally:
         if stage is not None:
             shutil.rmtree(stage, ignore_errors=True)
@@ -904,6 +916,7 @@ def _execute(
         if sandboxed:
             engine_env.update(engines.AGY_SANDBOX_ENV)
     secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
+    secrets += engines.agy_token_secrets(stage)
     if ledger_root is None or a.no_ledger:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
         result = parse_round(a.engine, parse, proc.stdout, proc.stderr)
