@@ -131,6 +131,13 @@ def _tool_paths(tool: dict) -> list | None:
         if not isinstance(loc, dict) or not isinstance(loc.get("path"), str):
             return None
         found.append(loc["path"])
+    content = tool.get("content")
+    for item in content if isinstance(content, list) else []:
+        # why: a diff names the file it changes; it must be in scope like the locations
+        if isinstance(item, dict) and item.get("type") == "diff":
+            if not isinstance(item.get("path"), str):
+                return None
+            found.append(item["path"])
     raw = tool.get("rawInput")
     if isinstance(raw, dict):
         for key in PATH_KEYS:

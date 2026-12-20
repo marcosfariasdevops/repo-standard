@@ -4298,6 +4298,8 @@ class AcpTransportTest(unittest.TestCase):
             {"kind": "edit"},
             {"kind": "edit", "locations": "src/app.py"},
             {"kind": "edit", "rawInput": {"filePath": 3}},
+            {"kind": "edit", "locations": [{"path": "src/app.py"}], "content": [{"type": "diff", "path": "README.md"}]},
+            {"kind": "edit", "locations": [{"path": "src/app.py"}], "content": [{"type": "diff"}]},
             {"kind": "delete", "locations": [{"path": "README.md"}]},
             {"kind": "move", "locations": [{"path": "src/app.py"}]},
             {"kind": "execute", "rawInput": {"command": "make check; rm -rf /"}},
