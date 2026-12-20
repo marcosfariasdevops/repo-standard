@@ -749,7 +749,20 @@ AGY_SCRATCH_DIRS = ("log", "crashes", "media_cas")
 # Subdirectories agy reads and rewrites (default project ID, conversation metadata): copied in, writes discarded.
 AGY_COPY_DIRS = ("cache", "implicit", "presence")
 # Names host agy loads as config or code; created in AGY_RW_DIRS during a run, they are removed and fail it.
-AGY_RW_DENY_NAMES = ("hooks.json", "plugin.json", "mcp_config.json", "settings.json")
+AGY_RW_DENY_NAMES = (
+    "hooks.json",
+    "plugin.json",
+    "plugins.json",
+    "mcp_config.json",
+    "mcp.json",
+    ".mcp.json",
+    "settings.json",
+    "sidecar.json",
+    "sidecars.json",
+    "skills.json",
+    "rules.json",
+    "agents.json",
+)
 AGY_RW_DENY_SUFFIXES = (".so",)
 AGY_SECRET_KEYS = ("access_token", "refresh_token", "id_token")
 
@@ -869,8 +882,19 @@ def agy_scan_persisted(home: str | None = None, since: float = 0.0) -> list[str]
 
     Checks entries created or changed since `since`: symlinks, device files, FIFOs and sockets, files with any
     exec bit, and files named like config or code host agy loads (AGY_RW_DENY_NAMES, *.so). Regular data files
-    of any other name (scratch files, messages, screenshots) are agy's own and stay.
+    of any other name (scratch files, messages, screenshots) are agy's own and stay. Idempotent.
     """
+    bad = agy_find_persisted(home, since)
+    for path in bad:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return bad
+
+
+def agy_find_persisted(home: str | None = None, since: float = 0.0) -> list[str]:
+    """The entries agy_scan_persisted() would remove, without removing them; since=0 checks everything."""
     state = agy_state_dir(home)
     bad: list[str] = []
     for name in AGY_RW_DIRS:
@@ -880,7 +904,10 @@ def agy_scan_persisted(home: str | None = None, since: float = 0.0) -> list[str]
         for dirpath, dirnames, filenames in os.walk(root):
             for entry in dirnames + filenames:
                 path = os.path.join(dirpath, entry)
-                st = os.lstat(path)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue  # why: host agy renames and removes files here while the run is scanned
                 if max(st.st_ctime, st.st_mtime) < since:
                     continue
                 mode = st.st_mode
@@ -895,11 +922,6 @@ def agy_scan_persisted(home: str | None = None, since: float = 0.0) -> list[str]
                 ):
                     bad.append(path)
             dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
-    for path in bad:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
     return bad
 
 

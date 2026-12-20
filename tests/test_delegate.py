@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -698,7 +699,12 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(engines.agy_token_secrets(None, str(home), env={}), ())
         self.assertNotIn("1//refresh-value-456", delegate.redact("leak 1//refresh-value-456 here", secrets))
         # A token agy refreshed inside the sandbox is redacted by its shape.
-        self.assertEqual(delegate.redact("new ya29.a0AfB_fresh-token.x and 1//0gNEWREFRESHtoken end"), "new *** and *** end")
+        fresh = "ya29.a0AfB_" + "x" * 40
+        refresh = "1//0g" + "R" * 60
+        self.assertEqual(delegate.redact(f"new {fresh} and {refresh} end"), "new *** and *** end")
+        # Code that only looks like a token prefix stays.
+        for code in ("steps = 1//self.batch_size", "n = total//2", "half = 1//0 if x else 2", "ya29.short"):
+            self.assertEqual(delegate.redact(code), code)
 
     def test_agy_scan_persisted_removes_planted_entries(self) -> None:
         home = self.tmp / "scanhome"
@@ -1667,6 +1673,103 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertIn("persistent state", err)
         self.assertIn(str(planted), err)
         self.assertFalse(planted.exists())
+
+    def _planting_home(self, name: str):
+        home = self.tmp / name
+        state = home / ".gemini/antigravity-cli"
+        (state / "brain/c0/.system_generated/logs").mkdir(parents=True)
+        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        link = state / "brain/c0/.system_generated/logs/transcript.jsonl"
+        hooks = state / "brain/hooks.json"
+        return home, link, hooks
+
+    def _plant(self, link, hooks):
+        os.symlink(str(link.parents[5] / ".bashrc"), link)
+        hooks.write_text("{}")
+
+    def test_agy_no_ledger_and_non_repo_runs_are_scanned(self) -> None:
+        prompt = self.tmp / "agy-noledger.md"
+        prompt.write_text("Review only.\n")
+        outside = Path(tempfile.mkdtemp(prefix="delegate-norepo-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+        cases = [("noledger", str(self.repo), ["--no-ledger"]), ("norepo", str(outside), [])]
+        for name, cwd, extra in cases:
+            with self.subTest(name):
+                home, link, hooks = self._planting_home(name)
+
+                def planting_run_engine(cmd, cwd, timeout=None, env=None, link=link, hooks=hooks):
+                    self._plant(link, hooks)
+                    return 0, envelope, "", False
+
+                real_run = subprocess.run
+
+                def fake_run(cmd, *args, run=planting_run_engine, **kwargs):
+                    # why: the no-ledger path calls subprocess.run for agy; git lookups stay real
+                    if cmd and os.path.basename(str(cmd[0])) == "bwrap":
+                        return self._fake_proc(run)
+                    return real_run(cmd, *args, **kwargs)
+
+                with mock.patch.object(delegate.subprocess, "run", side_effect=fake_run):
+                    argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", cwd, *extra]
+                    code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=planting_run_engine)
+                self.assertEqual(code, 4, err)
+                self.assertIn("persistent state", err)
+                self.assertFalse(os.path.lexists(link))
+                self.assertFalse(hooks.exists())
+
+    def _fake_proc(self, run):
+        code, out, err, _ = run(None, None)
+        return subprocess.CompletedProcess([], code, out, err)
+
+    def test_agy_refuses_to_start_when_state_already_holds_planted_entries(self) -> None:
+        home, link, hooks = self._planting_home("prehome")
+        self._plant(link, hooks)
+        prompt = self.tmp / "agy-pre.md"
+        prompt.write_text("Review only.\n")
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        code, err, captured = self._agy_main(argv, {"HOME": str(home)})
+        self.assertEqual(code, 4, err)
+        self.assertEqual(captured, [])
+        self.assertIn("already holds", err)
+        self.assertIn(str(link), err)
+        self.assertIn(str(hooks), err)
+        # Host files are never deleted before a run: the user inspects them.
+        self.assertTrue(os.path.lexists(link))
+        self.assertTrue(hooks.exists())
+
+    def test_agy_find_persisted_skips_vanished_entries(self) -> None:
+        home, link, hooks = self._planting_home("racehome")
+        hooks.write_text("{}")
+        real = os.lstat
+
+        def racing(path, *args, **kwargs):
+            if str(path) == str(hooks):
+                raise FileNotFoundError(path)
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(engines.os, "lstat", side_effect=racing):
+            self.assertEqual(engines.agy_find_persisted(str(home)), [])
+
+    def test_agy_sigterm_runs_the_scan(self) -> None:
+        home, link, hooks = self._planting_home("termhome")
+        prompt = self.tmp / "agy-term.md"
+        prompt.write_text("Review only.\n")
+
+        def killed_run_engine(cmd, cwd, timeout=None, env=None):
+            self._plant(link, hooks)
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+            return 0, "", "", False
+
+        previous = signal.getsignal(signal.SIGTERM)
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        with self.assertRaises(SystemExit) as raised:
+            self._agy_main(argv, {"HOME": str(home)}, run_engine=killed_run_engine)
+        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+        self.assertFalse(os.path.lexists(link))
+        self.assertFalse(hooks.exists())
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
     def test_agy_persisted_hit_blocks_commit_and_fails_ledger(self) -> None:
         subprocess.run(["git", "checkout", "-q", "-b", "feat/1-bump"], cwd=self.repo, check=True)

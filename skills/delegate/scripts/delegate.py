@@ -544,7 +544,7 @@ def child_env(env=None, *, allow_gh: bool = False, sandboxed: bool = True, warn=
 
 
 # Google OAuth access and refresh tokens: agy can refresh its token inside the sandbox, where delegate never sees it.
-TOKEN_PATTERN = re.compile(r"ya29\.[\w.-]+|1//[\w.-]{8,}")
+TOKEN_PATTERN = re.compile(r"ya29\.[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{20,}")
 
 
 def redact(text: str, secrets=()) -> str:
@@ -835,22 +835,38 @@ def parse_round(engine: str, parse, out: str, err: str) -> dict:
 PERSISTED_MESSAGE = "agy left files host agy would load in its persistent state; removed them and failed the run: "
 
 
-def stage_started(stage: str) -> float:
-    """When the run began: the stage is made just before it."""
+def _raise_on_sigterm():
+    """Turn SIGTERM into SystemExit so execute()'s finally scans agy's state; returns the restore callable."""
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
     try:
-        return os.stat(stage).st_mtime - 1
-    except OSError:
-        return 0.0
+        previous = signal.signal(signal.SIGTERM, stop)
+    except ValueError:  # why: not the main thread; job mode installs its own handler
+        return None
+    return lambda: signal.signal(signal.SIGTERM, previous)
 
 
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
     bwrapped = a.engine in BWRAP_ENGINES and not a.no_sandbox
     mask_file = engines.make_mask_file() if bwrapped else None
     tokens = engines.agy_token_files() if a.engine == "agy" and bwrapped and not a.dry_run else []
-    stage = None
+    stage, planted, code = None, [], 1
+    if tokens:
+        existing = engines.agy_find_persisted()
+        if existing:
+            print(
+                f"{NAME}: agy's persistent state already holds entries host agy could load or follow; "
+                "inspect them (ls -la <path>) and remove them before an agy run: " + ", ".join(existing),
+                file=sys.stderr,
+            )
+            return 4
+    started = time.time() - 1
+    restore = _raise_on_sigterm() if tokens else None
     try:
         stage = engines.agy_state_stage() if tokens else None
-        return _execute(
+        code = _execute(
             a,
             spec,
             prompt,
@@ -863,20 +879,22 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             mask_file=mask_file,
             stage=stage,
         )
-    except BaseException:
+    finally:
+        # why: backstop for every path (--no-ledger, no repo, signals, errors); _execute() already scanned the
+        # ledger path, so a second scan finding nothing is the normal case
         if stage is not None:
-            planted = engines.agy_scan_persisted(since=stage_started(stage))
+            planted = engines.agy_scan_persisted(since=started)
             if planted:
                 print(f"{NAME}: {PERSISTED_MESSAGE}" + ", ".join(planted), file=sys.stderr)
-        raise
-    finally:
-        if stage is not None:
             shutil.rmtree(stage, ignore_errors=True)
+        if restore is not None:
+            restore()
         if mask_file is not None:
             try:
                 os.unlink(mask_file)
             except FileNotFoundError:
                 pass
+    return 4 if planted and code == 0 else code
 
 
 def _execute(
