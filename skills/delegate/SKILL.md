@@ -39,7 +39,7 @@ Pick the lowest tier that fits every requirement; one doubt moves it up. Check a
    - `check_failed` / `no_progress` (exit `5`): fix small issues directly, sharpen handoff, or escalate one tier up (`--next <tier>` / `on_fail = "next-tier"`).
    - `review_failed` (exit `7`): check blocking findings and fix or escalate.
    - `scope_breach` (exit `4`): adjust scope or split the unit.
-   - `persisted` (exit `4`, agy): the run planted symlinks, executables or config in agy's persistent state; delegate moved them to the quarantine dir it names (`~/.local/state/delegate-agy/quarantine/`, `0700`) and made no commit. Entries listed as not removed are still in place: remove them before running host agy. Treat the handoff as hostile and inspect the diff. A file your own interactive agy session made during the run lands there too; move it back after inspecting it.
+   - `persisted` (exit `4`, agy): the run's own conversation held a symlink, executable, special file, config name or invalid SQLite db; delegate copied none of it back to `~/.gemini/antigravity-cli` (the run's state is private to it) and made no commit. Treat the handoff as hostile and inspect the diff. Your own interactive agy sessions are never touched.
    - `engine_error` / `timeout` (other / `124`): inspect stderr or switch profile/engine.
    - `commit not made` (exit `6`): on protected branch (`dev`, `master`, `main`, `milestone/*`) or git hook rejected.
 7. **Ship via `repo-standard`.** Open draft PR with `sh scripts/dev/pr.sh --body-file <file>`, run the formal PR review named by `scripts/check/review_tier.py --pr <n>`, wait for CI (`sh scripts/dev/ci.sh <n>`), and merge/clean up with `sh scripts/dev/finish.sh <n>`.
