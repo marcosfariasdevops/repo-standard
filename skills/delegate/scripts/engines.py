@@ -1016,8 +1016,12 @@ def agy_command(
     home: str | None = None,
     mask_file: str | None = None,
     stage: str | None = None,
+    schema: str | None = None,
 ) -> list[str]:
     """`agy -p` argv in print mode with JSON output, wrapped in bubblewrap unless --no-sandbox.
+
+    schema is the path of a JSON schema file for `--json-schema`: agy then returns the report as `structured_output`.
+    Inside bubblewrap the file is bound read-only, because the skill may sit under the masked $HOME.
 
     Inside bubblewrap the state directory is a tmpfs (agy_state_layout); a shell first copies the private
     stage (agy_state_stage) into it, then execs agy.
@@ -1044,6 +1048,7 @@ def agy_command(
     cmd += ["--effort", effort] if effort else []
     cmd += ["--settings", json.dumps(settings, separators=(",", ":"))]
     cmd += ["--conversation", session] if session else []
+    cmd += ["--json-schema", schema] if schema else []
     cmd += ["-p", prompt + agy_rules(check, write)]
     if not sandbox:
         return cmd
@@ -1057,7 +1062,7 @@ def agy_command(
         binary=agy,
         mask_file=mask_file,
         state_dirs=(),
-        extra_args=agy_state_layout(home, stage),
+        extra_args=agy_state_layout(home, stage) + (["--ro-bind", schema, schema] if schema else []),
     )
     if stage:
         # why: cp -a keeps the 0600 copies; they land as regular files on the state tmpfs, never as mounts
@@ -1092,11 +1097,13 @@ def _agy_denied(actions) -> str:
     return ", ".join(names) or "a tool"
 
 
-def parse_agy_events(stdout: str, stderr: str = "") -> dict:
+def parse_agy_events(stdout: str, stderr: str = "", structured: bool = False) -> dict:
     """Usage, conversation id and response from `agy -p --output-format json`.
 
     agy exits 0 when it soft-denies a tool in headless mode, so `failed` reports a run that must not pass:
     a status other than SUCCESS, `denied_actions`, a denial notice on stderr, or no envelope at all.
+    With `structured` (a `--json-schema` run) the report is the envelope's `structured_output` object, returned as
+    JSON text; a missing or non-object `structured_output` is a failed report.
     """
     env = _agy_envelope(stdout)
     notices = [line.strip() for line in (stderr or "").splitlines() if AGY_DENIAL.search(line)]
@@ -1114,6 +1121,13 @@ def parse_agy_events(stdout: str, stderr: str = "") -> dict:
         )
     elif notices:
         error = f"agy soft-denied a tool in headless mode and exited 0: {notices[-1]}"
+    report = env.get("structured_output")
+    if isinstance(report, dict):
+        text = json.dumps(report)
+    else:
+        text = env.get("response") or ""
+        if structured and not error:
+            error = "agy returned no structured_output for the report schema (--json-schema); the report failed"
     if error and AUTH_FAILURE.search(f"{error}\n{stderr or ''}"):
         error = f"{error}; {AGY_LOGIN_HINT}"
     usage = env.get("usage") or {}
@@ -1126,7 +1140,7 @@ def parse_agy_events(stdout: str, stderr: str = "") -> dict:
         "turns": env.get("num_turns"),
         "tool_calls": None,
         "session_id": env.get("conversation_id") or None,
-        "text": env.get("response") or "",
+        "text": text,
         "error": error,
         "retry_after": None,
         "failed": error is not None,

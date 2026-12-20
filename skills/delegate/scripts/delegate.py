@@ -783,6 +783,7 @@ def engine_builders(
                 session=thread,
                 mask_file=mask_file,
                 stage=stage,
+                schema=EXPLORE_SCHEMA if explore else None,
             )
 
         def build_review(model_spec, message):
@@ -796,6 +797,7 @@ def engine_builders(
                 bwrap=bwrap or "bwrap",
                 mask_file=mask_file,
                 stage=stage,
+                schema=REVIEW_SCHEMA,
             )
 
         return build, build_review, engines.parse_agy_events
@@ -840,9 +842,11 @@ def engine_builders(
     return build, build_review, engines.parse_claude_events
 
 
-def parse_round(engine: str, parse, out: str, err: str) -> dict:
-    """Parse one engine round; agy also reads stderr, where it reports tools it soft-denied with exit 0."""
-    return parse(out, err) if engine == "agy" else parse(out)
+def parse_round(engine: str, parse, out: str, err: str, structured: bool = False) -> dict:
+    """Parse one engine round; agy also reads stderr, where it reports tools it soft-denied with exit 0.
+
+    structured is set for a round that asked agy for a schema report (--json-schema)."""
+    return parse(out, err, structured=structured) if engine == "agy" else parse(out)
 
 
 PERSISTED_MESSAGE = "agy left files host agy would load in its persistent state; removed them and failed the run: "
@@ -962,7 +966,7 @@ def _execute(
     secrets += engines.agy_token_secrets(stage)
     if ledger_root is None or a.no_ledger:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
-        result = parse_round(a.engine, parse, proc.stdout, proc.stderr)
+        result = parse_round(a.engine, parse, proc.stdout, proc.stderr, structured=explore)
         print(redact(result["text"], secrets))
         if result.get("failed") and not proc.returncode:
             print(f"{NAME}: {redact(result['error'] or 'engine failed', secrets)}", file=sys.stderr)
@@ -1037,7 +1041,7 @@ def _execute(
             a.timeout or None,
             env=engine_env,
         )
-        r = parse_round(a.engine, parse, rout, rerr)
+        r = parse_round(a.engine, parse, rout, rerr, structured=True)
         if r.pop("failed", False) and not rcode:
             rcode = 1
         r["text"] = redact(r["text"], secrets)
@@ -1066,7 +1070,7 @@ def _execute(
         code, out, err, timed_out = run_engine(cmd, cwd, a.timeout or None, env=engine_env)
         events.append(redact(out, secrets))
         stderr += redact(err, secrets)
-        result = parse_round(a.engine, parse, out, err)
+        result = parse_round(a.engine, parse, out, err, structured=explore)
         # why: agy exits 0 on a soft-denied tool; its parser marks such a round failed
         if result.pop("failed", False) and not code:
             code = 1
