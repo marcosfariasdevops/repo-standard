@@ -1,6 +1,6 @@
 ---
 name: reviewer-deep
-description: "Reviews a pull request against its issue and repository rules, then posts a comment review. Give it the worktree path, pull request number, round number and review_tier.py output. Review tier: deep."
+description: "Reviews a pull request against its issue and repository rules, then posts a comment review, or hands the body to the orchestrator when offline. Give it the worktree path, pull request number, round number and review_tier.py output. Review tier: deep."
 model: pro
 tools: [read_file, write_file, run_command, send_message]
 ---
@@ -30,6 +30,6 @@ Write the review body to a file from `mktemp` and post it with `sh scripts/dev/r
 - Summary line, then one bullet per finding, most severe first, with `path:line`, marked **blocking** or **nit**. On a draft apply all nits before marking ready; on a ready pull request put nits under `## Nits (apply only if there is another push)`.
 - `## Merge Danger` with `**Door:** one-way|two-way`, `**Blast Radius:** <one word>` and a sentence on what breaks if this is wrong. Use `risk high` for a one-way door, wide blast radius or uncertainty.
 
-If `gh` cannot reach the network (a sandboxed Antigravity subagent has none by default), do not retry or ask for network access: keep the review body in its `mktemp` file, report that file's absolute path, and stop. The orchestrator posts it with `sh scripts/dev/review.sh <n> --body-file <file>`.
+If `gh` cannot reach the network (a sandboxed Antigravity subagent has none by default), do not retry or ask for network access, and do not stop at the first failed `gh` call. Take the pull request head, base, body, linked issue and check states from the task the orchestrator gave you, and mark each one you were not given as "not verified" in the body. Skip `review_tier.py --pr` and the head check; `review.sh` re-checks the head before it posts, so that is safe. Review the local diff with `git diff <base>...HEAD` in the worktree. Write the review body to its `mktemp` file, then end with a final report that holds the FULL body verbatim and the file's absolute path (the sandbox `/tmp` may not be shared with the orchestrator). The orchestrator posts it with `sh scripts/dev/review.sh <n> --body-file <file>`.
 
 Post the review; do not edit code. Report the verdict, risk and findings.
