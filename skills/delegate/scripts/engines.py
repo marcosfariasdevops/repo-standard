@@ -1033,7 +1033,8 @@ def agy_quarantine(paths: list[str], home: str | None = None, target: str | None
     that can be neither moved nor copied is deleted, so it never stays where host agy loads it.
     """
     state = agy_state_dir(home)
-    stamp = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}-{time.monotonic_ns() % 1000000}"
+    # why: UTC, like ledger ids, so quarantine dirs and ledger entries sort and match on one clock
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f"-{os.getpid()}-{time.monotonic_ns() % 1000000}"
     target = target or agy_delegate_dir(home, os.path.join("quarantine", stamp))
     try:
         state_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import errno
 import io
 import json
@@ -971,6 +972,28 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(sorted(engines.agy_suspects(str(home))), [str(brain / "c1")])
         engines.agy_scan_persisted(str(home), baseline={})
         self.assertEqual((outside / "hooks.json").read_text(), "host")
+
+    def test_agy_quarantine_dir_is_named_in_utc(self) -> None:
+        home = self.tmp / "utchome"
+        (home / ".gemini/antigravity-cli/brain").mkdir(parents=True)
+        (home / ".gemini/antigravity-cli/brain/hooks.json").write_text("{}")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "Etc/GMT-14"  # why: 14 hours ahead, so local time can never pass for UTC
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        before = time.time()
+        _bad, where = engines.agy_scan_persisted(str(home), baseline={})
+        stamp = os.path.basename(where).split("-")[0]
+        moment = calendar.timegm(time.strptime(stamp, "%Y%m%dT%H%M%S"))
+        self.assertLessEqual(abs(moment - before), 5)
 
     def test_agy_quarantine_copies_across_filesystems(self) -> None:
         home = self.tmp / "exdevhome"
