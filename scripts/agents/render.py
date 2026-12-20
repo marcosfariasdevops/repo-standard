@@ -41,8 +41,8 @@ TIER_DEFAULTS = {
     },
     "antigravity": {
         "light": {"tools": "read_file, write_file, run_command, send_message", "model": "flash"},
-        "standard": {"tools": "read_file, write_file, run_command, send_message"},
-        "deep": {"tools": "read_file, write_file, run_command, send_message"},
+        "standard": {"tools": "read_file, write_file, run_command, send_message", "model": "inherit"},
+        "deep": {"tools": "read_file, write_file, run_command, send_message", "model": "pro"},
     },
 }
 MANAGED_GLOBS = (

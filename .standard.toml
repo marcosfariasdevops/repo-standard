@@ -10,7 +10,7 @@ merge_method = "merge"
 auto_merge = true
 delete_head_branch = true
 enforce_admins = true
-agents = ["claude", "codex"]
+agents = ["claude", "codex", "antigravity"]
 require_attribution = false
 own = []
 
