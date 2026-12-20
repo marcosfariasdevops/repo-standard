@@ -966,6 +966,13 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             try:
                 box = engines.agy_box_open(session=session)
                 stage = engines.agy_state_stage()
+                if box.host_extra:
+                    print(
+                        f"{NAME}: the host copy of agy conversation {session} has schema rows agy "
+                        f"{engines.AGY_DB_SCHEMA_VERSION} does not write; they were already on the host, so this resume "
+                        "may keep them unchanged: " + ", ".join(box.host_extra),
+                        file=sys.stderr,
+                    )
             except engines.AgyStateError as error:
                 print(f"{NAME}: {error}", file=sys.stderr)
                 code = 3

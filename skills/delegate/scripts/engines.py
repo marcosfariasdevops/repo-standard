@@ -934,8 +934,9 @@ AGY_CONVERSATION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 # The agy version AGY_DB_SCHEMA was read from; a sandboxed run refuses any other one (agy_version_drift), because
 # a new agy may migrate its schema and then every copy-back would be refused after the model round.
 AGY_DB_SCHEMA_VERSION = "1.6.1"
-# Re-pin after an agy update: run `python3 skills/delegate/scripts/agy_schema.py` (it prints these rows from a
-# conversation db the installed agy wrote, read-only from a copy), paste them here and set AGY_DB_SCHEMA_VERSION.
+# Re-pin after an agy update: run `python3 skills/delegate/scripts/agy_schema.py <db>` on a conversation db the
+# installed agy wrote in a session you started (it prints these rows read-only from a copy), have a human review the
+# SQL of every added row, paste the rows here and set AGY_DB_SCHEMA_VERSION.
 # The sqlite_schema rows (type, name, tbl_name, sql) of every conversation db agy 1.6.1 writes, read from real ones.
 # why: a run could add a trigger, view, virtual table or column default that host agy then executes on resume;
 # a copied-back db may hold only these rows, or those of the host copy it resumed.
@@ -1020,6 +1021,7 @@ class AgyBox:
         self.host: dict[str, dict] = {}
         self.schemas: dict[str, frozenset] = {}
         self.agy_version: str | None = None
+        self.host_extra: list[str] = []
         self.reported: set[str] = set()
 
 
@@ -1277,93 +1279,52 @@ def _agy_schema(con: sqlite3.Connection) -> frozenset:
     return frozenset(tuple(row) for row in con.execute("SELECT type, name, tbl_name, sql FROM sqlite_schema"))
 
 
-# Quoted identifiers and string literals, blanked before keywords are looked for in schema SQL.
-_AGY_SQL_QUOTED = re.compile(r"`[^`]*`|\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'|\[[^\]]*\]")
+def _agy_schema_problems(rows) -> list[str]:
+    """Rows of a host db that a resume must not carry into an allowlist, judged by SQLite's own columns only.
 
-
-# A DEFAULT that is a literal (a number, string, blob, NULL, TRUE, FALSE or CURRENT_*), as agy's own are; any
-# other one is an expression SQLite evaluates on every insert.
-_AGY_SQL_LITERAL = re.compile(
-    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|0[xX][0-9a-fA-F]+|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[xX]'[0-9a-fA-F]*'"
-    r"|(?i:NULL|TRUE|FALSE|CURRENT_TIME|CURRENT_DATE|CURRENT_TIMESTAMP)"
-)
-
-
-def _agy_schema_hazards(con: sqlite3.Connection, rows) -> dict[tuple[str, str], str]:
-    """The schema rows holding SQL that SQLite runs when host agy uses the db, by (type, name), with the reason.
-
-    A trigger, view or virtual table; a table with a CHECK, a generated column or a DEFAULT expression (agy's own
-    literal defaults are not code); an index on an expression or with a WHERE clause. Read from the schema text
-    and the table_xinfo and index_xinfo pragmas, so no virtual-table module ever runs.
+    `rows` are (type, name, tbl_name, sql, rootpage). A trigger or view (by type), a virtual table (type table
+    with rootpage 0, which SQLite gives only to virtual tables), and any table or index whose SQL does not start
+    with SQLite's canonical `CREATE TABLE `, `CREATE INDEX ` or `CREATE UNIQUE INDEX ` are named; no SQL is parsed.
     """
-    hazards: dict[tuple[str, str], str] = {}
-    for kind, name, _table, sql in rows:
-        bare = _AGY_SQL_QUOTED.sub("''", sql or "").upper()
-        reason = None
-        if kind in ("trigger", "view"):
-            reason = kind
-        elif bare.lstrip().startswith("CREATE VIRTUAL"):
-            reason = "virtual table"
-        elif kind == "table":
-            if re.search(r"\bCHECK\b", bare):
-                reason = "CHECK constraint"
-            elif re.search(r"\bGENERATED\b|\bAS\s*\(", bare):
-                reason = "generated column"
-            elif any(
-                col[4] is not None and not _AGY_SQL_LITERAL.fullmatch(str(col[4]).strip())
-                for col in con.execute("SELECT * FROM pragma_table_xinfo(?)", (name,))
-            ):
-                reason = "DEFAULT expression"
-        elif kind == "index" and sql:
-            if re.search(r"\bWHERE\b", bare):
-                reason = "partial index"
-            elif any(col[1] == -2 for col in con.execute("SELECT * FROM pragma_index_xinfo(?)", (name,))):
-                reason = "expression index"
-        if reason:
-            hazards[(kind, name)] = reason
-    return hazards
+    bad = []
+    for kind, name, _table, sql, rootpage in rows:
+        auto = kind == "index" and sql is None and str(name).startswith("sqlite_autoindex_")
+        plain = kind == "table" and rootpage and str(sql or "").startswith("CREATE TABLE ")
+        plain = plain or (kind == "index" and rootpage and str(sql or "").startswith(("CREATE INDEX ", "CREATE UNIQUE INDEX ")))
+        if not (auto or plain):
+            bad.append(f"{kind} {name}")
+    return bad
 
 
-def _agy_schema_refusal(
-    rows: frozenset, allowed: frozenset, version: str | None = None, hazards: dict | None = None
-) -> str | None:
-    """Why a db's schema is refused: any row not in `allowed`.
+def _agy_schema_refusal(rows: frozenset, allowed: frozenset, version: str | None = None) -> str | None:
+    """Why a db's schema is refused: any sqlite_schema row not byte-equal to one in `allowed`.
 
-    Unknown rows that hold no SQL SQLite would run (`hazards`, from _agy_schema_hazards) read as schema drift from
-    another agy version, and the message says how to re-pin; any other one is refused as hostile."""
-    bad, executable = [], False
-    hazards = hazards or {}
-    for kind, name, _table, sql in sorted(rows, key=lambda r: (r[0], r[1])):
-        runs = (kind, name) in hazards or kind in ("trigger", "view") or (sql or "").lstrip().upper().startswith("CREATE VIRTUAL")
-        if runs or (kind, name, _table, sql) not in allowed:
-            bad.append(f"{kind} {name}" + (f" ({hazards[(kind, name)]})" if (kind, name) in hazards else ""))
-            executable = executable or runs
+    No SQL is classified: an unknown row may be an agy update or a hostile run, and only a human reading its SQL
+    can tell which."""
+    bad = sorted((r for r in rows if r not in allowed), key=lambda r: (str(r[0]), str(r[1])))
     if not bad:
         return None
-    names = ", ".join(bad)[:200]
-    if executable:
-        return f"schema not written by agy {AGY_DB_SCHEMA_VERSION}, with executable SQL: {names}"
+    names = ", ".join(f"{kind} {name}" for kind, name, _table, _sql in bad)[:300]
     return (
-        f"schema drift: tables or indexes agy {AGY_DB_SCHEMA_VERSION} does not write: {names}; the installed agy is "
-        f"{version or 'unknown'}. If agy was updated, re-pin AGY_DB_SCHEMA with skills/delegate/scripts/agy_schema.py "
-        f"(or install agy {AGY_DB_SCHEMA_VERSION}); the run's work is left uncommitted in the worktree"
+        f"schema not in the allowlist for agy {AGY_DB_SCHEMA_VERSION} (installed: {version or 'unknown'}): {names}. "
+        "This may be an agy update (review the SQL, then re-pin AGY_DB_SCHEMA with skills/delegate/scripts/agy_schema.py) "
+        "or a hostile run: treat the run as untrusted until it is reviewed; its work is left uncommitted"
     )
 
 
 def _agy_check_db(path: str, allowed: frozenset = AGY_DB_SCHEMA, version: str | None = None) -> str | None:
     """Why the SQLite file at `path` (a private copy) is refused, or None; its WAL is checkpointed into it.
 
-    Besides `PRAGMA integrity_check`, every sqlite_schema row must be in `allowed` (AGY_DB_SCHEMA, plus the rows of
-    the host copy a resume started from): a trigger, view, virtual table, CHECK, DEFAULT or expression index a run
-    added would run inside unsandboxed host agy when the conversation is resumed. The schema is checked first:
-    integrity_check runs each virtual table's xIntegrity (SQLite 3.44+), FTS5 code over attacker-shaped data.
+    The first statement on the db reads sqlite_schema, and every row must be byte-equal to one in `allowed`
+    (AGY_DB_SCHEMA, plus the rows of the host copy a resume started from): a trigger, view, virtual table, CHECK,
+    DEFAULT or expression index a run added would run inside unsandboxed host agy when the conversation is resumed.
+    No pragma, integrity check, table read or checkpoint runs before that passes, so no virtual-table module (FTS5's
+    xConnect, xIntegrity) ever runs on a run's data; schema loading itself never connects a module.
     """
     try:
         con = _agy_connect(path)
         try:
-            rows = _agy_schema(con)
-            unknown = [row for row in rows if row not in allowed]
-            why = _agy_schema_refusal(rows, allowed, version, _agy_schema_hazards(con, unknown))
+            why = _agy_schema_refusal(_agy_schema(con), allowed, version)
             if why:
                 return why
             rows = con.execute("PRAGMA integrity_check").fetchall()
@@ -1494,9 +1455,10 @@ def agy_version_drift(version: str | None) -> str | None:
     return (
         f"agy {version or '(unknown version)'} is installed, but the conversation db schema that sandboxed runs "
         f"accept (AGY_DB_SCHEMA) was pinned from agy {AGY_DB_SCHEMA_VERSION}; a newer agy may migrate it, and every "
-        "copy-back would then be refused after the model round. Re-pin it: run any agy conversation once, then "
-        "`python3 skills/delegate/scripts/agy_schema.py` and paste its output into engines.py (AGY_DB_SCHEMA and "
-        f"AGY_DB_SCHEMA_VERSION); or install agy {AGY_DB_SCHEMA_VERSION}, or pass --no-sandbox"
+        "copy-back would then be refused after the model round. Re-pin it: run one agy conversation yourself, then "
+        "`python3 skills/delegate/scripts/agy_schema.py <its db>`, review the SQL of every added row, and paste the "
+        f"output into engines.py (AGY_DB_SCHEMA and AGY_DB_SCHEMA_VERSION); or install agy {AGY_DB_SCHEMA_VERSION}, "
+        "or pass --no-sandbox"
     )
 
 
@@ -1546,7 +1508,7 @@ def _agy_stage_conversation(box: AgyBox, conv: str) -> None:
         if _agy_host_keys(conv_fd, conv) != before:
             raise AgyStateError(f"conversation {conv} changed on the host while it was copied; try again")
         box.host[conv] = before
-        box.schemas[conv] = _agy_staged_schema(box.path, conv)
+        box.schemas[conv], box.host_extra = _agy_staged_schema(box.path, conv)
     except OSError as error:
         raise AgyStateError(f"could not stage conversation {conv}: {error}") from error
     finally:
@@ -1555,13 +1517,16 @@ def _agy_stage_conversation(box: AgyBox, conv: str) -> None:
                 os.close(fd)
 
 
-def _agy_staged_schema(box_path: str, conv: str) -> frozenset:
-    """The schema of the host copy just staged, read from a private copy so the box copy stays as agy will see it.
+def _agy_staged_schema(box_path: str, conv: str) -> tuple[frozenset, list[str]]:
+    """The schema of the host copy just staged and its rows outside AGY_DB_SCHEMA, read from a private copy.
 
-    A row that _agy_schema_refusal() would refuse anyway (trigger, view, virtual table) is never allowed by it."""
+    Read the same way as at copy-back (sqlite_schema first, nothing else). A host row outside the pinned set is
+    allowed for this resume only because it was already on the host (the user's own data), and is returned to be
+    reported; a trigger, view, virtual table or non-canonical row (_agy_schema_problems) refuses the resume.
+    """
     src = os.path.join(box_path, "conversations", conv + ".db")
     if not os.path.isfile(src):
-        return frozenset()
+        return frozenset(), []
     tmp = tempfile.mkdtemp(prefix="delegate-agy-schema-", dir=os.path.dirname(box_path))
     try:
         for suffix in ("", "-wal"):
@@ -1570,13 +1535,22 @@ def _agy_staged_schema(box_path: str, conv: str) -> frozenset:
         try:
             con = _agy_connect(os.path.join(tmp, conv + ".db"))
             try:
-                return _agy_schema(con)
+                full = list(con.execute("SELECT type, name, tbl_name, sql, rootpage FROM sqlite_schema"))
             finally:
                 con.close()
-        except (sqlite3.Error, AgyStateError):
-            return frozenset()
+        except sqlite3.Error as error:
+            raise AgyStateError(f"the host copy of agy conversation {conv} is not a valid SQLite database: {error}") from None
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    rows = frozenset(tuple(r[:4]) for r in full)
+    extra = [r for r in full if tuple(r[:4]) not in AGY_DB_SCHEMA]
+    bad = _agy_schema_problems(extra)
+    if bad:
+        raise AgyStateError(
+            f"the host copy of agy conversation {conv} has schema rows that run SQL or are not plain tables and "
+            f"indexes: {', '.join(bad)[:300]}; review that db before resuming it"
+        )
+    return rows, [f"{kind} {name}" for kind, name, *_ in extra]
 
 
 def _agy_chmod_dir(dir_fd: int, name: str) -> int | None:

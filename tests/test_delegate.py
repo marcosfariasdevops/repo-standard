@@ -65,6 +65,16 @@ def _private(path) -> str:
     return str(path)
 
 
+def _hack_schema(db, updates: list[str], params: tuple = ()) -> None:
+    """Rewrite sqlite_schema rows directly (writable_schema), as a hostile run can."""
+    con = sqlite3.connect(db, isolation_level=None)
+    con.execute("PRAGMA writable_schema=ON")
+    for update in updates:
+        con.execute(update, params if "?" in update else ())
+    con.execute("PRAGMA writable_schema=OFF")
+    con.close()
+
+
 def _legacy_journal(home, baseline: dict) -> str:
     """A run journal as delegate before #77 left it when a sandboxed run was killed: unlocked, in the runs dir."""
     runs = Path(engines.agy_delegate_dir(str(home), "runs"))
@@ -1226,64 +1236,114 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(os.listdir(outside), [])
 
     def test_agy_db_schema_must_be_agy_s_own(self) -> None:
+        # Every row not byte-equal to a pinned one is refused, however its SQL is spelled (probe5 forms included).
         plants = {
-            "trigger": "CREATE TRIGGER t AFTER INSERT ON steps BEGIN UPDATE steps SET step_payload = 'injected'; END;",
-            "view": "CREATE VIEW v AS SELECT * FROM steps;",
-            "virtual table": "CREATE VIRTUAL TABLE f USING fts5(x);",
-            "extra table": "CREATE TABLE notes (body TEXT DEFAULT 'x', n integer NOT NULL DEFAULT 0);",
-            "extra index": "CREATE INDEX ix ON steps (step_format);",
-            "DEFAULT expression": "CREATE TABLE notes (body TEXT DEFAULT (lower('x')));",
-            "CHECK constraint": "CREATE TABLE notes (body TEXT CHECK (length(body) > abs(-1)));",
-            "generated column": "CREATE TABLE notes (a integer, b integer AS (abs(a)));",
-            "expression index": "CREATE INDEX ix ON steps (abs(idx));",
-            "partial index": "CREATE INDEX ix ON steps (idx) WHERE abs(idx) > 0;",
+            "trigger": ("CREATE TRIGGER t AFTER INSERT ON steps BEGIN UPDATE steps SET step_payload = 'injected'; END;", None, "trigger t"),
+            "view": ("CREATE VIEW v AS SELECT * FROM steps;", None, "view v"),
+            "virtual table": ("CREATE VIRTUAL TABLE f USING fts5(x);", None, "table f"),
+            "extra table": ("CREATE TABLE notes (body TEXT DEFAULT 'x', n integer NOT NULL DEFAULT 0);", None, "table notes"),
+            "extra index": ("CREATE INDEX ix ON steps (step_format);", None, "index ix"),
+            "DEFAULT expression": ("CREATE TABLE notes (body TEXT DEFAULT (lower('x')));", None, "table notes"),
+            "CHECK in comments": ("CREATE TABLE evil(a INT /* ' */ CHECK (abs(a) >= 0) /* ' */);", None, "table evil"),
+            "partial index in comments": (
+                "CREATE TABLE pt(a INT); CREATE INDEX pi ON pt(a) /* ' */ WHERE abs(a) > 0 /* ' */;", None, "index pi"),
+            "generated AS/**/(": ("CREATE TABLE g(a INT, b INT AS/**/(abs(a)));", None, "table g"),
+            "generated in comments": (
+                "CREATE TABLE g2(a INT, b INT /* ' */ GENERATED ALWAYS AS (abs(a)) /* ' */);", None, "table g2"),
+            "expression index": ("CREATE INDEX ix ON steps (abs(idx));", None, "index ix"),
+            "trigger typed as table": (
+                "CREATE TABLE log(x); CREATE TRIGGER tt AFTER INSERT ON steps BEGIN INSERT INTO log VALUES('fired'); END;",
+                ["UPDATE sqlite_schema SET type='table' WHERE name='tt'"], "malformed database schema (tt)"),
+            "name mismatch": (
+                "CREATE TABLE d(a INT DEFAULT (abs(-7)));", ["UPDATE sqlite_schema SET name='zz', tbl_name='zz' WHERE name='d'"],
+                "malformed database schema (zz)"),
+            "steps altered": (None, None, "table steps"),
         }
-        names = {"trigger": "trigger t", "view": "view v", "virtual table": "table f", "extra table": "table notes",
-                 "extra index": "index ix", "DEFAULT expression": "table notes (DEFAULT expression)",
-                 "CHECK constraint": "table notes (CHECK constraint)", "generated column": "table notes (generated column)",
-                 "expression index": "index ix (expression index)", "partial index": "index ix (partial index)"}
-        for kind, sql in plants.items():
+        for number, (kind, (sql, hack, name)) in enumerate(plants.items()):
             with self.subTest(kind):
-                home, state = self._agy_home(f"schemahome-{kind.replace(' ', '-')}")
+                home, state = self._agy_home(f"schemahome-{number}")
                 box = self._box(home)
-                _write_conversation(Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"], extra_sql=sql)
+                db = Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db"
+                if sql is None:
+                    con = sqlite3.connect(db)
+                    con.executescript("CREATE TABLE steps (idx integer, step_payload blob CHECK (abs(1)), PRIMARY KEY (idx));")
+                    con.close()
+                else:
+                    _write_conversation(db, ["x"], extra_sql=sql)
+                if hack:
+                    _hack_schema(db, hack)
                 box.session = "11111111-1111-4111-8111-111111111111"
                 box.agy_version = "9.9.9"
                 [problem] = engines.agy_box_problems(box)
-                self.assertIn(names[kind], problem)
-                if kind not in ("extra table", "extra index"):
-                    self.assertIn("schema not written by agy 1.6.1, with executable SQL", problem)
-                    self.assertNotIn("drift", problem)
-                else:
-                    # Unknown tables and indexes alone read as drift from another agy, with the remedy.
-                    self.assertIn("schema drift", problem)
-                    self.assertIn("the installed agy is 9.9.9", problem)
+                self.assertIn(name, problem)
+                if "malformed" not in name:  # SQLite itself refuses those two before any row is read
+                    self.assertIn("schema not in the allowlist for agy 1.6.1 (installed: 9.9.9)", problem)
                     self.assertIn("agy_schema.py", problem)
+                    self.assertIn("untrusted until it is reviewed", problem)
+                self.assertNotIn("drift", problem)
                 self.assertEqual(engines.agy_copy_back(box).copied, [])
                 self.assertEqual(os.listdir(state / "conversations"), [])
-        # A changed CREATE TABLE text (a DEFAULT or CHECK added to agy's own table) is unknown too.
-        home, state = self._agy_home("schemahome-altered")
-        box = self._box(home)
-        db = Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db"
-        con = sqlite3.connect(db)
-        con.executescript("CREATE TABLE steps (idx integer, step_payload blob CHECK (abs(1)), PRIMARY KEY (idx));")
-        con.close()
-        box.session = "11111111-1111-4111-8111-111111111111"
-        self.assertIn("table steps", engines.agy_box_problems(box)[0])
+
+    def test_agy_disguised_virtual_table_never_reaches_its_module(self) -> None:
+        # SQLite loads CREATE/**/VIRTUAL, CREATE  VIRTUAL and CREATE\nVIRTUAL as working virtual tables. With
+        # v_config.version = 99, FTS5's xConnect would fail with its own message; the refusal must be ours, and no
+        # statement but the sqlite_schema read may run.
+        for spelling in ("CREATE/**/VIRTUAL TABLE v USING fts5(x)", "CREATE  VIRTUAL TABLE v USING fts5(x)",
+                         "CREATE\nVIRTUAL TABLE v USING fts5(x)"):
+            with self.subTest(spelling):
+                home, _state = self._agy_home(f"disguise-{len(spelling)}-{spelling[6].isspace() and spelling[6] != ' '}")
+                box = self._box(home)
+                db = Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db"
+                _write_conversation(db, ["x"], extra_sql="CREATE VIRTUAL TABLE v USING fts5(x); INSERT INTO v VALUES ('hi');")
+                _hack_schema(db, ["UPDATE sqlite_schema SET sql=? WHERE name='v'"], (spelling,))
+                con = sqlite3.connect(db)
+                con.execute("UPDATE v_config SET v=99 WHERE k='version'")
+                con.commit()
+                con.close()
+                plain = sqlite3.connect(db)
+                with self.assertRaises(sqlite3.Error):  # the module is live on a normal connection
+                    plain.execute("SELECT count(*) FROM v").fetchall()
+                plain.close()
+                traced: list[str] = []
+                connect = engines._agy_connect
+
+                def tracing(path):
+                    con = connect(path)
+                    con.set_trace_callback(traced.append)
+                    return con
+
+                box.session = "11111111-1111-4111-8111-111111111111"
+                with mock.patch.object(engines, "_agy_connect", tracing):
+                    [problem] = engines.agy_box_problems(box)
+                self.assertIn("schema not in the allowlist", problem)
+                self.assertIn("table v", problem)
+                self.assertNotIn("fts5", problem)
+                self.assertEqual(traced, ["SELECT type, name, tbl_name, sql FROM sqlite_schema"])
 
     def test_agy_resumed_db_may_keep_the_host_copy_schema_but_no_executable_rows(self) -> None:
         home, state = self._agy_home("schemaresume")
         # A host conversation from another agy version with one table this one does not write.
         _write_conversation(state / "conversations/11111111-1111-4111-8111-111111111111.db", ["first"], extra_sql="CREATE TABLE legacy (x blob);")
         box = self._box(home, session="11111111-1111-4111-8111-111111111111")
+        # The extra host row is reported, and allowed only because it was already on the host.
+        self.assertEqual(box.host_extra, ["table legacy"])
         _write_conversation(Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db", ["second"])
         self.assertEqual(engines.agy_box_problems(box), [])
-        # A host copy that already holds a trigger never makes a trigger acceptable.
-        home, state = self._agy_home("schemaresume-trigger")
-        trigger = "CREATE TRIGGER t AFTER INSERT ON steps BEGIN SELECT 1; END;"
-        _write_conversation(state / "conversations/11111111-1111-4111-8111-111111111111.db", ["first"], extra_sql=trigger)
-        box = self._box(home, session="11111111-1111-4111-8111-111111111111")
-        self.assertIn("trigger t", engines.agy_box_problems(box)[0])
+        # A host copy holding a trigger, a view or a virtual table (also disguised) refuses the resume itself.
+        for name, sql, hack in (
+            ("trigger", "CREATE TRIGGER t AFTER INSERT ON steps BEGIN SELECT 1; END;", None),
+            ("view", "CREATE VIEW v AS SELECT 1;", None),
+            ("vtab", "CREATE VIRTUAL TABLE v USING fts5(x);", "CREATE/**/VIRTUAL TABLE v USING fts5(x)"),
+        ):
+            with self.subTest(name):
+                home, state = self._agy_home(f"schemaresume-{name}")
+                _write_conversation(state / f"conversations/11111111-1111-4111-8111-111111111111.db", ["first"], extra_sql=sql)
+                if hack:
+                    _hack_schema(state / f"conversations/11111111-1111-4111-8111-111111111111.db", [f"UPDATE sqlite_schema SET sql={hack!r} WHERE name='v'"])
+                with self.assertRaises(engines.AgyStateError) as raised:
+                    self._box(home, session="11111111-1111-4111-8111-111111111111")
+                self.assertIn("review that db before resuming it", str(raised.exception))
+                self.assertEqual(list((self.tmp / f"run-schemaresume-{name}").glob("delegate-agy-box-*")), [])
 
     def test_agy_db_schema_is_checked_before_integrity_check_runs_virtual_table_code(self) -> None:
         home, _state = self._agy_home("fts5home")
@@ -1297,7 +1357,8 @@ class EnginesAdapterTest(unittest.TestCase):
         box.session = "11111111-1111-4111-8111-111111111111"
         [problem] = engines.agy_box_problems(box)
         # Refused on its schema rows: FTS5's integrity code never ran over the corrupted shadow table.
-        self.assertIn("with executable SQL: table f", problem)
+        self.assertIn("schema not in the allowlist for agy 1.6.1", problem)
+        self.assertIn("table f", problem)
         self.assertNotIn("fts5", problem)
 
     def test_agy_version_and_schema_helper(self) -> None:
@@ -1318,21 +1379,42 @@ class EnginesAdapterTest(unittest.TestCase):
         _write_conversation(db, ["x"])
         self.assertEqual(set(agy_schema.schema_rows(str(db))), set(engines.AGY_DB_SCHEMA))
         out = io.StringIO()
-        with mock.patch("sys.stdout", out):
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(agy_schema.main([str(db)]), 0)
         self.assertIn("AGY_DB_SCHEMA = frozenset(", out.getvalue())
+        # Not a plain table or index by SQLite's own columns: exit 1, nothing printed to pin.
+        vtab = "CREATE VIRTUAL TABLE v USING fts5(x); INSERT INTO v VALUES ('hi');"
         bad = {
-            "view": "CREATE VIEW v AS SELECT 1;",
-            "check": "CREATE TABLE n (a integer CHECK (abs(a) >= 0));",
-            "default": "CREATE TABLE n (a integer DEFAULT (abs(-1)));",
-            "expression": "CREATE INDEX ix ON steps (abs(idx));",
+            "view": ("CREATE VIEW v AS SELECT 1;", None),
+            "trigger": ("CREATE TRIGGER t AFTER INSERT ON steps BEGIN SELECT 1; END;", None),
+            "vtab": (vtab, None),
+            "vtab-comment": (vtab, "CREATE/**/VIRTUAL TABLE v USING fts5(x)"),
+            "vtab-spaces": (vtab, "CREATE  VIRTUAL TABLE v USING fts5(x)"),
+            "vtab-newline": (vtab, "CREATE\nVIRTUAL TABLE v USING fts5(x)"),
         }
-        for name, sql in bad.items():
-            _write_conversation(self.tmp / f"pin/{name}.db", ["x"], extra_sql=sql)
-            err = io.StringIO()
-            with mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()):
-                self.assertEqual(agy_schema.main([str(self.tmp / f"pin/{name}.db")]), 1, name)
+        for name, (sql, hack) in bad.items():
+            path = self.tmp / f"pin/{name}.db"
+            _write_conversation(path, ["x"], extra_sql=sql)
+            if hack:
+                _hack_schema(path, ["UPDATE sqlite_schema SET sql=? WHERE name='v'"], (hack,))
+                con = sqlite3.connect(path)
+                con.execute("UPDATE v_config SET v=99 WHERE k='version'")
+                con.commit()
+                con.close()
+            err, out = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stderr", err), mock.patch("sys.stdout", out):
+                self.assertEqual(agy_schema.main([str(path)]), 1, name)
             self.assertIn("do not pin it", err.getvalue())
+            self.assertNotIn("invalid fts5", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+        # A plain table may hide SQL SQLite runs: printed with its diff, and a human must review it.
+        _write_conversation(self.tmp / "pin/check.db", ["x"], extra_sql="CREATE TABLE n (a integer /* ' */ CHECK (abs(a) >= 0));")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(agy_schema.main([str(self.tmp / "pin/check.db")]), 0)
+        row = ("table", "n", "n", "CREATE TABLE n (a integer /* ' */ CHECK (abs(a) >= 0))")
+        self.assertIn(f"+ {row!r}", err.getvalue())
+        self.assertIn("a human must review the SQL", err.getvalue())
         # The path is required, never guessed; a symlink or a non-regular file is refused.
         (self.tmp / "pin/link.db").symlink_to(self.tmp / "pin/conv.db")
         for argv in ([], [str(self.tmp / "pin/link.db")], [str(self.tmp / "pin")]):
@@ -1358,6 +1440,7 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual((cmd[0], cmd[-2:]), ("/usr/bin/bwrap", [str(fake), "--version"]))
         self.assertIn("--unshare-net", cmd)
         self.assertIn("--ro-bind", cmd)
+        self.assertNotIn("--bind", cmd)
 
     def test_agy_runtime_dir_must_be_private_and_apart_from_the_scope(self) -> None:
         home, _state = self._agy_home("runtimemodehome")

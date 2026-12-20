@@ -6,10 +6,14 @@ Usage: python3 skills/delegate/scripts/agy_schema.py <conversation.db>
 Pass a db the installed agy wrote in an unsandboxed or interactive session you started yourself: the path is
 required, so no newest-file guess (which a run could forge with utime) picks one. The db and its WAL are opened
 with O_NOFOLLOW, must be regular files, and are copied to a private temp dir; only the copy is opened, with the
-same defensive connection and checker delegate uses at copy-back. A db with any row SQLite would run (trigger,
-view, virtual table, CHECK, generated column, DEFAULT expression, expression or partial index) is refused (exit 1).
-Otherwise the rows are printed as an AGY_DB_SCHEMA literal, the diff against the pinned set goes to stderr, and
-AGY_DB_SCHEMA_VERSION is set by hand to `agy --version`.
+same defensive connection delegate uses, and only sqlite_schema is read: no pragma, no table, no module.
+
+It prints the raw rows as an AGY_DB_SCHEMA literal and, on stderr, the rows added (+) and removed (-) against the
+pinned set. It exits 1 when any row is not a plain table or index by SQLite's own columns (a trigger, a view, a
+virtual table, or SQL that does not start with SQLite's canonical CREATE TABLE / CREATE INDEX). It cannot tell
+whether a plain CREATE TABLE or CREATE INDEX holds SQL SQLite runs (CHECK, DEFAULT expression, generated column,
+expression or partial index): a human must read every added row before pinning it, then set
+AGY_DB_SCHEMA_VERSION by hand to `agy --version`.
 """
 from __future__ import annotations
 
@@ -40,8 +44,8 @@ def _copy_regular(path: str, dest: str, missing_ok: bool = False) -> bool:
     return True
 
 
-def read_schema(db: str) -> tuple[list[tuple], dict]:
-    """The sqlite_schema rows of `db` and the ones holding SQL SQLite would run, read from a private copy."""
+def read_rows(db: str) -> list[tuple]:
+    """The (type, name, tbl_name, sql, rootpage) rows of `db`'s sqlite_schema, read from a private copy."""
     tmp = tempfile.mkdtemp(prefix="agy-schema-")
     try:
         copy = os.path.join(tmp, "conversation.db")
@@ -49,8 +53,7 @@ def read_schema(db: str) -> tuple[list[tuple], dict]:
         _copy_regular(db + "-wal", copy + "-wal", missing_ok=True)
         con = engines._agy_connect(copy)
         try:
-            rows = sorted(engines._agy_schema(con))
-            return rows, engines._agy_schema_hazards(con, rows)
+            return sorted(tuple(r) for r in con.execute("SELECT type, name, tbl_name, sql, rootpage FROM sqlite_schema"))
         finally:
             con.close()
     finally:
@@ -58,7 +61,7 @@ def read_schema(db: str) -> tuple[list[tuple], dict]:
 
 
 def schema_rows(db: str) -> list[tuple]:
-    return read_schema(db)[0]
+    return [row[:4] for row in read_rows(db)]
 
 
 def main(argv: list[str]) -> int:
@@ -67,17 +70,22 @@ def main(argv: list[str]) -> int:
         return 2
     db = argv[0]
     try:
-        rows, hazards = read_schema(db)
+        full = read_rows(db)
     except (OSError, engines.AgyStateError, engines.sqlite3.Error) as error:
         print(f"agy_schema: cannot read {db}: {error}", file=sys.stderr)
         return 1
-    if hazards:
-        names = ", ".join(f"{kind} {name} ({why})" for (kind, name), why in sorted(hazards.items()))
-        print(f"agy_schema: {db} holds SQL SQLite would run, do not pin it: {names}", file=sys.stderr)
-        return 1
+    rows = [row[:4] for row in full]
     for sign, diff in (("+", set(rows) - engines.AGY_DB_SCHEMA), ("-", engines.AGY_DB_SCHEMA - set(rows))):
-        for row in sorted(diff, key=lambda r: (r[0], r[1])):
+        for row in sorted(diff, key=lambda r: (str(r[0]), str(r[1]))):
             print(f"{sign} {row!r}", file=sys.stderr)
+    bad = engines._agy_schema_problems(full)
+    if bad:
+        print(
+            f"agy_schema: {db} has rows that are not plain tables or indexes (trigger, view, virtual table or "
+            f"non-canonical SQL), do not pin it: {', '.join(bad)}",
+            file=sys.stderr,
+        )
+        return 1
     print(f"# from {db}")
     print("AGY_DB_SCHEMA = frozenset(")
     print("    {")
@@ -85,6 +93,11 @@ def main(argv: list[str]) -> int:
         print(f"        {row!r},")
     print("    }")
     print(")")
+    print(
+        "agy_schema: a human must review the SQL of every + row above before pinning it: a CHECK, a DEFAULT "
+        "expression, a generated column, or an expression or partial index runs SQL inside host agy",
+        file=sys.stderr,
+    )
     return 0
 
 
