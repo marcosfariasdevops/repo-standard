@@ -43,6 +43,7 @@ Reply with one JSON object and nothing else, with these keys:
 - "check": the command that would prove the change done, or null.
 """
 BILLING = {"free", "flat", "metered"}
+BWRAP_ENGINES = {"opencode", "agy"}
 TIER_NAMES = engines.ORDER + ["explore", "review"]
 MAX_REVIEWS = 2
 REVIEW_DIFF_LIMIT = 60000
@@ -440,7 +441,12 @@ TIMEOUT_PROMPT = (
     "completes it, without starting anything new, then report as before."
 )
 FAILURE_KINDS = [
-    ("session", re.compile(r"session.{0,40}(not found|invalid|no such|does not exist|unknown)", re.IGNORECASE)),
+    (
+        "session",
+        re.compile(r"(session|conversation).{0,40}(not found|invalid|no such|does not exist|unknown)", re.IGNORECASE),
+    ),
+    # why: a sign-in failure never heals by retrying; agy reports it as "authentication failed or timed out"
+    ("auth", re.compile(r"authentication (required|failed)|not signed in", re.IGNORECASE)),
     ("limit", re.compile(r"free.?limit|usage limit|quota|insufficient|billing|credit", re.IGNORECASE)),
     (
         "transient",
@@ -717,6 +723,49 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, m
 
         return build, build_review, engines.parse_codex_events
 
+    if a.engine == "agy":
+        agy = os.environ.get("AGY_BIN") or shutil.which("agy")
+        bwrap = shutil.which("bwrap")
+        if not a.dry_run and not agy:
+            print(f"{NAME}: agy not found on PATH; install the Antigravity CLI and log in, or set AGY_BIN", file=sys.stderr)
+            return 3
+        if not a.dry_run and not bwrap and not a.no_sandbox:
+            print(
+                f"{NAME}: bwrap (bubblewrap) not found; it holds an agy run to its scope. "
+                "Install it, or pass --no-sandbox to rely on the post-run guard only",
+                file=sys.stderr,
+            )
+            return 3
+
+        def build(model_spec, message, thread=None):
+            return engines.agy_command(
+                agy or "agy",
+                model_spec,
+                message,
+                cwd,
+                write=write,
+                plan=plan,
+                check=check,
+                sandbox=not a.no_sandbox,
+                bwrap=bwrap or "bwrap",
+                session=thread,
+                mask_file=mask_file,
+            )
+
+        def build_review(model_spec, message):
+            return engines.agy_command(
+                agy or "agy",
+                model_spec,
+                message,
+                cwd,
+                write=False,
+                sandbox=not a.no_sandbox,
+                bwrap=bwrap or "bwrap",
+                mask_file=mask_file,
+            )
+
+        return build, build_review, engines.parse_agy_events
+
     claude = os.environ.get("CLAUDE_BIN") or shutil.which("claude")
     if not a.dry_run and not claude:
         print(f"{NAME}: claude not found on PATH; install Claude Code and log in, or set CLAUDE_BIN", file=sys.stderr)
@@ -757,8 +806,14 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, m
     return build, build_review, engines.parse_claude_events
 
 
+def parse_round(engine: str, parse, out: str, err: str) -> dict:
+    """Parse one engine round; agy also reads stderr, where it reports tools it soft-denied with exit 0."""
+    return parse(out, err) if engine == "agy" else parse(out)
+
+
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
-    mask_file = engines.make_mask_file() if a.engine == "opencode" and not a.no_sandbox else None
+    bwrapped = a.engine in BWRAP_ENGINES and not a.no_sandbox
+    mask_file = engines.make_mask_file() if bwrapped else None
     try:
         return _execute(
             a,
@@ -814,15 +869,23 @@ def _execute(
     if a.dry_run:
         print(" ".join(cmd[:-1] + ["<handoff>"]))
         return 0
-    sandboxed = not a.no_sandbox if a.engine == "opencode" else True
+    sandboxed = not a.no_sandbox if a.engine in BWRAP_ENGINES else True
     engine_env = child_env(allow_gh=allow_gh, sandboxed=sandboxed)
     if a.engine == "opencode" and unit_scope is not None:
         engine_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         engine_env["OPENCODE_CONFIG_CONTENT"] = '{"mcp":{}}'
+    if a.engine == "agy":
+        engine_env.update(engines.AGY_ENV)
+        if sandboxed:
+            engine_env.update(engines.AGY_SANDBOX_ENV)
     secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
     if ledger_root is None or a.no_ledger:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
-        print(redact(parse(proc.stdout)["text"], secrets))
+        result = parse_round(a.engine, parse, proc.stdout, proc.stderr)
+        print(redact(result["text"], secrets))
+        if result.get("failed") and not proc.returncode:
+            print(f"{NAME}: {redact(result['error'] or 'engine failed', secrets)}", file=sys.stderr)
+            return 1
         return proc.returncode
 
     entry = ledger.new_entry(
@@ -882,7 +945,9 @@ def _execute(
             a.timeout or None,
             env=engine_env,
         )
-        r = parse(rout)
+        r = parse_round(a.engine, parse, rout, rerr)
+        if r.pop("failed", False) and not rcode:
+            rcode = 1
         r["text"] = redact(r["text"], secrets)
         rerr = redact(rerr, secrets)
         data = parse_report(r["text"])
@@ -909,7 +974,10 @@ def _execute(
         code, out, err, timed_out = run_engine(cmd, cwd, a.timeout or None, env=engine_env)
         events.append(redact(out, secrets))
         stderr += redact(err, secrets)
-        result = parse(out)
+        result = parse_round(a.engine, parse, out, err)
+        # why: agy exits 0 on a soft-denied tool; its parser marks such a round failed
+        if result.pop("failed", False) and not code:
+            code = 1
         round_text = result.pop("text")
         if round_text:
             text = redact(round_text, secrets)
@@ -1467,12 +1535,14 @@ def main(argv=None, unit_id: str | None = None) -> int:
         metavar="ID",
         help="continue the engine session of a ledger entry (e.g. implement after --explore)",
     )
-    p.add_argument("--engine", choices=engines.ENGINES, help="who implements: opencode (default), codex, or claude")
+    p.add_argument(
+        "--engine", choices=engines.ENGINES, help="who implements: opencode (default), codex, claude, or agy"
+    )
     p.add_argument("--allow-paid", action="store_true", help="allow metered (per-token) or non-free OpenCode models")
     p.add_argument(
         "--no-sandbox",
         action="store_true",
-        help="opencode: skip bubblewrap; the scope is then only checked after the run",
+        help="opencode, agy: skip bubblewrap; the scope is then only checked after the run",
     )
     p.add_argument(
         "--allow-domain",

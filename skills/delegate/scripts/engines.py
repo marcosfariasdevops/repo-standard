@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Engine adapters for delegate.py: opencode, codex and claude.
+"""Engine adapters for delegate.py: opencode, codex, claude and agy (Antigravity CLI).
 
 Each adapter knows how to build a sandboxed CLI invocation, continue an engine session,
 and parse JSON event output into a normalized summary dict.
@@ -9,6 +9,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scope as scoping  # noqa: E402
 
-ENGINES = ["opencode", "codex", "claude"]
+ENGINES = ["opencode", "codex", "claude", "agy"]
 DEFAULT_ENGINE = "opencode"
 ORDER = ["easy", "medium", "hard"]
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
@@ -41,6 +42,12 @@ ENGINE_TIERS = {
         "medium": {"model": "claude-opus-5-5", "effort": "medium"},
         "hard": {"model": "claude-opus-5-5", "effort": "xhigh"},
     },
+    # why: agy model IDs carry the effort as a suffix (`agy models`), so the built-in tiers need no effort
+    "agy": {
+        "easy": {"model": "gemini-4-hydrogen-low", "effort": None},
+        "medium": {"model": "gemini-4-carbon-medium", "effort": None},
+        "hard": {"model": "gemini-4-neon-high", "effort": None},
+    },
 }
 
 PROFILE = "delegate"
@@ -48,6 +55,8 @@ CODEX_CHECK_SERVER = "delegate_check"
 CLAUDE_CHECK_SERVER = "delegate-check"
 CLAUDE_CHECK_TOOL = f"mcp__{CLAUDE_CHECK_SERVER}__run_check"
 FREE_EXTRA = {"opencode/big-pickle"}
+OPENCODE_STATE_DIRS = (".local/share/opencode", ".local/state/opencode", ".cache/opencode", ".config/opencode")
+AGY_STATE_DIRS = (".gemini/antigravity-cli",)
 
 
 def is_free(model: str) -> bool:
@@ -185,8 +194,12 @@ def sandbox_prefix(
     mask_file: str | None = None,
     xdg_runtime_dir: str | None = None,
     docker_sockets: tuple[str, ...] | list[str] | None = None,
+    state_dirs: tuple[str, ...] | list[str] = OPENCODE_STATE_DIRS,
 ) -> list[str]:
-    """Bubblewrap argv holding OpenCode to its scope while isolating $HOME and keeping .git read-only."""
+    """Bubblewrap argv holding an engine to its scope while isolating $HOME and keeping .git read-only.
+
+    state_dirs are the engine's own auth and state directories under $HOME, bound writable when present.
+    """
     home = os.path.abspath(home or os.path.expanduser("~"))
     cmd = [
         bwrap,
@@ -245,7 +258,7 @@ def sandbox_prefix(
         cwd_under_home = _is_under(cwd, home) or _is_under(cwd, home, resolve=False)
         if cwd_under_home and not (write and plan is None):
             cmd += ["--ro-bind", cwd, cwd]
-    for rel in (".local/share/opencode", ".local/state/opencode", ".cache/opencode", ".config/opencode"):
+    for rel in state_dirs:
         path = os.path.join(home, rel)
         if os.path.isdir(path):
             cmd += ["--bind", path, path]
@@ -609,4 +622,216 @@ def parse_claude_events(stdout: str) -> dict:
         "text": result_text,
         "error": (result_text or "claude returned error") if is_error else None,
         "retry_after": None,
+    }
+
+
+# --- Antigravity CLI (agy) adapter ---
+
+AGY_EFFORT_SUFFIX = re.compile(r"-(none|low|medium|high|xhigh|max)$")
+AGY_DENIAL = re.compile(r"headless mode cannot prompt for|auto-denied", re.IGNORECASE)
+AGY_AUTH = re.compile(r"authentication (required|failed)|not signed in|sign in to", re.IGNORECASE)
+AGY_LOGIN_HINT = (
+    "the sandboxed run reads a file token from ~/.gemini/antigravity-cli, not the desktop keyring: "
+    "run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` once"
+)
+# why: environment for every agy run; the sandboxed run cannot reach the keyring over D-Bus
+AGY_ENV = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
+AGY_SANDBOX_ENV = {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
+
+
+def agy_model(spec: dict) -> tuple[str, str | None]:
+    """(model, --effort value) for agy: an effort replaces the model's effort suffix, or else goes to --effort."""
+    model, effort = spec["model"], spec.get("effort")
+    if not effort:
+        return model, None
+    if AGY_EFFORT_SUFFIX.search(model):
+        return AGY_EFFORT_SUFFIX.sub(f"-{effort}", model), None
+    return model, effort
+
+
+def agy_rules(check: str | None) -> str:
+    """Note appended to every agy prompt: headless agy soft-denies any command it has no allow rule for."""
+    allowed = f"the check `{check}`" if check else "none"
+    return (
+        "\n\n---\nThis is a headless run: every shell command except the ones allowed here is denied, and a denied "
+        f"command fails the run. Allowed commands: {allowed}. Read, search and edit files with your file tools.\n"
+    )
+
+
+def _agy_paths(path: str) -> list[str]:
+    """The path as given and its resolved form, so rules match whichever one agy sees."""
+    out = [os.path.abspath(path)]
+    real = os.path.realpath(path)
+    if real not in out:
+        out.append(real)
+    return out
+
+
+def agy_settings(
+    cwd: str,
+    plan: dict | None = None,
+    write: bool = True,
+    check: str | None = None,
+    git_dirs: tuple[str, ...] | list[str] | None = None,
+) -> dict:
+    """Session-only `--settings` for agy: writes only to the unit's paths plus the check, no MCP, no web, no commit.
+
+    Workspace edits are auto-approved in accept-edits mode whatever the rules say, so bubblewrap (and the
+    post-run scope guard) hold writes to the unit; these rules add what bubblewrap cannot express.
+    """
+    allow: list[str] = []
+    deny = [
+        "mcp(*)",
+        "read_url(*)",
+        "execute_url(*)",
+        "download_url(*)",
+        "command(git commit)",
+        "command(git push)",
+    ]
+    for gpath in resolve_git_dirs(cwd, git_dirs):
+        deny += [f"write_file({p})" for p in _agy_paths(gpath)]
+    if not write:
+        deny.append("write_file(*)")
+    if plan is not None:
+        if write:
+            for rel in plan["write"] + plan["outputs"]:
+                allow += [f"write_file({p})" for p in _agy_paths(os.path.join(cwd, rel))]
+        for rel in plan.get("deny_write", []):
+            deny += [f"write_file({p})" for p in _agy_paths(os.path.join(cwd, rel))]
+        # why: a denied read also denies the write of the same path
+        for rel in plan["deny_read"]:
+            deny += [f"read_file({p})" for p in _agy_paths(os.path.join(cwd, rel))]
+    if check:
+        allow.append(f"command({check})")
+    permissions: dict = {"deny": deny}
+    if allow:
+        permissions["allow"] = allow
+    return {
+        "agentMode": "accept-edits",
+        "toolPermission": "request-review",
+        # why: agy's terminal sandbox has no effect nested in bubblewrap (tested with agy 1.6.1)
+        "enableTerminalSandbox": False,
+        "allowNonWorkspaceAccess": False,
+        "artifactReviewPolicy": "always-proceed",
+        "disableSlashCommands": True,
+        "useG1Credits": False,
+        "trustedWorkspaces": [],
+        "permissions": permissions,
+    }
+
+
+def agy_command(
+    agy: str,
+    spec: dict,
+    prompt: str,
+    cwd: str,
+    write: bool = True,
+    plan: dict | None = None,
+    check: str | None = None,
+    sandbox: bool = True,
+    bwrap: str = "bwrap",
+    session: str | None = None,
+    git_dirs: tuple[str, ...] | list[str] | None = None,
+    home: str | None = None,
+    mask_file: str | None = None,
+) -> list[str]:
+    """`agy -p` argv in print mode with JSON output, wrapped in bubblewrap unless --no-sandbox."""
+    model, effort = agy_model(spec)
+    settings = agy_settings(cwd, plan=plan, write=write, check=check, git_dirs=git_dirs)
+    cmd = [
+        agy,
+        "--output-format",
+        "json",
+        "--mode",
+        "accept-edits",
+        "--no-server",
+        "--disable-slash-commands",
+        "--model",
+        model,
+    ]
+    cmd += ["--effort", effort] if effort else []
+    cmd += ["--settings", json.dumps(settings, separators=(",", ":"))]
+    cmd += ["--conversation", session] if session else []
+    cmd += ["-p", prompt + agy_rules(check)]
+    if not sandbox:
+        return cmd
+    prefix = sandbox_prefix(
+        cwd,
+        plan,
+        write,
+        home=home,
+        bwrap=bwrap,
+        git_dirs=git_dirs,
+        binary=agy,
+        mask_file=mask_file,
+        state_dirs=AGY_STATE_DIRS,
+    )
+    return prefix + cmd
+
+
+def _agy_envelope(stdout: str) -> dict | None:
+    """The JSON envelope of `agy -p --output-format json` (or a stream-json `result` event)."""
+    text = stdout.strip()
+    for candidate in [text] + text.splitlines()[::-1]:
+        try:
+            e = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("event") == "result":
+            e = e.get("result")
+        if isinstance(e, dict) and "status" in e:
+            return e
+    return None
+
+
+def _agy_denied(actions) -> str:
+    names = []
+    for a in actions if isinstance(actions, list) else []:
+        if isinstance(a, dict):
+            name = a.get("action") or a.get("tool_name") or a.get("display_name") or "tool"
+            label = a.get("display_name")
+            names.append(f"{name} ({label})" if label and label != name else str(name))
+        else:
+            names.append(str(a))
+    return ", ".join(names) or "a tool"
+
+
+def parse_agy_events(stdout: str, stderr: str = "") -> dict:
+    """Usage, conversation id and response from `agy -p --output-format json`.
+
+    agy exits 0 when it soft-denies a tool in headless mode, so `failed` reports a run that must not pass:
+    a status other than SUCCESS, `denied_actions`, a denial notice on stderr, or no envelope at all.
+    """
+    env = _agy_envelope(stdout)
+    notices = [line.strip() for line in (stderr or "").splitlines() if AGY_DENIAL.search(line)]
+    error = None
+    if env is None:
+        last = ((stderr or "").strip().splitlines() or [""])[-1]
+        error = "agy printed no JSON envelope" + (f": {last}" if last else "")
+        env = {}
+    elif env.get("status") != "SUCCESS":
+        error = env.get("error") or f"agy ended with status {env.get('status')}"
+    elif env.get("denied_actions"):
+        error = (
+            f"agy soft-denied {_agy_denied(env['denied_actions'])} in headless mode and exited 0; "
+            "the unit's settings do not allow it"
+        )
+    elif notices:
+        error = f"agy soft-denied a tool in headless mode and exited 0: {notices[-1]}"
+    if error and AGY_AUTH.search(f"{error}\n{stderr or ''}"):
+        error = f"{error}; {AGY_LOGIN_HINT}"
+    usage = env.get("usage") or {}
+    return {
+        # why: agy counts cache reads inside input_tokens and thinking inside output_tokens (total = input + output)
+        "input_tokens": usage.get("input_tokens", 0),
+        "cached_tokens": usage.get("cache_read_tokens", 0),
+        "output_tokens": usage.get("output_tokens", 0),
+        "cost_usd": None,
+        "turns": env.get("num_turns"),
+        "tool_calls": None,
+        "session_id": env.get("conversation_id") or None,
+        "text": env.get("response") or "",
+        "error": error,
+        "retry_after": None,
+        "failed": error is not None,
     }
