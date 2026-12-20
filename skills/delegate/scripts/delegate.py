@@ -770,7 +770,9 @@ def engine_builders(
             return 3
 
         if not a.dry_run and not a.no_sandbox:
-            version = engines.agy_version(agy)
+            version = engines.agy_version(
+                agy, env=child_env(warn=lambda _text: None), bwrap=bwrap, cwd=cwd, mask_file=mask_file
+            )
             drift = engines.agy_version_drift(version)
             if drift:
                 print(f"{NAME}: {drift}", file=sys.stderr)
@@ -1008,16 +1010,24 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
                         file=sys.stderr,
                     )
         finally:
-            if stage is not None:
-                shutil.rmtree(stage, ignore_errors=True)
-            engines.agy_box_remove(box.path if box is not None else None)
-            if mask_file is not None:
-                try:
-                    os.unlink(mask_file)
-                except FileNotFoundError:
-                    pass
-            if installed:
-                guard.restore()
+            try:
+                if stage is not None:
+                    shutil.rmtree(stage, ignore_errors=True)
+                if box is not None and not engines.agy_box_remove(box.path):
+                    print(
+                        f"{NAME}: could not remove the agy box {box.path}; it stays private in $XDG_RUNTIME_DIR, where "
+                        "nothing loads it, until logout or reboot (chmod -R u+rwx it, then remove it)",
+                        file=sys.stderr,
+                    )
+            finally:
+                # why: the mask file and the signal handlers must be restored whatever the removals did
+                if mask_file is not None:
+                    try:
+                        os.unlink(mask_file)
+                    except FileNotFoundError:
+                        pass
+                if installed:
+                    guard.restore()
     return 4 if refused and code == 0 else code
 
 

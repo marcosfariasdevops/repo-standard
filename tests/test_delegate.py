@@ -1230,11 +1230,18 @@ class EnginesAdapterTest(unittest.TestCase):
             "trigger": "CREATE TRIGGER t AFTER INSERT ON steps BEGIN UPDATE steps SET step_payload = 'injected'; END;",
             "view": "CREATE VIEW v AS SELECT * FROM steps;",
             "virtual table": "CREATE VIRTUAL TABLE f USING fts5(x);",
-            "extra table": "CREATE TABLE notes (body TEXT DEFAULT (lower('x')));",
+            "extra table": "CREATE TABLE notes (body TEXT DEFAULT 'x', n integer NOT NULL DEFAULT 0);",
+            "extra index": "CREATE INDEX ix ON steps (step_format);",
+            "DEFAULT expression": "CREATE TABLE notes (body TEXT DEFAULT (lower('x')));",
+            "CHECK constraint": "CREATE TABLE notes (body TEXT CHECK (length(body) > abs(-1)));",
+            "generated column": "CREATE TABLE notes (a integer, b integer AS (abs(a)));",
             "expression index": "CREATE INDEX ix ON steps (abs(idx));",
+            "partial index": "CREATE INDEX ix ON steps (idx) WHERE abs(idx) > 0;",
         }
         names = {"trigger": "trigger t", "view": "view v", "virtual table": "table f", "extra table": "table notes",
-                 "expression index": "index ix"}
+                 "extra index": "index ix", "DEFAULT expression": "table notes (DEFAULT expression)",
+                 "CHECK constraint": "table notes (CHECK constraint)", "generated column": "table notes (generated column)",
+                 "expression index": "index ix (expression index)", "partial index": "index ix (partial index)"}
         for kind, sql in plants.items():
             with self.subTest(kind):
                 home, state = self._agy_home(f"schemahome-{kind.replace(' ', '-')}")
@@ -1244,7 +1251,7 @@ class EnginesAdapterTest(unittest.TestCase):
                 box.agy_version = "9.9.9"
                 [problem] = engines.agy_box_problems(box)
                 self.assertIn(names[kind], problem)
-                if kind in ("trigger", "view", "virtual table"):
+                if kind not in ("extra table", "extra index"):
                     self.assertIn("schema not written by agy 1.6.1, with executable SQL", problem)
                     self.assertNotIn("drift", problem)
                 else:
@@ -1314,9 +1321,43 @@ class EnginesAdapterTest(unittest.TestCase):
         with mock.patch("sys.stdout", out):
             self.assertEqual(agy_schema.main([str(db)]), 0)
         self.assertIn("AGY_DB_SCHEMA = frozenset(", out.getvalue())
-        _write_conversation(self.tmp / "pin/bad.db", ["x"], extra_sql="CREATE VIEW v AS SELECT 1;")
-        with mock.patch("sys.stderr", io.StringIO()):
-            self.assertEqual(agy_schema.main([str(self.tmp / "pin/bad.db")]), 1)
+        bad = {
+            "view": "CREATE VIEW v AS SELECT 1;",
+            "check": "CREATE TABLE n (a integer CHECK (abs(a) >= 0));",
+            "default": "CREATE TABLE n (a integer DEFAULT (abs(-1)));",
+            "expression": "CREATE INDEX ix ON steps (abs(idx));",
+        }
+        for name, sql in bad.items():
+            _write_conversation(self.tmp / f"pin/{name}.db", ["x"], extra_sql=sql)
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(agy_schema.main([str(self.tmp / f"pin/{name}.db")]), 1, name)
+            self.assertIn("do not pin it", err.getvalue())
+        # The path is required, never guessed; a symlink or a non-regular file is refused.
+        (self.tmp / "pin/link.db").symlink_to(self.tmp / "pin/conv.db")
+        for argv in ([], [str(self.tmp / "pin/link.db")], [str(self.tmp / "pin")]):
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertNotEqual(agy_schema.main(argv), 0, argv)
+            self.assertEqual(out.getvalue(), "")
+            self.assertNotIn("Traceback", err.getvalue())
+        # Under bwrap the probe runs in the run's sandbox prefix, without network.
+        seen = []
+
+        real_run = subprocess.run
+
+        def fake_run(cmd, **kwargs):
+            if cmd[-1:] != ["--version"]:
+                return real_run(cmd, **kwargs)  # git, from the prefix's .git lookup
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "1.6.1\n", "")
+
+        with mock.patch.object(engines.subprocess, "run", fake_run):
+            self.assertEqual(engines.agy_version(str(fake), bwrap="/usr/bin/bwrap", cwd=str(self.repo), home=str(self.tmp)), "1.6.1")
+        [cmd] = seen
+        self.assertEqual((cmd[0], cmd[-2:]), ("/usr/bin/bwrap", [str(fake), "--version"]))
+        self.assertIn("--unshare-net", cmd)
+        self.assertIn("--ro-bind", cmd)
 
     def test_agy_runtime_dir_must_be_private_and_apart_from_the_scope(self) -> None:
         home, _state = self._agy_home("runtimemodehome")
@@ -1444,6 +1485,29 @@ class EnginesAdapterTest(unittest.TestCase):
         )
         proc = subprocess.run([sys.executable, "-c", code, box.path], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.lexists(box.path))
+
+    def test_agy_box_removal_handles_a_chain_deeper_than_the_fd_limit(self) -> None:
+        home, _state = self._agy_home("fdlimithome")
+        box = self._box(home)
+        code = (
+            "import os, resource, sys\n"
+            f"sys.path.insert(0, {str(DELEGATE_SCRIPTS)!r})\n"
+            "import engines\n"
+            "fd = os.open(sys.argv[1] + '/brain', os.O_RDONLY)\n"
+            "for i in range(200):\n"
+            "    os.mkdir('d', dir_fd=fd)\n"
+            "    child = os.open('d', os.O_RDONLY, dir_fd=fd)\n"
+            "    if i % 20 == 3:\n"
+            "        os.chmod(f'/proc/self/fd/{fd}', 0o000 if i % 40 == 3 else 0o555)\n"
+            "    os.close(fd)\n"
+            "    fd = child\n"
+            "os.close(fd)\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))\n"
+            "print(engines.agy_box_remove(sys.argv[1]))\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code, box.path], capture_output=True, text=True)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "True\n", ""))
         self.assertFalse(os.path.lexists(box.path))
 
     def test_agy_box_removal_has_no_depth_limit_and_follows_no_symlink(self) -> None:
@@ -3017,6 +3081,35 @@ class DelegateFlowTest(unittest.TestCase):
                     self.assertIn("; nothing was replaced", err)
                 self.assertNotIn("failed validation", err)
                 self.assertEqual(os.listdir(state / "conversations"), [])
+
+    def test_agy_box_left_behind_warns_and_cleanup_still_runs(self) -> None:
+        prompt = self.tmp / "agy-leftbox.md"
+        prompt.write_text("Review only.\n")
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        home, _state = self._planting_home("leftbox")
+        masks, handlers = [], []
+        make_mask = engines.make_mask_file
+
+        def tracked_mask():
+            masks.append(make_mask())
+            return masks[-1]
+
+        before = signal.getsignal(signal.SIGTERM)
+        with (
+            mock.patch.object(engines, "agy_box_remove", return_value=False),
+            mock.patch.object(engines, "make_mask_file", tracked_mask),
+        ):
+            code, err, captured = self._agy_main(argv, {"HOME": str(home)})
+        handlers.append(signal.getsignal(signal.SIGTERM))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("could not remove the agy box", err)
+        self.assertNotIn("Traceback", err)
+        self.assertTrue(masks)
+        self.assertFalse(any(os.path.exists(m) for m in masks))
+        self.assertEqual(handlers, [before])
+        for leftover in (self.tmp / "xdg-run").glob("delegate-agy-box-*"):
+            self.assertTrue(engines.agy_box_remove(str(leftover)))
 
     def _planting_home(self, name: str) -> tuple[Path, Path]:
         home = self.tmp / name

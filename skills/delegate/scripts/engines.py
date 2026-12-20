@@ -1277,16 +1277,66 @@ def _agy_schema(con: sqlite3.Connection) -> frozenset:
     return frozenset(tuple(row) for row in con.execute("SELECT type, name, tbl_name, sql FROM sqlite_schema"))
 
 
-def _agy_schema_refusal(rows: frozenset, allowed: frozenset, version: str | None = None) -> str | None:
-    """Why a db's schema is refused: any trigger, view or virtual table, or any row not in `allowed`.
+# Quoted identifiers and string literals, blanked before keywords are looked for in schema SQL.
+_AGY_SQL_QUOTED = re.compile(r"`[^`]*`|\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'|\[[^\]]*\]")
 
-    Only unknown tables and indexes (no executable row) read as schema drift from another agy version, and the
-    message says how to re-pin; a trigger, view or virtual table is refused as hostile."""
+
+# A DEFAULT that is a literal (a number, string, blob, NULL, TRUE, FALSE or CURRENT_*), as agy's own are; any
+# other one is an expression SQLite evaluates on every insert.
+_AGY_SQL_LITERAL = re.compile(
+    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|0[xX][0-9a-fA-F]+|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[xX]'[0-9a-fA-F]*'"
+    r"|(?i:NULL|TRUE|FALSE|CURRENT_TIME|CURRENT_DATE|CURRENT_TIMESTAMP)"
+)
+
+
+def _agy_schema_hazards(con: sqlite3.Connection, rows) -> dict[tuple[str, str], str]:
+    """The schema rows holding SQL that SQLite runs when host agy uses the db, by (type, name), with the reason.
+
+    A trigger, view or virtual table; a table with a CHECK, a generated column or a DEFAULT expression (agy's own
+    literal defaults are not code); an index on an expression or with a WHERE clause. Read from the schema text
+    and the table_xinfo and index_xinfo pragmas, so no virtual-table module ever runs.
+    """
+    hazards: dict[tuple[str, str], str] = {}
+    for kind, name, _table, sql in rows:
+        bare = _AGY_SQL_QUOTED.sub("''", sql or "").upper()
+        reason = None
+        if kind in ("trigger", "view"):
+            reason = kind
+        elif bare.lstrip().startswith("CREATE VIRTUAL"):
+            reason = "virtual table"
+        elif kind == "table":
+            if re.search(r"\bCHECK\b", bare):
+                reason = "CHECK constraint"
+            elif re.search(r"\bGENERATED\b|\bAS\s*\(", bare):
+                reason = "generated column"
+            elif any(
+                col[4] is not None and not _AGY_SQL_LITERAL.fullmatch(str(col[4]).strip())
+                for col in con.execute("SELECT * FROM pragma_table_xinfo(?)", (name,))
+            ):
+                reason = "DEFAULT expression"
+        elif kind == "index" and sql:
+            if re.search(r"\bWHERE\b", bare):
+                reason = "partial index"
+            elif any(col[1] == -2 for col in con.execute("SELECT * FROM pragma_index_xinfo(?)", (name,))):
+                reason = "expression index"
+        if reason:
+            hazards[(kind, name)] = reason
+    return hazards
+
+
+def _agy_schema_refusal(
+    rows: frozenset, allowed: frozenset, version: str | None = None, hazards: dict | None = None
+) -> str | None:
+    """Why a db's schema is refused: any row not in `allowed`.
+
+    Unknown rows that hold no SQL SQLite would run (`hazards`, from _agy_schema_hazards) read as schema drift from
+    another agy version, and the message says how to re-pin; any other one is refused as hostile."""
     bad, executable = [], False
+    hazards = hazards or {}
     for kind, name, _table, sql in sorted(rows, key=lambda r: (r[0], r[1])):
-        runs = kind in ("trigger", "view") or (sql or "").lstrip().upper().startswith("CREATE VIRTUAL")
+        runs = (kind, name) in hazards or kind in ("trigger", "view") or (sql or "").lstrip().upper().startswith("CREATE VIRTUAL")
         if runs or (kind, name, _table, sql) not in allowed:
-            bad.append(f"{kind} {name}")
+            bad.append(f"{kind} {name}" + (f" ({hazards[(kind, name)]})" if (kind, name) in hazards else ""))
             executable = executable or runs
     if not bad:
         return None
@@ -1311,7 +1361,9 @@ def _agy_check_db(path: str, allowed: frozenset = AGY_DB_SCHEMA, version: str | 
     try:
         con = _agy_connect(path)
         try:
-            why = _agy_schema_refusal(_agy_schema(con), allowed, version)
+            rows = _agy_schema(con)
+            unknown = [row for row in rows if row not in allowed]
+            why = _agy_schema_refusal(rows, allowed, version, _agy_schema_hazards(con, unknown))
             if why:
                 return why
             rows = con.execute("PRAGMA integrity_check").fetchall()
@@ -1403,12 +1455,32 @@ def agy_runtime_overlaps(cwd: str, paths: list[str] | tuple = (), env: dict | No
     return bad
 
 
-def agy_version(agy: str, env: dict | None = None, timeout: float = 15) -> str | None:
-    """The installed agy's version from `agy --version` (offline, writes nothing: checked with agy 1.6.1)."""
+def agy_version(
+    agy: str,
+    env: dict | None = None,
+    timeout: float = 15,
+    bwrap: str | None = None,
+    cwd: str | None = None,
+    home: str | None = None,
+    mask_file: str | None = None,
+) -> str | None:
+    """The installed agy's version from `agy --version`, or None.
+
+    With `bwrap` it runs inside the run's own sandbox prefix (read-only, $HOME masked, the state dir rebuilt
+    without a box or stage) plus --unshare-net: the probe is meant for an unknown, newer agy. agy 1.6.1 answers
+    offline and writes nothing.
+    """
     run_env = dict(os.environ if env is None else env)
     run_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+    cmd = [agy, "--version"]
+    if bwrap:
+        extra = agy_state_layout(home) + ["--unshare-net"]
+        prefix = sandbox_prefix(
+            cwd or os.getcwd(), None, False, home=home, bwrap=bwrap, binary=agy, mask_file=mask_file, state_dirs=(), extra_args=extra
+        )
+        cmd = prefix + cmd
     try:
-        out = subprocess.run([agy, "--version"], capture_output=True, text=True, timeout=timeout, env=run_env).stdout
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=run_env).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     found = re.search(r"\d+\.\d+\.\d+\S*", out or "")
@@ -1523,33 +1595,82 @@ def _agy_chmod_dir(dir_fd: int, name: str) -> int | None:
         os.close(handle)
 
 
-def agy_box_remove(path: str | None) -> None:
-    """Remove a box, first giving the owner rwx back on every directory a run chmod-ed (0000, 0111, 0555) in it.
+def _agy_box_empty(path: str) -> None:
+    """Empty the box at `path` depth-first, with a fixed number of fds open however deep or wide the tree is.
 
-    A top-down os.fwalk (never following symlinks) chmods each child directory through an O_PATH fd opened from
-    its parent's fd, before descending into it: no symlink is followed, there is no depth limit, and open fds
-    stay bounded by the depth of the current chain, however wide the tree. why: shutil.rmtree cannot list or
-    empty such a directory.
+    Each directory is reached through an O_PATH fd opened from its parent's fd with O_NOFOLLOW and given owner rwx
+    back (_agy_chmod_dir) before it is listed; only the current directory's fd stays open, the chain above it is
+    kept as names and (st_dev, st_ino) keys, and the walk climbs back through "..", checked against the key.
     """
-    if not path:
-        return
+    parent = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        parent = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
-        return
-    try:
-        root = _agy_chmod_dir(parent, os.path.basename(os.path.abspath(path)))
+        cur = _agy_chmod_dir(parent, os.path.basename(path))
     finally:
         os.close(parent)
-    if root is None:
+    if cur is None:
         return
-    os.close(root)
-    for _dirpath, dirnames, _filenames, dirfd in os.fwalk(path, follow_symlinks=False, onerror=lambda _error: None):
-        for name in dirnames:
-            child = _agy_chmod_dir(dirfd, name)
-            if child is not None:
-                os.close(child)
-    shutil.rmtree(path, ignore_errors=True)
+    frames: list[tuple[str, tuple[int, int], list[str]]] = []
+    pending: list[str] | None = None
+    try:
+        while True:
+            if pending is None:
+                pending = []
+                for name in os.listdir(cur):
+                    try:
+                        st = os.lstat(name, dir_fd=cur)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        pending.append(name)
+                    else:
+                        os.unlink(name, dir_fd=cur)
+            if pending:
+                name = pending.pop()
+                child = _agy_chmod_dir(cur, name)
+                if child is None:
+                    continue
+                st = os.fstat(cur)
+                frames.append((name, (st.st_dev, st.st_ino), pending))
+                os.close(cur)
+                cur, pending = child, None
+                continue
+            if not frames:
+                return
+            name, key, pending = frames.pop()
+            up = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=cur)
+            os.close(cur)
+            cur = up
+            st = os.fstat(cur)
+            if (st.st_dev, st.st_ino) != key:
+                raise OSError(errno.ESTALE, "the box changed during its removal")
+            try:
+                os.rmdir(name, dir_fd=cur)
+            except OSError:
+                pass
+    finally:
+        os.close(cur)
+
+
+def agy_box_remove(path: str | None) -> bool:
+    """Remove a box, first giving the owner rwx back on every directory a run chmod-ed (0000, 0111, 0555) in it.
+
+    Never raises: True once the box is gone (or there was none), False when some of it stays in $XDG_RUNTIME_DIR,
+    private like a killed run's box, where nothing loads it. No symlink is followed, any depth is handled, and the
+    open fds stay fixed (_agy_box_empty). why: shutil.rmtree cannot list or empty a 0000 or 0555 directory, and a
+    walk holding one fd per level runs out of fds on a chain a run built with `mkdir -p`.
+    """
+    if not path:
+        return True
+    path = os.path.abspath(path)
+    try:
+        _agy_box_empty(path)
+    except (OSError, ValueError):
+        pass
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except Exception:  # noqa: BLE001 - why: an old recursive rmtree can hit RecursionError on a deep leftover
+        pass
+    return not os.path.lexists(path)
 
 
 def _agy_snapshot(box: AgyBox, dest: str) -> list[str]:
