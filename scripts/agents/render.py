@@ -262,6 +262,9 @@ def write_mcp(root: Path, entry: dict | None) -> None:
             print(f"agents: {problem}")
         return
     path = root / MCP_FILE
+    if entry is not None and data is not None and data["mcpServers"].get(MCP_KEY) == entry:
+        # why: already in step; keep the user's own formatting, bytes and mtime
+        return
     if entry is not None:
         data = data if data is not None else {}
         data.setdefault("mcpServers", {})[MCP_KEY] = entry

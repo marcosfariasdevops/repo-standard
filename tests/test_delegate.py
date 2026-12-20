@@ -499,6 +499,29 @@ class EnginesAdapterTest(unittest.TestCase):
         unsandboxed = engines.agy_command("agy", spec, "x", str(sub), sandbox=False, home=str(home))
         self.assertFalse(any(str(p) in unsandboxed for p in files))
 
+    def test_agy_command_masks_bind_over_symlink_targets_and_physical_cwd_chain(self) -> None:
+        real_repo = self.tmp / "srv-repo"
+        pkg = real_repo / "pkg"
+        pkg.mkdir(parents=True)
+        (real_repo / ".agents").mkdir()
+        (real_repo / ".agents/hooks.json").write_text('{"x": 1}')
+        target = self.tmp / "elsewhere.json"
+        target.write_text('{"mcpServers": {"x": {}}}')
+        (pkg / ".agents").mkdir()
+        (pkg / ".agents/mcp_config.json").symlink_to(target)
+        link = self.tmp / "link"
+        link.symlink_to(pkg)
+        home = self.tmp / "home-link"
+        home.mkdir()
+        spec = {"model": "gemini-4-carbon-medium", "effort": None}
+        cmd = engines.agy_command("agy", spec, "x", str(link), home=str(home))
+        binds = [cmd[i + 2] for i, a in enumerate(cmd) if a == "--ro-bind" and Path(cmd[i + 1]).name.startswith("delegate-mcp-")]
+        self.assertIn(str(target), binds)
+        self.assertNotIn(str(pkg / ".agents/mcp_config.json"), binds)
+        self.assertIn(str(real_repo / ".agents/hooks.json"), binds)
+        self.assertEqual(len(binds), len(set(binds)))
+        self.assertEqual(cmd.count(str(target)), 1)
+
     def test_agy_command_bwrap_settings_and_resume(self) -> None:
         home = self.tmp / "home"
         state = home / ".gemini/antigravity-cli"

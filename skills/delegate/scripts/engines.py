@@ -1211,17 +1211,24 @@ def agy_workspace_masks(cwd: str) -> list[str]:
     """
     args: list[str] = []
     seen: set[str] = set()
-    directory = os.path.abspath(cwd)
-    while True:
-        for rel, content in AGY_WORKSPACE_MASKS:
-            path = os.path.join(directory, rel)
-            if path not in seen and os.path.isfile(path):
-                seen.add(path)
-                args += ["--ro-bind", make_empty_mcp_file(content), path]
-        parent = os.path.dirname(directory)
-        if parent == directory:
-            return args
-        directory = parent
+    # why: agy works from the physical cwd, delegate keeps a symlinked --cwd as given; walk both chains
+    for start in dict.fromkeys((os.path.abspath(cwd), os.path.realpath(cwd))):
+        directory = start
+        while True:
+            for rel, content in AGY_WORKSPACE_MASKS:
+                path = os.path.join(directory, rel)
+                if not os.path.isfile(path):
+                    continue
+                # why: bwrap cannot mount on a symlink; bind over what it resolves to
+                real = os.path.realpath(path)
+                if real not in seen:
+                    seen.add(real)
+                    args += ["--ro-bind", make_empty_mcp_file(content), real]
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
+    return args
 
 
 def agy_command(

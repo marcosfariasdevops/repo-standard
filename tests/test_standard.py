@@ -274,6 +274,22 @@ class NewRepoTest(unittest.TestCase):
         self.assertEqual(path.read_text(encoding="utf-8"), text)
         self.assertEqual((after.st_mtime_ns, after.st_ino), (before.st_mtime_ns, before.st_ino))
 
+    def test_antigravity_write_keeps_in_step_file_in_any_formatting(self) -> None:
+        render = self._antigravity_repo()
+        path = self.repo / ".agents/mcp_config.json"
+        path.parent.mkdir(exist_ok=True)
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        data = json.loads(path.read_text())
+        data["mcpServers"]["github"] = {"command": "gh-mcp"}
+        path.write_text(json.dumps(data, indent=4) + "\n")
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        before, content = path.stat(), path.read_bytes()
+        self.assertEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        after = path.stat()
+        self.assertEqual(path.read_bytes(), content)
+        self.assertEqual((after.st_mtime_ns, after.st_ino), (before.st_mtime_ns, before.st_ino))
+
     def test_antigravity_command_execution_policy_is_opt_in_and_validated(self) -> None:
         render = self._antigravity_repo(with_server=False)
         cfg = self.repo / ".standard.toml"
