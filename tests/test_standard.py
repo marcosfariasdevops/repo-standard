@@ -130,6 +130,19 @@ class NewRepoTest(unittest.TestCase):
         proc = run([sys.executable, str(self.repo / "scripts/agents/render.py"), "--write"], cwd=self.repo)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue((self.repo / ".agents/agents/reviewer-standard.md").is_file())
+        # Front matter must use only what agy 1.5.27 accepts: model is inherit|flash|pro, tools are real tool names.
+        expected_models = {"light": "flash", "standard": "inherit", "deep": "pro"}
+        for tier, model in expected_models.items():
+            lines = (self.repo / f".agents/agents/reviewer-{tier}.md").read_text().splitlines()
+            self.assertEqual(lines[0], "---")
+            self.assertIn(f"name: reviewer-{tier}", lines)
+            self.assertIn(f"model: {model}", lines)
+            self.assertIn("tools: [read_file, write_file, run_command, send_message]", lines)
+            desc = next(line for line in lines if line.startswith("description: "))
+            json.loads(desc.split(": ", 1)[1])
+        rule = (self.repo / ".agents/rules/pkg.md").read_text()
+        self.assertIn("trigger: glob", rule)
+        self.assertIn('globs: "pkg/**"', rule)
         self.assertTrue((self.repo / ".agents/rules/pkg.md").is_file())
         self.assertFalse((self.repo / ".agents/rules/templates-base.md").exists())
 

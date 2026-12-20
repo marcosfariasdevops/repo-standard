@@ -5,10 +5,12 @@ The standard makes no assumption that a repo is used by one agent.
 - `AGENTS.md` is the portable rule file read by Codex, OpenCode, Antigravity and other Agent Skills-compatible tools. It carries the managed workflow and agent blocks.
 - `CLAUDE.md` imports `AGENTS.md` (`@AGENTS.md`) and only adds Claude Code specifics.
 - Role prompts live in `.agents/roles/*.md`. The prompt body and front matter stay harness- and model-neutral, using only abstract `tier` (`light`, `standard`, `deep`) and `variant:` lines.
-- `python3 scripts/agents/render.py --write` maps tiers to tool adapters (with optional `.standard.toml` `[agent_adapters.<target>.<tier>]` overrides) and generates only the targets listed in `.standard.toml` `agents` (default `["claude", "codex"]`; optional `"antigravity"`):
+- `python3 scripts/agents/render.py --write` maps tiers to tool adapters (with optional `.standard.toml` `[agent_adapters.<target>.<tier>]` overrides) and generates only the targets listed in `.standard.toml` `agents` (default `["claude", "codex"]`; optional `"antigravity"`, enabled in this repository):
   - `.claude/agents/<name>.md` for Claude Code
   - `.codex/agents/<name>.toml` for Codex
   - `.agents/agents/<name>.md` and `.agents/rules/<dir>.md` when `"antigravity"` is enabled (skipping `templates/`)
+
+  Antigravity (`agy` 1.5.27, checked against its subagent and rules docs) discovers custom subagents in `.agents/agents/<name>.md`. Front matter takes `name`, `description`, `tools` (for example `read_file`, `write_file`, `run_command`, `send_message`) and `model` (`inherit`, `flash` or `pro`, not a slug from `agy models`). Tiers map to `flash` (light), `inherit` (standard) and `pro` (deep). A misspelled tool name can hang a subagent, so override `tools` only with names from the docs. Rules in `.agents/rules/*.md` need `trigger: glob` plus `globs`. List the loaded subagents with `agy -p "/agents"` (a bare `agy agents` printed nothing in 1.5.27). `templates/base` keeps the default targets (`claude`, `codex`): Antigravity stays opt-in per repository.
 
   OpenCode reads `AGENTS.md` directly and needs no separate render target. `render.py` also accepts `[agents]` as a table with `targets = [...]`:
 
