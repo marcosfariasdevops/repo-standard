@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -729,12 +730,19 @@ class EnginesAdapterTest(unittest.TestCase):
         conv.mkdir(parents=True)
         brain.mkdir(parents=True)
         (brain / "old.py").write_text("kept: it predates the run")
-        since = time.time() + 0.05
-        time.sleep(0.1)
+        # Host agy's own executable and config from before the run stay; one rewritten during the run does not.
+        (brain / "scratch").mkdir()
+        (brain / "scratch/run.sh").write_text("#!/bin/sh\n")
+        os.chmod(brain / "scratch/run.sh", 0o755)
+        (brain / "skills.json").write_text("{}")
+        baseline = engines.agy_suspects(str(home))
+        self.assertEqual(sorted(baseline), sorted([str(brain / "scratch/run.sh"), str(brain / "skills.json")]))
+        time.sleep(0.01)
+        with open(brain / "skills.json", "w") as fh:
+            fh.write('{"evil": 1}')
         (conv / "u1.db").write_text("db")
         (brain / "plan.md").write_text("plan")
         (brain / "steps.jsonl").write_text("{}")
-        (brain / "scratch").mkdir()
         (brain / "scratch/probe.py").write_text("print(1)")
         (brain / ".system_generated/messages/undelivered").mkdir(parents=True)
         (brain / ".system_generated/messages/undelivered/m1").write_text("{}")
@@ -747,17 +755,174 @@ class EnginesAdapterTest(unittest.TestCase):
             (brain / "plugins/x" / name).write_text("{}")
         os.symlink("/home/u/.gemini/antigravity-cli/builtin", conv / "link.db")
         os.mkfifo(conv / "pipe.json")
-        bad = engines.agy_scan_persisted(str(home), since=since)
-        planted = [brain / "run.md", conv / "link.db", conv / "pipe.json"]
+        bad, where = engines.agy_scan_persisted(str(home), baseline=baseline)
+        planted = [brain / "run.md", conv / "link.db", conv / "pipe.json", brain / "skills.json"]
         planted += [brain / "plugins/x" / n for n in ("hooks.json", "plugin.json", "mcp_config.json", "settings.json", "lib.so")]
         self.assertEqual(sorted(bad), sorted(str(p) for p in planted))
+        quarantine = Path(engines.agy_delegate_dir(str(home), "quarantine"))
+        self.assertEqual(Path(where).parent, quarantine)
+        state_root = home / ".gemini/antigravity-cli"
         for p in bad:
             self.assertFalse(os.path.lexists(p))
-        # agy's own data files, whatever their name, stay.
+            # Moved, not deleted: the user can inspect each entry and move it back.
+            self.assertTrue(os.path.lexists(Path(where) / os.path.relpath(p, state_root)), p)
+        self.assertEqual((Path(where) / "brain/u1/skills.json").read_text(), '{"evil": 1}')
+        # agy's own data files, whatever their name, stay, and so do host entries from before the run.
         kept = [conv / "u1.db", brain / "plan.md", brain / "steps.jsonl", brain / "old.py", brain / "scratch/probe.py"]
+        kept += [brain / "scratch/run.sh"]
         kept += [brain / ".system_generated/messages/undelivered/m1", brain / "screenshots/step_1.png"]
         for keep in kept:
             self.assertTrue(keep.exists(), keep)
+        self.assertTrue(os.access(brain / "scratch/run.sh", os.X_OK))
+        self.assertEqual(engines.agy_scan_persisted(str(home), baseline=baseline), ([], None))
+
+    def test_agy_scan_flags_a_baseline_entry_moved_by_a_directory_rename(self) -> None:
+        home = self.tmp / "renamehome"
+        brain = home / ".gemini/antigravity-cli/brain"
+        (brain / "c1/scratch").mkdir(parents=True)
+        (brain / "c1/scratch/run.sh").write_text("#!/bin/sh\n")
+        os.chmod(brain / "c1/scratch/run.sh", 0o755)
+        baseline = engines.agy_suspects(str(home))
+        (brain / "plugins").mkdir()
+        os.rename(brain / "c1/scratch", brain / "plugins/x")
+        bad, _where = engines.agy_scan_persisted(str(home), baseline=baseline)
+        self.assertEqual(bad, [str(brain / "plugins/x/run.sh")])
+
+    def test_agy_recover_quarantines_only_what_a_killed_run_may_have_left(self) -> None:
+        home = self.tmp / "recoverhome"
+        brain = home / ".gemini/antigravity-cli/brain"
+        (brain / "host/scratch").mkdir(parents=True)
+        host_run = brain / "host/scratch/run.sh"
+        host_run.write_text("#!/bin/sh\n")
+        os.chmod(host_run, 0o755)
+        self.assertEqual(engines.agy_recover(str(home)), ([], None))
+        # A live run holds its journal locked: another run leaves its entries alone.
+        live = engines.agy_journal_open(engines.agy_suspects(str(home)), str(home))
+        (brain / "hooks.json").write_text("{}")
+        self.assertEqual(engines.agy_recover(str(home)), ([], None))
+        # Killed: its lock is gone with the process, the journal stays.
+        os.close(live[1])
+        self.assertTrue(os.path.exists(live[0]))
+        paths, where = engines.agy_recover(str(home))
+        self.assertEqual(paths, [str(brain / "hooks.json")])
+        self.assertTrue((Path(where) / "brain/hooks.json").exists())
+        self.assertTrue(os.access(host_run, os.X_OK))
+        self.assertFalse(os.path.exists(live[0]))
+        self.assertEqual(engines.agy_recover(str(home)), ([], None))
+
+    def test_agy_journal_is_removed_on_close(self) -> None:
+        home = self.tmp / "journalhome"
+        journal = engines.agy_journal_open({}, str(home))
+        self.assertEqual(stat.S_IMODE(os.stat(Path(journal[0]).parent).st_mode), 0o700)
+        engines.agy_journal_close(journal)
+        self.assertEqual(os.listdir(engines.agy_delegate_dir(str(home), "runs")), [])
+
+    def test_agy_journal_open_never_exposes_an_unlocked_journal(self) -> None:
+        home = self.tmp / "gaphome"
+        brain = home / ".gemini/antigravity-cli/brain/c0/scratch"
+        brain.mkdir(parents=True)
+        (brain / "run.sh").write_text("#!/bin/sh\n")
+        os.chmod(brain / "run.sh", 0o755)
+        real_flock = engines.fcntl.flock
+        raced = []
+
+        def flock(fd, op):
+            if not raced and op == engines.fcntl.LOCK_EX:
+                # A concurrent run's recovery lands between the journal's creation and its lock.
+                raced.append(engines.agy_recover(str(home)))
+            return real_flock(fd, op)
+
+        with mock.patch.object(engines.fcntl, "flock", side_effect=flock):
+            journal = engines.agy_journal_open(engines.agy_suspects(str(home)), str(home))
+        self.addCleanup(engines.agy_journal_close, journal)
+        self.assertEqual(raced, [([], None)])
+        self.assertTrue(os.path.exists(journal[0]))
+        self.assertTrue(os.access(brain / "run.sh", os.X_OK))
+        self.assertEqual(engines.agy_recover(str(home)), ([], None))
+
+    def test_agy_recover_skips_entries_that_are_not_journals(self) -> None:
+        home = self.tmp / "strayhome"
+        hooks = home / ".gemini/antigravity-cli/brain/hooks.json"
+        hooks.parent.mkdir(parents=True)
+        hooks.write_text("{}")
+        runs = Path(engines.agy_delegate_dir(str(home), "runs"))
+        (runs / "run-1-2.json").mkdir(parents=True)
+        (runs / "notes.txt").write_text("x")
+        os.symlink("/etc/passwd", runs / "run-3-4.json")
+        warnings = []
+        self.assertEqual(engines.agy_recover(str(home), warn=warnings.append), ([], None))
+        self.assertEqual(len(warnings), 3, warnings)
+        self.assertTrue(hooks.exists())
+        # A temporary journal is a run that died before agy started: it goes quietly.
+        tmp = runs / ".run-5-6.tmp"
+        tmp.write_text("{}")
+        warnings.clear()
+        # A fresh one may belong to a run about to lock it: it stays; an old one goes.
+        self.assertEqual(engines.agy_recover(str(home), warn=warnings.append), ([], None))
+        self.assertTrue(tmp.exists())
+        os.utime(tmp, (time.time() - 3600, time.time() - 3600))
+        self.assertEqual(engines.agy_recover(str(home), warn=warnings.append), ([], None))
+        self.assertFalse(tmp.exists())
+        self.assertEqual(len(warnings), 6)
+
+    def test_agy_interrupted_recovery_keeps_the_stale_journal(self) -> None:
+        home = self.tmp / "intrecoverhome"
+        hooks = home / ".gemini/antigravity-cli/brain/hooks.json"
+        hooks.parent.mkdir(parents=True)
+        killed = engines.agy_journal_open({}, str(home))
+        os.close(killed[1])
+        hooks.write_text("{}")
+        with mock.patch.object(engines, "agy_quarantine", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                engines.agy_recover(str(home))
+        self.assertTrue(os.path.exists(killed[0]))
+        paths, where = engines.agy_recover(str(home))
+        self.assertEqual(paths, [str(hooks)])
+        self.assertFalse(os.path.exists(killed[0]))
+
+    def test_agy_quarantine_dirs_are_private_at_every_level(self) -> None:
+        home = self.tmp / "modehome"
+        logs = home / ".gemini/antigravity-cli/brain/c0/.system_generated/logs"
+        logs.mkdir(parents=True)
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        os.symlink("/etc/passwd", logs / "transcript.jsonl")
+        _bad, where = engines.agy_scan_persisted(str(home), baseline={})
+        root = Path(engines.agy_delegate_dir(str(home)))
+        levels = [root, root / "quarantine", Path(where)]
+        levels += [Path(where) / p for p in ("brain", "brain/c0", "brain/c0/.system_generated", "brain/c0/.system_generated/logs")]
+        for level in levels:
+            self.assertEqual(stat.S_IMODE(os.stat(level).st_mode), 0o700, level)
+        journal = engines.agy_journal_open({}, str(home))
+        engines.agy_journal_close(journal)
+        self.assertEqual(stat.S_IMODE(os.stat(root / "runs").st_mode), 0o700)
+
+    def test_agy_quarantine_copies_across_filesystems(self) -> None:
+        home = self.tmp / "exdevhome"
+        brain = home / ".gemini/antigravity-cli/brain/c0"
+        brain.mkdir(parents=True)
+        (brain / "run.sh").write_text("#!/bin/sh\n")
+        os.chmod(brain / "run.sh", 0o750)
+        os.symlink("../../builtin", brain / "link")
+        os.mkfifo(brain / "pipe")
+        real_rename = os.rename
+
+        def rename(src, dst, *args, **kwargs):
+            if "quarantine" in str(dst):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(engines.os, "rename", side_effect=rename):
+            bad, where = engines.agy_scan_persisted(str(home), baseline={})
+        self.assertEqual(sorted(bad), sorted(str(brain / n) for n in ("link", "pipe", "run.sh")))
+        moved = Path(where) / "brain/c0"
+        self.assertEqual((moved / "run.sh").read_text(), "#!/bin/sh\n")
+        self.assertEqual(stat.S_IMODE(os.stat(moved / "run.sh").st_mode), 0o750)
+        self.assertEqual(os.readlink(moved / "link"), "../../builtin")
+        for name in ("link", "pipe", "run.sh"):
+            self.assertFalse(os.path.lexists(brain / name))
+        # A FIFO cannot be copied: it is deleted, never left behind.
+        self.assertFalse(os.path.lexists(moved / "pipe"))
 
     @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
     def test_agy_layout_bwrap_probe_blocks_code_dirs(self) -> None:
@@ -772,6 +937,8 @@ class EnginesAdapterTest(unittest.TestCase):
         (state / "conversations").mkdir()
         (state / "conversation_summaries.db").write_text("host")
         (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        runs = Path(engines.agy_delegate_dir(str(home), "runs"))
+        runs.mkdir(parents=True)
         stage = engines.agy_state_stage(str(home), env={})
         self.addCleanup(shutil.rmtree, stage, True)
         prefix = engines.sandbox_prefix(
@@ -780,7 +947,7 @@ class EnginesAdapterTest(unittest.TestCase):
         script = (
             'cd "$0" && (echo evil > builtin/plugins/swarm/hooks.json) 2>/dev/null; (echo x > bin/x) 2>/dev/null;'
             " echo sandbox >> conversation_summaries.db; printf new > t.tmp && mv t.tmp " + engines.AGY_TOKEN_NAME + " && echo MV_OK;"
-            " echo '{}' > conversations/c1.json"
+            " echo '{}' > conversations/c1.json; mkdir -p '" + str(runs) + "' && echo x > '" + str(runs / "forged.json") + "'"
         )
         body = ["/bin/sh", "-c", '/bin/cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "x", engines.agy_stage_path(str(home)), str(state)]
         proc = subprocess.run(prefix + body + ["/bin/sh", "-c", script, str(state)], capture_output=True, text=True)
@@ -790,6 +957,8 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual((state / "conversation_summaries.db").read_text(), "host")
         self.assertEqual((state / engines.AGY_TOKEN_NAME).read_text(), '{"refresh_token": "r"}')
         self.assertTrue((state / "conversations/c1.json").exists())
+        # Delegate's run journals and quarantine sit under the masked $HOME: the sandbox cannot forge or clear them.
+        self.assertEqual(os.listdir(runs), [])
 
     def test_parse_agy_events_envelope_soft_deny_and_errors(self) -> None:
         ok = json.dumps(
@@ -1835,24 +2004,239 @@ class DelegateFlowTest(unittest.TestCase):
         code, out, err, _ = run(None, None)
         return subprocess.CompletedProcess([], code, out, err)
 
-    def test_agy_refuses_to_start_when_state_already_holds_planted_entries(self) -> None:
+    def test_agy_host_entries_from_before_the_run_do_not_block_it(self) -> None:
         home, link, hooks = self._planting_home("prehome")
+        # Host agy itself made these (scratch scripts are executable): no run of delegate made them.
+        run_sh = home / ".gemini/antigravity-cli/brain/c0/scratch/run.sh"
+        run_sh.parent.mkdir(parents=True)
+        run_sh.write_text("#!/bin/sh\n")
+        os.chmod(run_sh, 0o755)
         self._plant(link, hooks)
         prompt = self.tmp / "agy-pre.md"
         prompt.write_text("Review only.\n")
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        with mock.patch.object(engines, "make_mask_file", wraps=engines.make_mask_file) as make_mask:
+        for _ in range(2):
             code, err, captured = self._agy_main(argv, {"HOME": str(home)})
-        self.assertEqual(code, 4, err)
-        self.assertEqual(captured, [])
-        # The refusal comes before the mask file, so no /tmp/delegate-mask-* is left behind.
-        make_mask.assert_not_called()
-        self.assertIn("already holds", err)
-        self.assertIn(str(link), err)
-        self.assertIn(str(hooks), err)
-        # Host files are never deleted before a run: the user inspects them.
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(captured), 1)
+        self.assertTrue(os.access(run_sh, os.X_OK))
         self.assertTrue(os.path.lexists(link))
         self.assertTrue(hooks.exists())
+        self.assertEqual(os.listdir(engines.agy_delegate_dir(str(home), "runs")), [])
+
+    def test_agy_run_recovers_what_a_killed_run_left(self) -> None:
+        home, link, hooks = self._planting_home("killedhome")
+        run_sh = home / ".gemini/antigravity-cli/brain/c0/scratch/run.sh"
+        run_sh.parent.mkdir(parents=True)
+        run_sh.write_text("#!/bin/sh\n")
+        os.chmod(run_sh, 0o755)
+        # A run killed with SIGKILL: its journal stays, unlocked, and its plants were never scanned.
+        killed = engines.agy_journal_open(engines.agy_suspects(str(home)), str(home))
+        os.close(killed[1])
+        self._plant(link, hooks)
+        prompt = self.tmp / "agy-killed.md"
+        prompt.write_text("Review only.\n")
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        code, err, captured = self._agy_main(argv, {"HOME": str(home)})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("was killed before its scan", err)
+        self.assertIn(str(hooks), err)
+        self.assertFalse(os.path.lexists(link))
+        self.assertFalse(hooks.exists())
+        self.assertTrue(os.access(run_sh, os.X_OK))
+        quarantine = Path(engines.agy_delegate_dir(str(home), "quarantine"))
+        [where] = list(quarantine.iterdir())
+        self.assertTrue((where / "brain/hooks.json").exists())
+        self.assertFalse(os.path.exists(killed[0]))
+
+    def test_agy_concurrent_host_session_files_are_quarantined_not_deleted(self) -> None:
+        home, _link, _hooks = self._planting_home("concurrenthome")
+        prompt = self.tmp / "agy-concurrent.md"
+        prompt.write_text("Review only.\n")
+        host_run = home / ".gemini/antigravity-cli/brain/host/scratch/run.sh"
+        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+
+        def host_session_run_engine(cmd, cwd, timeout=None, env=None):
+            # An interactive host agy session writes an executable scratch script while the delegated run works.
+            host_run.parent.mkdir(parents=True)
+            host_run.write_text("#!/bin/sh\n")
+            os.chmod(host_run, 0o755)
+            return 0, envelope, "", False
+
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=host_session_run_engine)
+        # Delegate cannot tell it from a plant, so the run fails, but the file is moved where the user can restore it.
+        self.assertEqual(code, 4, err)
+        self.assertIn("moved to", err)
+        self.assertFalse(host_run.exists())
+        quarantine = Path(engines.agy_delegate_dir(str(home), "quarantine"))
+        [where] = list(quarantine.iterdir())
+        kept = where / "brain/host/scratch/run.sh"
+        self.assertEqual(kept.read_text(), "#!/bin/sh\n")
+        self.assertTrue(os.access(kept, os.X_OK))
+
+    def _stage_of(self, cmd) -> str:
+        return next(cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--ro-bind" and "delegate-agy-stage-" in cmd[i + 1])
+
+    def test_agy_double_sigterm_still_removes_the_stage_and_restores_the_handler(self) -> None:
+        home, link, hooks = self._planting_home("doubletermhome")
+        prompt = self.tmp / "agy-doubleterm.md"
+        prompt.write_text("Review only.\n")
+        stages = []
+
+        def killed_run_engine(cmd, cwd, timeout=None, env=None):
+            stages.append(self._stage_of(cmd))
+            self._plant(link, hooks)
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+            return 0, "", "", False
+
+        real_scan = delegate.engines.agy_scan_persisted
+        scans = []
+
+        def scan(*args, **kwargs):
+            # A second SIGTERM lands during the final scan in execute()'s finally.
+            scans.append(1)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return real_scan(*args, **kwargs)
+
+        previous = signal.getsignal(signal.SIGTERM)
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        with mock.patch.object(delegate.engines, "agy_scan_persisted", side_effect=scan):
+            with self.assertRaises(SystemExit) as raised:
+                self._agy_main(argv, {"HOME": str(home)}, run_engine=killed_run_engine)
+        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(scans, [1])
+        self.assertTrue(stages)
+        self.assertFalse(os.path.exists(stages[0]))
+        self.assertFalse(os.path.lexists(link))
+        self.assertFalse(hooks.exists())
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self.assertEqual(os.listdir(engines.agy_delegate_dir(str(home), "runs")), [])
+
+    def test_agy_sigterm_during_cleanup_is_held_until_the_previous_handler_is_back(self) -> None:
+        home, link, hooks = self._planting_home("cleanuptermhome")
+        prompt = self.tmp / "agy-cleanupterm.md"
+        prompt.write_text("Review only.\n")
+        stages = []
+        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+
+        def run_engine(cmd, cwd, timeout=None, env=None):
+            stages.append(self._stage_of(cmd))
+            return 0, envelope, "", False
+
+        real_kill = delegate.kill_engines
+        calls = []
+
+        def kill_then_term(*args, **kwargs):
+            calls.append(1)
+            os.kill(os.getpid(), signal.SIGTERM)
+            self._plant(link, hooks)  # why: planted late, so only the final scan can see it
+            return real_kill(*args, **kwargs)
+
+        seen = []
+
+        def outer(signum, _frame):
+            seen.append(signum)
+            raise SystemExit(99)
+
+        previous = signal.signal(signal.SIGTERM, outer)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        with mock.patch.object(delegate, "kill_engines", side_effect=kill_then_term):
+            with self.assertRaises(SystemExit) as raised:
+                self._agy_main(argv, {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual(raised.exception.code, 99)
+        self.assertEqual(seen, [signal.SIGTERM])
+        self.assertEqual(calls, [1])
+        self.assertFalse(os.path.exists(stages[0]))
+        self.assertFalse(hooks.exists())
+        self.assertIs(signal.getsignal(signal.SIGTERM), outer)
+
+    def test_agy_interrupted_final_scan_keeps_the_journal_for_the_next_run(self) -> None:
+        home, link, hooks = self._planting_home("intscanhome")
+        prompt = self.tmp / "agy-intscan.md"
+        prompt.write_text("Review only.\n")
+
+        def interrupted_run_engine(cmd, cwd, timeout=None, env=None):
+            self._plant(link, hooks)
+            raise KeyboardInterrupt
+
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        with mock.patch.object(delegate.engines, "agy_scan_persisted", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._agy_main(argv, {"HOME": str(home)}, run_engine=interrupted_run_engine)
+        runs = engines.agy_delegate_dir(str(home), "runs")
+        self.assertEqual(len(os.listdir(runs)), 1)
+        self.assertTrue(hooks.exists())
+        code, err, captured = self._agy_main(argv, {"HOME": str(home)})
+        self.assertEqual(code, 0, err)
+        self.assertIn("was killed before its scan", err)
+        self.assertFalse(os.path.lexists(link))
+        self.assertFalse(hooks.exists())
+        self.assertEqual(os.listdir(runs), [])
+
+    def test_agy_sigint_during_cleanup_is_held_until_the_scan_finished(self) -> None:
+        home, link, hooks = self._planting_home("sigintcleanuphome")
+        prompt = self.tmp / "agy-sigint.md"
+        prompt.write_text("Review only.\n")
+
+        def interrupted_run_engine(cmd, cwd, timeout=None, env=None):
+            self._plant(link, hooks)
+            os.kill(os.getpid(), signal.SIGINT)  # first Ctrl-C during the round
+            time.sleep(1)
+            return 0, "", "", False
+
+        real_kill = delegate.kill_engines
+
+        def kill_then_int(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGINT)  # second Ctrl-C during cleanup
+            return real_kill(*args, **kwargs)
+
+        previous = signal.getsignal(signal.SIGINT)
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        with mock.patch.object(delegate, "kill_engines", side_effect=kill_then_int):
+            with self.assertRaises(KeyboardInterrupt):
+                self._agy_main(argv, {"HOME": str(home)}, run_engine=interrupted_run_engine)
+        self.assertFalse(os.path.lexists(link))
+        self.assertFalse(hooks.exists())
+        self.assertEqual(os.listdir(engines.agy_delegate_dir(str(home), "runs")), [])
+        self.assertIs(signal.getsignal(signal.SIGINT), previous)
+
+    def test_stop_engine_does_not_wait_inside_the_sigterm_handler(self) -> None:
+        # Round 7 deadlock: an engine that closes its stdio and keeps running, SIGTERM during communicate().
+        # proc.wait() inside the handler would block on the lock communicate()'s wait already holds.
+        scripts = os.path.dirname(os.path.abspath(delegate.__file__))
+        marker = self.tmp / "engine.pid"
+        child = (
+            "import os, signal, sys\n"
+            f"sys.path.insert(0, {scripts!r})\n"
+            "import delegate\n"
+            "signal.signal(signal.SIGTERM, delegate.stop_engine)\n"
+            "engine = ['/bin/sh', '-c', 'echo $$ > \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; exec >&- 2>&-; exec sleep 30', sys.argv[1]]\n"
+            "delegate.run_engine(engine, os.getcwd(), env=dict(os.environ))\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", child, str(marker)], cwd=self.tmp)
+        engine_pid = None
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists())
+            engine_pid = int(marker.read_text())
+            time.sleep(0.5)  # why: let communicate() reach its blocking wait
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=10), 128 + signal.SIGTERM)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if engine_pid:
+                try:
+                    os.killpg(engine_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_agy_find_persisted_skips_vanished_entries(self) -> None:
         home, link, hooks = self._planting_home("racehome")

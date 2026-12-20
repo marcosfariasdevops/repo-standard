@@ -849,40 +849,72 @@ def parse_round(engine: str, parse, out: str, err: str, structured: bool = False
     return parse(out, err, structured=structured) if engine == "agy" else parse(out)
 
 
-PERSISTED_MESSAGE = "agy left files host agy would load in its persistent state; removed them and failed the run: "
+PERSISTED_MESSAGE = "agy left files host agy would load in its persistent state; quarantined them and failed the run: "
 
 
-def _raise_on_sigterm():
-    """Turn SIGTERM into SystemExit so execute()'s finally scans agy's state; returns the restore callable."""
+class _SigtermGuard:
+    """SIGTERM and SIGINT handler for a sandboxed agy run: the first signal becomes SystemExit (SIGTERM) or
+    KeyboardInterrupt (SIGINT) so execute()'s finally scans agy's state; any later one, or one during that
+    cleanup, is held until the previous handlers are back."""
 
-    def stop(signum, frame):
+    SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+    def __init__(self):
+        self.fired = False
+        self.cleaning = False
+        self.pending = None
+        self.previous = None
+
+    def __call__(self, signum, _frame):
+        if self.fired or self.cleaning:
+            self.pending = signum
+            return
+        self.fired = True
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
         raise SystemExit(128 + signum)
 
-    try:
-        previous = signal.signal(signal.SIGTERM, stop)
-    except ValueError:  # why: not the main thread; job mode installs its own handler
-        return None
-    return lambda: signal.signal(signal.SIGTERM, previous)
+    def install(self) -> bool:
+        try:
+            self.previous = {signum: signal.signal(signum, self) for signum in self.SIGNALS}
+        except ValueError:  # why: not the main thread; job mode installs its own handler
+            return False
+        return True
+
+    def restore(self) -> None:
+        for signum, previous in self.previous.items():
+            signal.signal(signum, previous)
+        if self.pending is not None and not self.fired:
+            # why: a signal during cleanup on a normal exit still ends the process, now through the old handler
+            signal.raise_signal(self.pending)
+
+
+def _quarantine_note(paths, where) -> str:
+    return ", ".join(paths) + (f" (moved to {where})" if where else "")
 
 
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
     bwrapped = a.engine in BWRAP_ENGINES and not a.no_sandbox
     tokens = engines.agy_token_files() if a.engine == "agy" and bwrapped and not a.dry_run else []
-    stage, planted, code = None, [], 1
+    stage, journal, baseline, planted, code = None, None, None, [], 1
     if tokens:
-        existing = engines.agy_find_persisted()
-        if existing:
+        # why: entries a killed run may have planted; host agy's own entries outside such a run stay
+        recovered, where = engines.agy_recover()
+        if recovered:
             print(
-                f"{NAME}: agy's persistent state already holds entries host agy could load or follow; "
-                "inspect them (ls -la <path>) and remove them before an agy run: " + ", ".join(existing),
+                f"{NAME}: an earlier sandboxed agy run was killed before its scan; quarantined entries host agy "
+                "could load that appeared during it (move back any your own agy session made): "
+                + _quarantine_note(recovered, where),
                 file=sys.stderr,
             )
-            return 4
+        baseline = engines.agy_suspects()
     mask_file = engines.make_mask_file() if bwrapped else None
-    started = time.time() - 1
-    restore = _raise_on_sigterm() if tokens else None
+    guard = _SigtermGuard() if tokens else None
+    installed = guard.install() if guard else False
     try:
-        stage = engines.agy_state_stage() if tokens else None
+        if tokens:
+            journal = engines.agy_journal_open(baseline)
+            stage = engines.agy_state_stage()
         code = _execute(
             a,
             spec,
@@ -895,29 +927,39 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             session=session,
             mask_file=mask_file,
             stage=stage,
+            baseline=baseline,
         )
     finally:
-        # why: the engine must be dead before the scan, or it could plant files after it
-        kill_engines()
-        # why: backstop for every path (--no-ledger, no repo, signals, errors); _execute() already scanned the
-        # ledger path, so a second scan finding nothing is the normal case
-        if stage is not None:
-            planted = engines.agy_scan_persisted(since=started)
-            if planted:
-                print(f"{NAME}: {PERSISTED_MESSAGE}" + ", ".join(planted), file=sys.stderr)
-            shutil.rmtree(stage, ignore_errors=True)
-        if restore is not None:
-            restore()
-        if mask_file is not None:
-            try:
-                os.unlink(mask_file)
-            except FileNotFoundError:
-                pass
+        if guard is not None:
+            guard.cleaning = True  # why: a repeated SIGTERM or SIGINT must not cut the scan, removals or restore
+        # why: the journal goes only once the scan returned; an interrupted scan leaves it for agy_recover()
+        scanned = stage is None
+        try:
+            # why: the engine must be dead before the scan, or it could plant files after it
+            kill_engines()
+            # why: backstop for every path (--no-ledger, no repo, signals, errors); _execute() already scanned the
+            # ledger path, so a second scan finding nothing is the normal case
+            if stage is not None:
+                planted, where = engines.agy_scan_persisted(baseline=baseline)
+                if planted:
+                    print(f"{NAME}: {PERSISTED_MESSAGE}" + _quarantine_note(planted, where), file=sys.stderr)
+                scanned = True
+        finally:
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)
+            engines.agy_journal_close(journal, keep=not scanned)
+            if mask_file is not None:
+                try:
+                    os.unlink(mask_file)
+                except FileNotFoundError:
+                    pass
+            if installed:
+                guard.restore()
     return 4 if planted and code == 0 else code
 
 
 def _execute(
-    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None, stage=None
+    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None, stage=None, baseline=None
 ) -> int:
     write = not a.read_only
     explore = getattr(a, "explore", False)
@@ -1016,15 +1058,15 @@ def _execute(
         or (getattr(a, "review", "auto") == "auto" and a.tier == "hard")
     )
     reviews: list[str] = []
-    scan_since = time.time() - 1
 
     def scan_persisted() -> bool:
         """Remove what an agy round planted in its host-persistent state and mark the run failed."""
         if stage is None:
             return False
-        planted = engines.agy_scan_persisted(since=scan_since)
+        planted, where = engines.agy_scan_persisted(baseline=baseline)
         if planted:
             entry["persisted"] = sorted(set(entry.get("persisted", []) + planted))
+            entry["quarantine"] = entry.get("quarantine", []) + [where]
             entry["status"] = "persisted"
         return bool(planted)
 
@@ -1197,7 +1239,10 @@ def _execute(
         print(f"{NAME}: changed outside the write scope: " + ", ".join(entry["guard"]), file=sys.stderr)
         return 4
     if entry.get("persisted"):
-        print(f"{NAME}: {PERSISTED_MESSAGE}" + ", ".join(entry["persisted"]), file=sys.stderr)
+        print(
+            f"{NAME}: {PERSISTED_MESSAGE}" + _quarantine_note(entry["persisted"], ", ".join(entry.get("quarantine", []))),
+            file=sys.stderr,
+        )
         return 4
     if entry["status"] == "timeout":
         print(f"{NAME}: the engine ran past --timeout {a.timeout}s", file=sys.stderr)
