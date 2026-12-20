@@ -447,7 +447,7 @@ FAILURE_KINDS = [
         "session",
         re.compile(
             r"session.{0,40}(not found|invalid|no such|does not exist|unknown)"
-            r"|conversation \S+ (not found|does not exist)|could not find conversation",
+            r"|conversation (\S+ )?(not found|does not exist)|could not find conversation",
             re.IGNORECASE,
         ),
     ),
@@ -651,7 +651,9 @@ def run_check(cwd: str, command: str) -> tuple[bool, str]:
     return proc.returncode == 0, proc.stdout
 
 
-def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, mask_file: str | None = None):
+def engine_builders(
+    a, cwd: str, unit_scope, check: str | None, explore: bool, mask_file: str | None = None, token_binds=()
+):
     """Return (build_fn, build_review_fn, parse_fn) or an int exit code on missing binary."""
     write = not a.read_only
     plan = scoping.plan(cwd, unit_scope, read_block=not a.no_read_block) if unit_scope else None
@@ -763,6 +765,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, m
                 bwrap=bwrap or "bwrap",
                 session=thread,
                 mask_file=mask_file,
+                token_binds=token_binds,
             )
 
         def build_review(model_spec, message):
@@ -775,6 +778,7 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, m
                 sandbox=not a.no_sandbox,
                 bwrap=bwrap or "bwrap",
                 mask_file=mask_file,
+                token_binds=token_binds,
             )
 
         return build, build_review, engines.parse_agy_events
@@ -827,6 +831,11 @@ def parse_round(engine: str, parse, out: str, err: str) -> dict:
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
     bwrapped = a.engine in BWRAP_ENGINES and not a.no_sandbox
     mask_file = engines.make_mask_file() if bwrapped else None
+    token_dir, token_binds, state_before = None, [], set()
+    tokens = engines.agy_token_files() if a.engine == "agy" and bwrapped and not a.dry_run else []
+    if tokens:
+        token_dir, token_binds = engines.agy_token_copy(tokens)
+        state_before = engines.agy_state_snapshot(token_binds)
     try:
         return _execute(
             a,
@@ -839,8 +848,11 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             replay_of=replay_of,
             session=session,
             mask_file=mask_file,
+            token_binds=token_binds,
         )
     finally:
+        if token_dir is not None:
+            engines.agy_token_cleanup(token_dir, token_binds, state_before)
         if mask_file is not None:
             try:
                 os.unlink(mask_file)
@@ -849,7 +861,7 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
 
 
 def _execute(
-    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None
+    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None, token_binds=()
 ) -> int:
     write = not a.read_only
     explore = getattr(a, "explore", False)
@@ -864,7 +876,7 @@ def _execute(
     else:
         check_billing(spec, a.allow_paid)
 
-    built = engine_builders(a, cwd, unit_scope, check, explore, mask_file=mask_file)
+    built = engine_builders(a, cwd, unit_scope, check, explore, mask_file=mask_file, token_binds=token_binds)
     if isinstance(built, int):
         return built
     build, build_review, parse = built
@@ -889,6 +901,9 @@ def _execute(
         engine_env["OPENCODE_CONFIG_CONTENT"] = '{"mcp":{}}'
     if a.engine == "agy":
         engine_env.update(engines.AGY_ENV)
+        engine_env.update(engines.AGY_GIT_ENV)
+        for key in engines.AGY_GIT_UNSET:
+            engine_env.pop(key, None)
         if sandboxed:
             engine_env.update(engines.AGY_SANDBOX_ENV)
     secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})

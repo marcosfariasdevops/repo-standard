@@ -12,7 +12,7 @@ See [SKILL.md](SKILL.md) for the agent workflow, [references/engines.md](referen
   - **OpenCode** (`opencode` + `bwrap` bubblewrap on Linux, default engine).
   - **Codex** (`codex` CLI, logged in).
   - **Claude Code** (`claude` CLI, logged in, plus `bwrap` and `socat` on Linux for Claude's sandbox).
-  - **Antigravity CLI** (`agy` + `bwrap`; sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` so the sandboxed run finds a file token; it is stored as a plain file inside `~/.gemini/antigravity-cli`, bound read-only inside the sandbox but still readable by the engine's commands).
+  - **Antigravity CLI** (`agy` + `bwrap`; sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` so the sandboxed run finds a file token; it is stored as a plain file inside `~/.gemini/antigravity-cli`, never mounted itself: each run binds a private copy that the engine's commands can still read). With a host routing profile active, run it with `--plan agy`.
 
 ## Install
 

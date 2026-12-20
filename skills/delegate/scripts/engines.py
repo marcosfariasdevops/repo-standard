@@ -195,12 +195,12 @@ def sandbox_prefix(
     xdg_runtime_dir: str | None = None,
     docker_sockets: tuple[str, ...] | list[str] | None = None,
     state_dirs: tuple[str, ...] | list[str] = OPENCODE_STATE_DIRS,
-    ro_paths: tuple[str, ...] | list[str] = (),
+    file_binds: list[tuple[str, str]] | tuple = (),
 ) -> list[str]:
     """Bubblewrap argv holding an engine to its scope while isolating $HOME and keeping .git read-only.
 
     state_dirs are the engine's own auth and state directories under $HOME, bound writable when present;
-    ro_paths are bound read-only last, over any writable bind (an engine's token inside its state dir).
+    file_binds are (source, target) files bound writable last, over the state dir (an engine's private token copy).
     """
     home = os.path.abspath(home or os.path.expanduser("~"))
     cmd = [
@@ -283,9 +283,9 @@ def sandbox_prefix(
             cmd += ["--tmpfs", path]
         elif os.path.exists(path):
             cmd += ["--ro-bind", mask(), path]
-    for path in ro_paths:
-        if os.path.exists(path):
-            cmd += ["--ro-bind", path, path]
+    for src, dst in file_binds:
+        if os.path.exists(src) and os.path.exists(dst):
+            cmd += ["--bind", src, dst]
     return cmd
 
 
@@ -635,7 +635,9 @@ def parse_claude_events(stdout: str) -> dict:
 AGY_EFFORT_SUFFIX = re.compile(r"-(none|low|medium|high|xhigh|max)$")
 AGY_DENIAL = re.compile(r"headless mode cannot prompt for|auto-denied", re.IGNORECASE)
 # why: shared with delegate.FAILURE_KINDS so a sign-in failure is recognised the same way everywhere
-AUTH_FAILURE = re.compile(r"authentication (required|failed)|not signed in|sign in to", re.IGNORECASE)
+AUTH_FAILURE = re.compile(
+    r"authentication (required|failed)|not signed in|sign in to|not logged into antigravity", re.IGNORECASE
+)
 AGY_LOGIN_HINT = (
     "the sandboxed run reads a file token from ~/.gemini/antigravity-cli, not the desktop keyring: "
     "run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` once"
@@ -643,33 +645,35 @@ AGY_LOGIN_HINT = (
 # why: environment for every agy run; the sandboxed run cannot reach the keyring over D-Bus
 AGY_ENV = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
 AGY_SANDBOX_ENV = {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
-# why: agy does not document the token file's name, so find it by content; DELEGATE_AGY_TOKEN_FILE overrides
+# why: the allowed git commands must not start a pager, an external diff or a host-configured helper
+AGY_GIT_ENV = {"GIT_PAGER": "cat", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+AGY_GIT_UNSET = ("GIT_EXTERNAL_DIFF",)
+# The file token written by `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` (agy 1.6.1).
+AGY_TOKEN_NAME = "antigravity-oauth-token-unified"
+# why: a later agy may rename the token file; then it is found by content, or DELEGATE_AGY_TOKEN_FILE names it
 AGY_TOKEN_MARKERS = (b"refresh_token", b"refreshToken")
 AGY_TOKEN_MAX_BYTES = 65536
 AGY_TOKEN_SKIP = {"settings.json", "conversation_summaries.db", "installation_id"}
 # Read-only commands an agy run may use inside bubblewrap, matched by agy as token prefixes.
+# why: only tools with no exec, pager or output-file option; git grep -O, find -exec and rg --pre run programs,
+# and an allow rule makes agy skip its own safety review, so they are left out (grep -r and agy's tools search)
 AGY_READ_COMMANDS = (
     "git status",
     "git diff",
     "git log",
     "git show",
     "git ls-files",
-    "git grep",
     "ls",
     "cat",
     "head",
     "tail",
     "wc",
-    "find",
     "grep",
-    "rg",
 )
-# why: these allowed commands can run other programs or write files; deny wins over allow in agy
+# why: deny wins over allow in agy; the git ones back up AGY_GIT_ENV for the allowed git commands
 AGY_DENY_COMMANDS = (
     "command(git commit)",
     "command(git push)",
-    "command(regex:find( .*)? -(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)( .*)?)",
-    "command(regex:rg( .*)? --pre(=.*)?( .*)?)",
     "command(regex:git( .*)? --(output|ext-diff|textconv)(=.*)?( .*)?)",
 )
 
@@ -687,22 +691,32 @@ def agy_model(spec: dict) -> tuple[str, str | None]:
 def agy_check_rule(check: str | None) -> str | None:
     """`command(<check>)` allow rule, or None when agy's `action(target)` syntax cannot hold the check safely.
 
-    A ')' or '(' inside the target could end the rule early and allow a shorter prefix than the check, and a
-    newline could split it, so such a check gets no rule: agy cannot run it, delegate still runs it after each round.
+    A ')' or '(' inside the target could end the rule early and allow a shorter prefix than the check, a newline
+    could split it, and '*' or a leading 'regex:' would widen it into a pattern, so such a check gets no rule:
+    agy cannot run it, delegate still runs it after each round.
     """
-    if not check or any(c in check for c in "()\n\r"):
+    if not check or any(c in check for c in "()*\n\r") or check.startswith("regex:"):
         return None
     return f"command({check})"
+
+
+def agy_state_dir(home: str | None = None) -> str:
+    return os.path.join(os.path.abspath(home or os.path.expanduser("~")), AGY_STATE_DIRS[0])
 
 
 def agy_token_files(home: str | None = None, env=None) -> list[str]:
     """The agy file token(s) in ~/.gemini/antigravity-cli, written by `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login`."""
     env = os.environ if env is None else env
-    state = os.path.join(os.path.abspath(home or os.path.expanduser("~")), AGY_STATE_DIRS[0])
+    state = agy_state_dir(home)
     explicit = env.get("DELEGATE_AGY_TOKEN_FILE")
     if explicit:
         path = explicit if os.path.isabs(explicit) else os.path.join(state, explicit)
-        return [path] if os.path.isfile(path) else []
+        # why: the token is copied into the sandbox, so the override must not point at any other host file
+        inside = _is_under(path, state) and os.path.realpath(path) != os.path.realpath(state)
+        return [path] if inside and os.path.isfile(path) else []
+    known = os.path.join(state, AGY_TOKEN_NAME)
+    if os.path.isfile(known) and not os.path.islink(known):
+        return [known]
     if not os.path.isdir(state):
         return []
     found = []
@@ -720,6 +734,52 @@ def agy_token_files(home: str | None = None, env=None) -> list[str]:
         if any(marker in data for marker in AGY_TOKEN_MARKERS):
             found.append(path)
     return found
+
+
+def agy_token_copy(tokens: list[str]) -> tuple[str, list[tuple[str, str]]]:
+    """(private dir, [(copy, token path)]): per-run 0600 copies bound at the token paths instead of the real files.
+
+    agy may refresh its token into the copy; the host file is never mounted, so a run cannot tamper with it.
+    """
+    tmp = tempfile.mkdtemp(prefix="delegate-agy-token-")
+    os.chmod(tmp, 0o700)
+    binds = []
+    for i, token in enumerate(tokens):
+        copy = os.path.join(tmp, f"{i}-{os.path.basename(token)}")
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(token, "rb") as src, os.fdopen(fd, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        binds.append((copy, token))
+    return tmp, binds
+
+
+def agy_token_cleanup(tmp: str | None, binds: list[tuple[str, str]], before: set[str]) -> None:
+    """Remove the private copies and any temp token file agy left beside a bound token (a failed rename)."""
+    if tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+    for _, token in binds:
+        state, base = os.path.dirname(token), os.path.basename(token)
+        try:
+            names = os.listdir(state)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(state, name)
+            if name.startswith(base) and path not in before and path != token and os.path.isfile(path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+
+def agy_state_snapshot(binds: list[tuple[str, str]]) -> set[str]:
+    out: set[str] = set()
+    for _, token in binds:
+        try:
+            out |= {os.path.join(os.path.dirname(token), n) for n in os.listdir(os.path.dirname(token))}
+        except OSError:
+            pass
+    return out
 
 
 def agy_rules(check: str | None, write: bool = True) -> str:
@@ -812,13 +872,14 @@ def agy_command(
     git_dirs: tuple[str, ...] | list[str] | None = None,
     home: str | None = None,
     mask_file: str | None = None,
-    token_files: tuple[str, ...] | list[str] | None = None,
+    token_binds: list[tuple[str, str]] | tuple = (),
 ) -> list[str]:
     """`agy -p` argv in print mode with JSON output, wrapped in bubblewrap unless --no-sandbox.
 
-    Inside bubblewrap the token file is bound read-only over the writable state directory.
+    Inside bubblewrap token_binds put private copies (agy_token_copy) over the token files in the state directory.
     """
-    tokens = (agy_token_files(home) if token_files is None else list(token_files)) if sandbox else []
+    token_binds = list(token_binds) if sandbox else []
+    tokens = [target for _, target in token_binds]
     model, effort = agy_model(spec)
     settings = agy_settings(cwd, plan=plan, write=write, check=check, git_dirs=git_dirs, token_files=tokens)
     cmd = [
@@ -848,7 +909,7 @@ def agy_command(
         binary=agy,
         mask_file=mask_file,
         state_dirs=AGY_STATE_DIRS,
-        ro_paths=tokens,
+        file_binds=token_binds,
     )
     return prefix + cmd
 
