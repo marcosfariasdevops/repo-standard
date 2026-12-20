@@ -290,6 +290,20 @@ class NewRepoTest(unittest.TestCase):
         self.assertEqual(path.read_bytes(), content)
         self.assertEqual((after.st_mtime_ns, after.st_ino), (before.st_mtime_ns, before.st_ino))
 
+    def test_antigravity_write_adds_entry_to_object_without_mcp_servers(self) -> None:
+        render = self._antigravity_repo()
+        path = self.repo / ".agents/mcp_config.json"
+        path.parent.mkdir(exist_ok=True)
+        for start in ({}, {"other": 1}):
+            path.write_text(json.dumps(start) + "\n")
+            self.assertNotEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+            proc = run(render + ["--write"], cwd=self.repo)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(path.read_text())
+            self.assertIn("run_check", data["mcpServers"])
+            self.assertEqual({k: v for k, v in data.items() if k != "mcpServers"}, start)
+            self.assertEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+
     def test_antigravity_command_execution_policy_is_opt_in_and_validated(self) -> None:
         render = self._antigravity_repo(with_server=False)
         cfg = self.repo / ".standard.toml"
