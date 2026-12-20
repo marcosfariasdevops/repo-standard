@@ -1745,6 +1745,16 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("no structured_output", json.loads(proc.stdout)["error"])
 
+        # A failed explore run whose text is valid JSON saves no report.json and keeps report.md.
+        failed = self._make_fake_agy("envelope(response=os.environ['TEST_EXPLORE'], status='ERROR', error='boom')\n")
+        proc = self._delegate(failed, "--explore", "--no-sandbox", "--json", env=env)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        entry = ledger.entries(str(self.repo))[-1]
+        self.assertNotIn(entry["status"], ledger.OK)
+        run_dir = Path(ledger.run_dir(str(self.repo), entry["id"]))
+        self.assertFalse((run_dir / "report.json").exists())
+        self.assertTrue((run_dir / "report.md").exists())
+
         # A review round without structured_output is recorded as an unclear verdict.
         calls.write_text("")
         noreview = self._make_fake_agy(
@@ -1756,7 +1766,10 @@ class DelegateFlowTest(unittest.TestCase):
             "    envelope()\n"
         )
         proc = self._delegate(noreview, "--review", "always", "--no-sandbox", "--json")
-        self.assertEqual(json.loads(proc.stdout)["review"]["verdict"], "unclear", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        review = json.loads(proc.stdout)["review"]
+        self.assertEqual(review["verdict"], "unclear", proc.stderr)
+        self.assertIn("no structured_output", review["error"])
 
     def test_agy_dry_run_wraps_in_bwrap_with_state_dir_only(self) -> None:
         home = self.tmp / "home"

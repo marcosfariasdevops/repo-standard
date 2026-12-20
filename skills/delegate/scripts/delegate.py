@@ -1202,7 +1202,8 @@ def _execute(
     rid = entry["id"]
     ledger.save_artifact(ledger_root, rid, "events.jsonl", "".join(events))
     ledger.save_artifact(ledger_root, rid, "report.md", text)
-    report = parse_report(text) if explore else None
+    # why: a failed run's text must not pass for a structured report; report.md keeps the raw text
+    report = parse_report(text) if explore and ledger.status(entry) in ledger.OK else None
     if report:
         ledger.save_artifact(ledger_root, rid, "report.json", json.dumps(report, indent=2))
         text = render_report(report)
