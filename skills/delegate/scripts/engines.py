@@ -344,13 +344,20 @@ def opencode_command(
     git_dirs: tuple[str, ...] | list[str] | None = None,
     home: str | None = None,
     mask_file: str | None = None,
+    acp: bool = False,
 ) -> list[str]:
-    """OpenCode run argv, wrapped in bubblewrap unless --no-sandbox."""
+    """OpenCode run argv, wrapped in bubblewrap unless --no-sandbox.
+
+    With acp the argv starts `opencode acp` in the same sandbox; the model, session and prompt then go over ACP.
+    """
     model = spec["model"]
     if spec.get("effort"):
         model = f"{model.split('#', 1)[0]}#{spec['effort']}"
-    cmd = [opencode, "run", "--standalone", "--auto", "--format", "json", "--archived", "-m", model]
-    cmd += (["-s", session] if session else []) + [prompt]
+    if acp:
+        cmd = [opencode, "acp"]
+    else:
+        cmd = [opencode, "run", "--standalone", "--auto", "--format", "json", "--archived", "-m", model]
+        cmd += (["-s", session] if session else []) + [prompt]
     if not sandbox:
         return cmd
     return (
@@ -2420,8 +2427,13 @@ def agy_command(
     stage: str | None = None,
     schema: str | None = None,
     box: str | None = None,
+    acp: bool = False,
 ) -> list[str]:
     """`agy -p` argv in print mode with JSON output, wrapped in bubblewrap unless --no-sandbox.
+
+    With acp the argv starts `agy acp` in the same sandbox layout. `agy acp` takes no --settings, so the wrapper
+    writes the same session settings over the sandbox's copy of settings.json (a file on the state tmpfs, never
+    copied back); the model, session and prompt go over ACP, and schema is not used.
 
     schema is the path of a JSON schema file for `--json-schema`: agy then returns the report as `structured_output`.
     Inside bubblewrap the file is bound read-only, because the skill may sit under the masked $HOME.
@@ -2454,6 +2466,8 @@ def agy_command(
     cmd += ["--conversation", session] if session else []
     cmd += ["--json-schema", schema] if schema else []
     cmd += ["-p", prompt + agy_rules(check, write)]
+    if acp:
+        cmd, schema = [agy, "acp"], None
     if not sandbox:
         return cmd
     prefix = sandbox_prefix(
@@ -2468,10 +2482,39 @@ def agy_command(
         state_dirs=(),
         extra_args=agy_state_layout(home, stage, box if sandbox else None) + (["--ro-bind", schema, schema] if schema else []),
     )
-    if stage:
+    if stage and acp:
+        # why: the host settings stay, overlaid with the session's keys as --settings would; permissions are replaced
+        overlay = _agy_host_settings(stage)
+        overlay.update(settings)
+        cmd = [
+            "/bin/sh",
+            "-c",
+            '/bin/cp -a "$1"/. "$2"/ && /bin/rm -f "$2"/settings.json && printf %s "$3" > "$2"/settings.json '
+            '&& shift 3 && exec "$@"',
+            "delegate-agy",
+            agy_stage_path(home),
+            state,
+            json.dumps(overlay, separators=(",", ":")),
+        ] + cmd
+    elif stage:
         # why: cp -a keeps the 0600 copies; they land as regular files on the state tmpfs, never as mounts
         cmd = ["/bin/sh", "-c", '/bin/cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "delegate-agy", agy_stage_path(home), state] + cmd
     return prefix + agy_workspace_masks(cwd) + cmd
+
+
+def _agy_host_settings(stage: str) -> dict:
+    """The staged copy of the host settings.json as an object, or {} when it is absent, too big or not an object."""
+    try:
+        fd = os.open(os.path.join(stage, "settings.json"), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return {}
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(AGY_STAGE_MAX_BYTES + 1)
+        data = json.loads(raw) if len(raw) <= AGY_STAGE_MAX_BYTES else None
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _agy_envelope(stdout: str) -> dict | None:

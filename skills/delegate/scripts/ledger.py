@@ -97,6 +97,7 @@ def new_entry(harness, tier, spec, *, read_only, base, handoff, scope, read_bloc
         "tier": tier,
         "model": spec["model"],
         "effort": spec.get("effort"),
+        "transport": spec.get("transport") or "cli",
         "read_only": read_only,
         "base": base,
         "handoff": handoff,

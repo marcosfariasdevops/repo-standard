@@ -21,6 +21,7 @@ import time
 import tomllib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import acp  # noqa: E402
 import engines  # noqa: E402
 import jobs as background  # noqa: E402
 import ledger  # noqa: E402
@@ -117,6 +118,7 @@ def route_entry(item, providers: dict, where: str) -> dict:
         effort = effort or "medium"
     if effort is not None and effort not in engines.EFFORTS:
         raise ValueError(f"{where}: effort {effort!r} is not one of {sorted(engines.EFFORTS)}")
+    transport = acp.check_transport(engine, p.get("transport"), f"provider {provider}")
     co_author = co_author or p.get("co_author")
     if co_author is not None and not CO_AUTHOR_RE.match(co_author.strip()):
         raise ValueError(f"{where}: co_author must be 'Name <email@domain>', got {co_author!r}")
@@ -127,6 +129,7 @@ def route_entry(item, providers: dict, where: str) -> dict:
         "provider": provider,
         "billing": p["billing"],
         "co_author": co_author.strip() if co_author else None,
+        "transport": transport,
     }
 
 
@@ -151,6 +154,8 @@ def load_routing(path: str, plan: str | None = None, env=None) -> tuple[str, dic
             raise ValueError(f"profile {name}, tier {tier}: no model")
         if len({s["engine"] for s in specs}) > 1:
             raise ValueError(f"profile {name}, tier {tier}: all models of a tier must run on one engine")
+        if len({s["transport"] for s in specs}) > 1:
+            raise ValueError(f"profile {name}, tier {tier}: all models of a tier must use one transport (cli or acp)")
         tiers[tier] = {
             **specs[0],
             "fallback": [s["model"] for s in specs[1:]],
@@ -358,11 +363,17 @@ def summary(entry: dict, patch: str, text: str, run_path: str, full: bool = Fals
         f"status: {state}"
         + (f" after {attempts} attempt(s)" if attempts else "")
         + ("" if state in ledger.OK else " - needs orchestrator"),
-        f"run: {entry['id']}  {entry['harness']} {entry['model']}{effort}  tier {entry['tier']}  {r.get('secs')}s  "
+        f"run: {entry['id']}  {entry['harness']}{'/acp' if entry.get('transport') == 'acp' else ''} "
+        f"{entry['model']}{effort}  tier {entry['tier']}  {r.get('secs')}s  "
         f"tokens in {r.get('input_tokens')} cached {r.get('cached_tokens')} out {r.get('output_tokens')}",
     ]
     if entry.get("error"):
         out.append(f"error: {entry['error']}")
+    permissions = entry.get("permissions")
+    if permissions:
+        rejected = permissions.get("rejected") or []
+        out.append(f"permissions (acp): {permissions.get('allowed', 0)} allowed, {len(rejected)} rejected")
+        out += [f"  rejected: {permission_line(d)}" for d in rejected[:5]]
     review = entry.get("review")
     if review:
         blocking = [f for f in review.get("findings") or [] if f.get("severity") == "blocking"]
@@ -403,6 +414,13 @@ def summary(entry: dict, patch: str, text: str, run_path: str, full: bool = Fals
     out += ["  " + x for x in body] or ["  (none)"]
     out.append(f"artifacts: {run_path}  (ledger.py show {entry['id']} --diff | --log | --check | --report)")
     return "\n".join(out)
+
+
+def permission_line(decision: dict) -> str:
+    """One rejected (or allowed) ACP permission request, for the run report."""
+    what = decision.get("command") or ", ".join(decision.get("paths") or []) or decision.get("title") or "-"
+    where = f" in {decision['round']}" if decision.get("round") else ""
+    return f"{decision.get('kind') or 'unknown'} {what}{where}: {decision.get('reason') or 'rejected'}"
 
 
 def parse_report(text: str) -> dict | None:
@@ -577,8 +595,11 @@ def current_depth(env=None) -> int:
 
 
 def run_engine(
-    cmd: list[str], cwd: str, timeout: int | None = None, env: dict | None = None
+    cmd, cwd: str, timeout: int | None = None, env: dict | None = None
 ) -> tuple[int, str, str, bool]:
+    """One engine round: a CLI argv, or an acp.Launch whose stdout is the round's ACP transcript."""
+    if isinstance(cmd, acp.Launch):
+        return acp.run(cmd, cwd, timeout, env=env or child_env(), on_start=lambda proc: ENGINE.__setitem__(slice(None), [proc]))
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -675,6 +696,9 @@ def engine_builders(
     write = not a.read_only
     plan = scoping.plan(cwd, unit_scope, read_block=not a.no_read_block) if unit_scope else None
 
+    def over_acp(argv, model_spec, message, thread, write, check):
+        return acp_launch(a.engine, argv, model_spec, message, thread, cwd, plan if write else None, write, check)
+
     if a.engine == "opencode":
         opencode = os.environ.get("OPENCODE_BIN") or shutil.which("opencode")
         bwrap = shutil.which("bwrap")
@@ -690,7 +714,8 @@ def engine_builders(
             return 3
 
         def build(model_spec, message, thread=None):
-            return engines.opencode_command(
+            over = acp.transport_of(model_spec) == "acp"
+            cmd = engines.opencode_command(
                 opencode or "opencode",
                 model_spec,
                 message,
@@ -701,10 +726,13 @@ def engine_builders(
                 bwrap=bwrap or "bwrap",
                 session=thread,
                 mask_file=mask_file,
+                acp=over,
             )
+            return over_acp(cmd, model_spec, message, thread, write, check) if over else cmd
 
         def build_review(model_spec, message):
-            return engines.opencode_command(
+            over = acp.transport_of(model_spec) == "acp"
+            cmd = engines.opencode_command(
                 opencode or "opencode",
                 model_spec,
                 message,
@@ -713,7 +741,9 @@ def engine_builders(
                 sandbox=not a.no_sandbox,
                 bwrap=bwrap or "bwrap",
                 mask_file=mask_file,
+                acp=over,
             )
+            return over_acp(cmd, model_spec, message, None, False, None) if over else cmd
 
         return build, build_review, engines.parse_opencode_events
 
@@ -795,7 +825,8 @@ def engine_builders(
                 return 2
 
         def build(model_spec, message, thread=None):
-            return engines.agy_command(
+            over = acp.transport_of(model_spec) == "acp"
+            cmd = engines.agy_command(
                 agy or "agy",
                 model_spec,
                 message,
@@ -810,10 +841,13 @@ def engine_builders(
                 stage=stage,
                 box=box.path if box is not None else None,
                 schema=EXPLORE_SCHEMA if explore else None,
+                acp=over,
             )
+            return over_acp(cmd, model_spec, message, thread, write, check) if over else cmd
 
         def build_review(model_spec, message):
-            return engines.agy_command(
+            over = acp.transport_of(model_spec) == "acp"
+            cmd = engines.agy_command(
                 agy or "agy",
                 model_spec,
                 message,
@@ -825,7 +859,9 @@ def engine_builders(
                 stage=stage,
                 box=box.path if box is not None else None,
                 schema=REVIEW_SCHEMA,
+                acp=over,
             )
+            return over_acp(cmd, model_spec, message, None, False, None) if over else cmd
 
         return build, build_review, engines.parse_agy_events
 
@@ -869,10 +905,47 @@ def engine_builders(
     return build, build_review, engines.parse_claude_events
 
 
-def parse_round(engine: str, parse, out: str, err: str, structured: bool = False) -> dict:
+def acp_launch(engine: str, argv, spec: dict, message: str, session, cwd: str, plan, write: bool, check) -> acp.Launch:
+    """The acp.Launch of one round: the sandboxed server argv, the model and effort to select, the prompt, and the
+    paths and check its permission answers allow."""
+    if engine == "agy":
+        model, effort = engines.agy_model(spec)
+    else:
+        model, _, suffix = spec["model"].partition("#")
+        effort = spec.get("effort") or suffix or None
+    root = os.path.realpath(cwd)
+    if plan is None:
+        roots, denied = [root], []
+    else:
+        roots = [os.path.realpath(os.path.join(cwd, p)) for p in plan["write"] + plan["outputs"]]
+        denied = [os.path.realpath(os.path.join(cwd, p)) for p in plan.get("deny_write", []) + plan.get("deny_read", [])]
+    # why: .git stays read-only for the server whatever the scope, as bubblewrap holds it
+    denied += [os.path.realpath(g) for g in engines.resolve_git_dirs(cwd)]
+    env = {}
+    if engine == "opencode":
+        env = {"OPENCODE_CONFIG_CONTENT": acp.OPENCODE_CONFIG, "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+    return acp.Launch(
+        argv=list(argv),
+        prompt=message + acp.rules(check, write),
+        model=model,
+        effort=effort,
+        session=session,
+        write=write,
+        check=check,
+        write_roots=roots if write else [],
+        deny_roots=denied,
+        env=env,
+        engine=engine,
+    )
+
+
+def parse_round(engine: str, parse, out: str, err: str, structured: bool = False, acp_round: bool = False) -> dict:
     """Parse one engine round; agy also reads stderr, where it reports tools it soft-denied with exit 0.
 
-    structured is set for a round that asked agy for a schema report (--json-schema)."""
+    structured is set for a round that asked agy for a schema report (--json-schema). An ACP round's out is its
+    transcript (acp.parse_transcript), whatever the engine."""
+    if acp_round:
+        return acp.parse_transcript(out, err, structured=structured)
     return parse(out, err, structured=structured) if engine == "agy" else parse(out)
 
 
@@ -1071,8 +1144,18 @@ def _execute(
 
     cmd = build(spec, prompt, session)
     if a.dry_run:
-        print(" ".join(cmd[:-1] + ["<handoff>"]))
+        if isinstance(cmd, acp.Launch):
+            effort = f" effort {cmd.effort}" if cmd.effort else ""
+            print(" ".join(cmd.argv) + f"  # ACP: model {cmd.model}{effort}, prompt <handoff>")
+        else:
+            print(" ".join(cmd[:-1] + ["<handoff>"]))
         return 0
+    if isinstance(cmd, acp.Launch) and a.engine == "agy" and a.no_sandbox:
+        print(
+            f"{NAME}: agy acp takes no --settings, and without the sandbox delegate does not write its session "
+            "settings; agy runs with the host settings.json, and only the requests it sends are answered from the scope",
+            file=sys.stderr,
+        )
     sandboxed = not a.no_sandbox if a.engine in BWRAP_ENGINES else True
     engine_env = child_env(allow_gh=allow_gh, sandboxed=sandboxed)
     if a.engine == "opencode" and unit_scope is not None:
@@ -1088,8 +1171,15 @@ def _execute(
     secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
     secrets += engines.agy_token_secrets(stage)
     if ledger_root is None or a.no_ledger:
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
-        result = parse_round(a.engine, parse, proc.stdout, proc.stderr, structured=explore)
+        if isinstance(cmd, acp.Launch):
+            rc, out, err, _ = run_engine(cmd, cwd, a.timeout or None, env=engine_env)
+            proc = subprocess.CompletedProcess(cmd.argv, rc, out, err)
+        else:
+            proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
+        result = parse_round(a.engine, parse, proc.stdout, proc.stderr, structured=explore, acp_round=isinstance(cmd, acp.Launch))
+        for decision in result.get("permissions") or []:
+            if not decision.get("allow"):
+                print(f"{NAME}: rejected {permission_line(decision)}", file=sys.stderr)
         if box is not None:
             box.session = result.get("session_id") or session  # why: execute() copies it back and validates it
         print(redact(result["text"], secrets))
@@ -1128,6 +1218,20 @@ def _execute(
             "fixes": getattr(a, "fixes", None) or [],
         }
     )
+    if entry["transport"] == "acp":
+        entry["permissions"] = {"allowed": 0, "rejected": []}
+
+    def note_permissions(result: dict, where: str) -> None:
+        """Count the allowed ACP permission requests and keep every rejected one (redacted) in the ledger."""
+        decisions = result.pop("permissions", None) or []
+        if not decisions:
+            return
+        record = entry.setdefault("permissions", {"allowed": 0, "rejected": []})
+        for decision in decisions:
+            if decision.get("allow"):
+                record["allowed"] += 1
+            elif len(record["rejected"]) < 50:
+                record["rejected"].append(json.loads(redact(json.dumps({**decision, "round": where}), secrets)))
     before = scoping.snapshot(cwd)
     started = time.monotonic()
     totals = {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "cost_usd": None, "turns": None, "tool_calls": 0}
@@ -1161,13 +1265,10 @@ def _execute(
         if not paths:
             return None
         patch_now = diff_of(cwd, paths)
-        rcode, rout, rerr, _ = run_engine(
-            build_review(review_spec, review_prompt(prompt, check, patch_now, paths)),
-            cwd,
-            a.timeout or None,
-            env=engine_env,
-        )
-        r = parse_round(a.engine, parse, rout, rerr, structured=True)
+        rcmd = build_review(review_spec, review_prompt(prompt, check, patch_now, paths))
+        rcode, rout, rerr, _ = run_engine(rcmd, cwd, a.timeout or None, env=engine_env)
+        r = parse_round(a.engine, parse, rout, rerr, structured=True, acp_round=isinstance(rcmd, acp.Launch))
+        note_permissions(r, f"review {len(reviews) + 1}")
         if r.pop("failed", False) and not rcode:
             rcode = 1
         r["text"] = redact(r["text"], secrets)
@@ -1196,7 +1297,8 @@ def _execute(
         code, out, err, timed_out = run_engine(cmd, cwd, a.timeout or None, env=engine_env)
         events.append(redact(out, secrets))
         stderr += redact(err, secrets)
-        result = parse_round(a.engine, parse, out, err, structured=explore)
+        result = parse_round(a.engine, parse, out, err, structured=explore, acp_round=isinstance(cmd, acp.Launch))
+        note_permissions(result, f"round {entry['rounds']}")
         # why: agy exits 0 on a soft-denied tool; its parser marks such a round failed
         if result.pop("failed", False) and not code:
             code = 1
