@@ -315,6 +315,7 @@ class NewRepoTest(unittest.TestCase):
             text = path.read_text()
             self.assertNotIn("commandExecutionPolicy", text, path.name)
             self.assertIn("cannot reach the network", text, path.name)
+            self.assertIn("not verified", text, path.name)
 
     def test_antigravity_command_execution_policy_is_opt_in_and_validated(self) -> None:
         render = self._antigravity_repo(with_server=False)
