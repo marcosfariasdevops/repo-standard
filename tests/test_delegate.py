@@ -438,6 +438,138 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(parsed["tool_calls"], 1)
         self.assertEqual(parsed["text"], "implemented")
 
+    def test_agy_command_bwrap_settings_and_resume(self) -> None:
+        home = self.tmp / "home"
+        state = home / ".gemini/antigravity-cli"
+        state.mkdir(parents=True)
+        (home / ".gemini/config").mkdir(parents=True)
+        (home / ".local/share/opencode").mkdir(parents=True)
+        bin_dir = home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        agy = bin_dir / "agy"
+        agy.write_text("binary\n")
+        agy.chmod(0o755)
+        spec = {"model": "gemini-4-carbon-medium", "effort": None}
+        plan = scoping.plan(str(self.repo), scoping.Scope(write=["src"], read=["docs"]))
+        cmd = engines.agy_command(
+            str(agy), spec, "implement", str(self.repo), plan=plan, check="pytest -q", session="conv_1", home=str(home)
+        )
+        self.assertEqual(os.path.basename(cmd[0]), "bwrap")
+        start = cmd.index(str(agy), 1)
+        prefix, body = cmd[:start], cmd[start:]
+        self.assertIn(str(home), [prefix[i + 1] for i, t in enumerate(prefix) if t == "--tmpfs"])
+        binds = [prefix[i + 1] for i, t in enumerate(prefix) if t == "--bind"]
+        self.assertIn(str(state), binds)
+        self.assertNotIn(str(home / ".local/share/opencode"), binds)
+        self.assertTrue(all(".gemini/config" not in t for t in prefix))
+        self.assertIn(str(bin_dir), [prefix[i + 1] for i, t in enumerate(prefix) if t == "--ro-bind"])
+        self.assertEqual(body[body.index("--output-format") + 1], "json")
+        self.assertEqual(body[body.index("--mode") + 1], "accept-edits")
+        self.assertEqual(body[body.index("--model") + 1], "gemini-4-carbon-medium")
+        self.assertEqual(body[body.index("--conversation") + 1], "conv_1")
+        self.assertIn("--no-server", body)
+        self.assertNotIn("--sandbox", body)
+        self.assertEqual(body[-2], "-p")
+        self.assertTrue(body[-1].startswith("implement"))
+        self.assertIn("`pytest -q`", body[-1])
+        settings = json.loads(body[body.index("--settings") + 1])
+        perms = settings["permissions"]
+        self.assertIn(f"write_file({self.repo / 'src'})", perms["allow"])
+        self.assertIn("command(pytest -q)", perms["allow"])
+        self.assertFalse(any("docs" in rule for rule in perms["allow"]))
+        for rule in ("mcp(*)", "read_url(*)", "command(git commit)", "command(git push)", f"write_file({self.repo / '.git'})"):
+            self.assertIn(rule, perms["deny"])
+        self.assertEqual(settings["trustedWorkspaces"], [])
+        self.assertFalse(settings["useG1Credits"])
+        self.assertFalse(settings["enableTerminalSandbox"])
+
+        review = engines.agy_command(str(agy), spec, "review", str(self.repo), write=False, sandbox=False)
+        self.assertEqual(review[0], str(agy))
+        review_perms = json.loads(review[review.index("--settings") + 1])["permissions"]
+        self.assertIn("write_file(*)", review_perms["deny"])
+        self.assertNotIn("allow", review_perms)
+        self.assertNotIn("--conversation", review)
+
+        self.assertEqual(engines.agy_model({"model": "gemini-4-carbon-medium", "effort": "high"}), ("gemini-4-carbon-high", None))
+        self.assertEqual(engines.agy_model({"model": "gemini-pro-orchestrator", "effort": "high"}), ("gemini-pro-orchestrator", "high"))
+        effort_cmd = engines.agy_command("agy", {"model": "gemini-pro-orchestrator", "effort": "low"}, "x", str(self.repo), sandbox=False)
+        self.assertEqual(effort_cmd[effort_cmd.index("--effort") + 1], "low")
+
+    def test_parse_agy_events_envelope_soft_deny_and_errors(self) -> None:
+        ok = json.dumps(
+            {
+                "conversation_id": "c-1",
+                "status": "SUCCESS",
+                "response": "done",
+                "duration_seconds": 12.7,
+                "num_turns": 1,
+                "usage": {
+                    "input_tokens": 19120,
+                    "output_tokens": 1093,
+                    "thinking_tokens": 791,
+                    "cache_read_tokens": 14119,
+                    "total_tokens": 20213,
+                },
+            }
+        )
+        parsed = engines.parse_agy_events(ok + "\n")
+        self.assertEqual(parsed["session_id"], "c-1")
+        self.assertEqual(parsed["text"], "done")
+        self.assertEqual((parsed["input_tokens"], parsed["cached_tokens"], parsed["output_tokens"]), (19120, 14119, 1093))
+        self.assertEqual(parsed["turns"], 1)
+        self.assertIsNone(parsed["error"])
+        self.assertFalse(parsed["failed"])
+
+        # Recorded from agy 1.6.1: a write outside the allowed paths, soft-denied with exit 0.
+        denied = json.dumps(
+            {
+                "conversation_id": "c-2",
+                "status": "SUCCESS",
+                "response": "",
+                "num_turns": 1,
+                "usage": {"input_tokens": 12905, "output_tokens": 272},
+                "denied_actions": [{"action": "write_file", "display_name": "Edit"}],
+            }
+        )
+        notice = (
+            'jetski: no output produced — a tool required the "write_file" permission that headless mode cannot '
+            "prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json\n"
+        )
+        soft = engines.parse_agy_events(denied, notice)
+        self.assertTrue(soft["failed"])
+        self.assertIn("soft-denied write_file (Edit)", soft["error"])
+        self.assertEqual(soft["session_id"], "c-2")
+        only_notice = dict(json.loads(ok), response="")
+        stderr_only = engines.parse_agy_events(json.dumps(only_notice), notice)
+        self.assertTrue(stderr_only["failed"])
+        self.assertIn("auto-denied", stderr_only["error"])
+
+        unknown = json.dumps(
+            {
+                "conversation_id": "",
+                "status": "ERROR",
+                "response": "",
+                "error": "invalid model selection: model nope is not recognized as a known model",
+                "num_turns": 0,
+                "usage": {"input_tokens": 0},
+            }
+        )
+        bad = engines.parse_agy_events(unknown)
+        self.assertTrue(bad["failed"])
+        self.assertIn("not recognized", bad["error"])
+        self.assertIsNone(bad["session_id"])
+        self.assertIn("WAITING", engines.parse_agy_events(json.dumps({"status": "WAITING"}))["error"])
+
+        auth = engines.parse_agy_events(
+            json.dumps({"status": "ERROR", "error": "authentication failed or timed out"}), "Authentication required.\n"
+        )
+        self.assertIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login", auth["error"])
+        self.assertEqual(delegate.classify_failure(auth["error"]), "auth")
+        none = engines.parse_agy_events("not json\n", "panic: boom\n")
+        self.assertTrue(none["failed"])
+        self.assertIn("no JSON envelope: panic: boom", none["error"])
+        stream = engines.parse_agy_events('{"event":"init"}\n{"event":"result","result":' + ok + "}\n")
+        self.assertEqual(stream["text"], "done")
 
 class DelegateFlowTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -1027,6 +1159,149 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(order, ["a", "b"])
         self.assertTrue(delegate.clash(units["a"], units["b"]))  # same tree
 
+    def _make_fake_agy(self, script_body: str) -> Path:
+        fake = self.tmp / "fake-agy"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "prompt = args[args.index('-p') + 1]\n"
+            "def envelope(response='done', conv='conv_1', status='SUCCESS', **extra):\n"
+            "    print(json.dumps({'conversation_id': conv, 'status': status, 'response': response, 'num_turns': 1,\n"
+            "        'usage': {'input_tokens': 10, 'output_tokens': 4, 'thinking_tokens': 1, 'cache_read_tokens': 6,\n"
+            "        'total_tokens': 14}, **extra}))\n" + script_body
+        )
+        fake.chmod(0o755)
+        return fake
+
+    def _delegate(self, fake: Path, *extra: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        prompt = self.tmp / "agy-handoff.md"
+        prompt.write_text("Set VALUE to 42.\n")
+        return run(
+            [
+                sys.executable,
+                str(DELEGATE_SCRIPTS / "delegate.py"),
+                "easy",
+                "--engine",
+                "agy",
+                "--prompt-file",
+                str(prompt),
+                "--cwd",
+                str(self.repo),
+                "--write",
+                "src",
+                *extra,
+            ],
+            cwd=self.repo,
+            env=clean_git_env({"AGY_BIN": str(fake), **(env or {})}),
+        )
+
+    def test_agy_dry_run_wraps_in_bwrap_with_state_dir_only(self) -> None:
+        home = self.tmp / "home"
+        (home / ".gemini/antigravity-cli").mkdir(parents=True)
+        (home / ".ssh").mkdir()
+        fake = self._make_fake_agy("")
+        proc = self._delegate(fake, "--dry-run", env={"HOME": str(home)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        line = proc.stdout.strip()
+        self.assertIn("bwrap ", line)
+        self.assertIn(f"--tmpfs {home} ", line)
+        self.assertIn(f"--bind {home}/.gemini/antigravity-cli {home}/.gemini/antigravity-cli", line)
+        self.assertNotIn(".ssh", line)
+        self.assertIn(f"{fake} --output-format json --mode accept-edits", line)
+        self.assertTrue(line.endswith("-p <handoff>"))
+
+    def test_agy_soft_deny_with_exit_zero_fails_the_run(self) -> None:
+        run(["git", "checkout", "-q", "-b", "feat/7-agy"], cwd=self.repo)
+        fake = self._make_fake_agy(
+            "open('src/app.py', 'w').write('VALUE = 42\\n')\n"
+            "envelope(response='', denied_actions=[{'action': 'command', 'display_name': 'Bash'}])\n"
+            "print('jetski: no output produced - a tool required the command permission that headless mode '\n"
+            "      'cannot prompt for, so it was auto-denied.', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        proc = self._delegate(fake, "--no-sandbox", "--json")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["status"], "engine_error")
+        self.assertIn("soft-denied command (Bash)", data["error"])
+        self.assertEqual(data["retries"], 0)
+
+    def test_agy_fix_round_resumes_conversation_and_records_usage(self) -> None:
+        run(["git", "checkout", "-q", "-b", "feat/8-agy"], cwd=self.repo)
+        calls = self.tmp / "agy-calls.jsonl"
+        fake = self._make_fake_agy(
+            "with open(os.environ['TEST_CALLS'], 'a') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "first = '--conversation' not in args\n"
+            "open('src/app.py', 'w').write('VALUE = 0\\n' if first else 'VALUE = 42\\n')\n"
+            "envelope(conv='conv_1')\n"
+        )
+        proc = self._delegate(
+            fake,
+            "--check",
+            "python3 -c 'import sys; sys.path.insert(0, \"src\"); import app; assert app.VALUE == 42'",
+            "--no-sandbox",
+            "--json",
+            env={"TEST_CALLS": str(calls)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["status"], "passed")
+        self.assertEqual(data["attempts"], 2)
+        argv = [json.loads(line) for line in calls.read_text().splitlines()]
+        self.assertNotIn("--conversation", argv[0])
+        self.assertEqual(argv[1][argv[1].index("--conversation") + 1], "conv_1")
+        self.assertEqual(data["result"]["session_id"], "conv_1")
+        self.assertEqual(data["result"]["input_tokens"], 20)
+        self.assertEqual(data["result"]["cached_tokens"], 12)
+        self.assertEqual(data["result"]["output_tokens"], 8)
+        self.assertEqual(data["result"]["turns"], 2)
+        self.assertEqual(data["harness"], "agy")
+
+    def test_agy_google_provider_routing_and_unknown_model(self) -> None:
+        routing = self.tmp / "agy-routing.toml"
+        routing.write_text(
+            'active = "agy"\n'
+            "[providers.google]\n"
+            'engine = "agy"\n'
+            'billing = "flat"\n'
+            "[profiles.agy]\n"
+            'easy = [{ provider = "google", model = "gemini-4-hydrogen-low" }]\n'
+            'medium = [{ provider = "google", model = "gemini-4-carbon-medium", effort = "high" }]\n'
+        )
+        _, tiers = delegate.load_routing(str(routing))
+        self.assertEqual(tiers["easy"]["engine"], "agy")
+        self.assertEqual(tiers["easy"]["billing"], "flat")
+        self.assertIsNone(tiers["easy"]["effort"])
+        self.assertEqual(tiers["medium"]["effort"], "high")
+        self.assertEqual(delegate.load_tiers(None, "agy")["hard"]["model"], "gemini-4-neon-high")
+
+        fake = self._make_fake_agy(
+            "model = args[args.index('--model') + 1]\n"
+            "envelope(response='', conv='', status='ERROR', error=f'invalid model selection: model {model} is not recognized')\n"
+            "sys.exit(1)\n"
+        )
+        proc = self._delegate(fake, "--no-sandbox", "--json", env={"DELEGATE_ROUTING": str(routing)})
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["status"], "engine_error")
+        self.assertIn("gemini-4-hydrogen-low is not recognized", data["error"])
+        self.assertEqual(data["provider"], "google")
+
+        exit_zero = self._make_fake_agy("envelope(response='', status='ERROR', error='model nope is not recognized')\n")
+        proc0 = self._delegate(exit_zero, "--no-sandbox", "--json")
+        self.assertEqual(proc0.returncode, 1, proc0.stderr)
+        self.assertIn("not recognized", json.loads(proc0.stdout)["error"])
+
+    def test_agy_write_outside_scope_fails_with_exit_4(self) -> None:
+        (self.repo / "other.txt").write_text("base\n")
+        run(["git", "add", "other.txt"], cwd=self.repo)
+        run(["git", "commit", "-q", "-m", "chore: other"], cwd=self.repo)
+        fake = self._make_fake_agy("open('other.txt', 'w').write('oops\\n')\nenvelope()\n")
+        proc = self._delegate(fake, "--no-sandbox")
+        self.assertEqual(proc.returncode, 4, proc.stderr)
+        self.assertIn("changed outside the write scope: other.txt", proc.stderr)
 
 class ScopeValidationTest(unittest.TestCase):
     def setUp(self) -> None:
