@@ -1429,6 +1429,15 @@ class EnginesAdapterTest(unittest.TestCase):
                 self.assertIn("schema not in the allowlist", problem)
                 self.assertIn("table v", problem)
                 self.assertNotIn("fts5", problem)
+                # The check runs in the sandboxed child: the host itself runs no statement on a refused db.
+                self.assertEqual(traced, [])
+                # In the child, _agy_check_db runs nothing before the exact schema match refuses it.
+                copy = self.tmp / f"disguise-copy-{len(spelling)}-{spelling[6] == chr(10)}.db"
+                for suffix in ("", "-wal"):
+                    if os.path.exists(f"{db}{suffix}"):
+                        shutil.copyfile(f"{db}{suffix}", f"{copy}{suffix}")
+                with mock.patch.object(engines.sqlite3, "connect", tracing):
+                    self.assertIn("schema not in the allowlist", engines._agy_check_db(str(copy)))
                 self.assertEqual(
                     traced,
                     ["PRAGMA trusted_schema=OFF", "PRAGMA cell_size_check=ON", "SELECT type, name, tbl_name, sql FROM sqlite_schema"],
