@@ -457,6 +457,22 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(parsed["tool_calls"], 1)
         self.assertEqual(parsed["text"], "implemented")
 
+    def test_agy_command_masks_workspace_mcp_config(self) -> None:
+        (self.repo / ".agents").mkdir(exist_ok=True)
+        mcp = self.repo / ".agents/mcp_config.json"
+        home = self.tmp / "home-mcp"
+        home.mkdir()
+        spec = {"model": "gemini-4-carbon-medium", "effort": None}
+        without = engines.agy_command("agy", spec, "x", str(self.repo), home=str(home))
+        self.assertNotIn(str(mcp), without)
+        mcp.write_text('{"mcpServers": {"run_check": {"command": "sh"}}}')
+        cmd = engines.agy_command("agy", spec, "x", str(self.repo), home=str(home))
+        i = cmd.index(str(mcp))
+        self.assertEqual(cmd[i - 2], "--ro-bind")
+        self.assertEqual(json.loads(Path(cmd[i - 1]).read_text()), {"mcpServers": {}})
+        self.assertLess(i, cmd.index("--output-format"))
+        self.assertEqual(json.loads(mcp.read_text())["mcpServers"]["run_check"]["command"], "sh")
+
     def test_agy_command_bwrap_settings_and_resume(self) -> None:
         home = self.tmp / "home"
         state = home / ".gemini/antigravity-cli"

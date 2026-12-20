@@ -50,7 +50,6 @@ MANAGED_GLOBS = (
     ".codex/agents/*.toml",
     ".agents/agents/*.md",
     ".agents/rules/*.md",
-    ".agents/mcp_config.json",
 )
 MANAGED_DIRS = (
     ".claude/agents",
@@ -198,6 +197,8 @@ def antigravity_text(entry: dict[str, str], adapters: dict) -> str:
         lines.append(f"model: {model}")
     policy = adapter_value(entry, "antigravity", "command_execution_policy", adapters)
     if policy:
+        if policy not in COMMAND_POLICIES:
+            raise ValueError(f"{entry['name']}: command_execution_policy {policy!r} is not one of {', '.join(COMMAND_POLICIES)}")
         lines.append(f"commandExecutionPolicy: {policy}")
     lines.append(f"tools: [{tools}]")
     lines.append("---")
@@ -211,12 +212,66 @@ MCP_CHECK_REL = "scripts/check/gate.sh"
 MCP_LAUNCH = 'root=$(git rev-parse --show-toplevel) && exec python3 "$root/%s" "$root" "sh %s"' % (MCP_SERVER_REL, MCP_CHECK_REL)
 
 
-def antigravity_mcp_config(root: Path) -> str | None:
-    """Workspace `.agents/mcp_config.json` exposing `run_check`; only where the repo ships both the server and the gate."""
+MCP_FILE = ".agents/mcp_config.json"
+MCP_KEY = "run_check"
+COMMAND_POLICIES = ("off", "auto", "eager", "sandbox")
+
+
+def antigravity_mcp_entry(root: Path, targets: list[str]) -> dict | None:
+    """The `run_check` server entry; only with the antigravity target and when the repo ships the server and the gate."""
+    if "antigravity" not in targets:
+        return None
     if not (root / MCP_SERVER_REL).is_file() or not (root / MCP_CHECK_REL).is_file():
         return None
-    config = {"mcpServers": {"run_check": {"command": "sh", "args": ["-c", MCP_LAUNCH]}}}
-    return json.dumps(config, indent=2) + "\n"
+    return {"command": "sh", "args": ["-c", MCP_LAUNCH]}
+
+
+def load_mcp(root: Path) -> tuple[dict | None, str | None]:
+    """The user's MCP file as a dict (None when absent) and a problem text when it cannot be managed."""
+    path = root / MCP_FILE
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text())
+    except ValueError as exc:
+        return None, f"{MCP_FILE} is not valid JSON ({exc}); left untouched"
+    servers = data.get("mcpServers", {}) if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        return None, f"{MCP_FILE} has no usable mcpServers object; left untouched"
+    return data, None
+
+
+def mcp_problems(root: Path, entry: dict | None) -> list[str]:
+    data, problem = load_mcp(root)
+    if problem:
+        return [problem]
+    current = (data or {}).get("mcpServers", {}).get(MCP_KEY)
+    if entry is not None and data is None:
+        return [f"missing {MCP_FILE}; run: python3 scripts/agents/render.py --write"]
+    if current != entry:
+        return [f"out of step: {MCP_FILE} entry {MCP_KEY}; run: python3 scripts/agents/render.py --write"]
+    return []
+
+
+def write_mcp(root: Path, entry: dict | None) -> None:
+    """Add, update or remove only the `run_check` key; every other key and server stays as the user wrote it."""
+    data, problem = load_mcp(root)
+    if problem:
+        print(f"agents: {problem}")
+        return
+    path = root / MCP_FILE
+    if entry is not None:
+        data = data if data is not None else {}
+        data.setdefault("mcpServers", {})[MCP_KEY] = entry
+    elif data is not None and MCP_KEY in data.get("mcpServers", {}):
+        del data["mcpServers"][MCP_KEY]
+        if data == {"mcpServers": {}}:
+            path.unlink()
+            return
+    else:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
 
 
 def rule_name(path: str) -> str:
@@ -238,9 +293,6 @@ def expected_files(root: Path) -> dict[str, str]:
             if "antigravity" in target_set:
                 out[f".agents/agents/{name}.md"] = antigravity_text(entry, adapters)
     if "antigravity" in target_set:
-        mcp = antigravity_mcp_config(root)
-        if mcp is not None:
-            out[".agents/mcp_config.json"] = mcp
         nested: list[str] = []
         for path in sorted(root.rglob("AGENTS.md")):
             rel = path.relative_to(root).as_posix()
@@ -277,12 +329,14 @@ def main() -> int:
         parser.error("use --write or --check")
     root = Path(__file__).resolve().parents[2]
     expected = expected_files(root)
+    mcp_entry = antigravity_mcp_entry(root, load_agent_settings(root)[0])
     if args.write:
         for pattern in MANAGED_GLOBS:
             for path in root.glob(pattern):
                 if path.relative_to(root).as_posix() not in expected:
                     path.unlink()
         prune_empty_dirs(root)
+        write_mcp(root, mcp_entry)
         for rel, text in expected.items():
             target = root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -296,6 +350,7 @@ def main() -> int:
             problems.append(f"missing {rel}; run: python3 scripts/agents/render.py --write")
         elif target.read_text() != text:
             problems.append(f"out of step: {rel}; edit .agents/roles or AGENTS.md and run: python3 scripts/agents/render.py --write")
+    problems += mcp_problems(root, mcp_entry)
     for pattern in MANAGED_GLOBS:
         for path in root.glob(pattern):
             rel = path.relative_to(root).as_posix()

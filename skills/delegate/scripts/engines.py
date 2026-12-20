@@ -112,6 +112,16 @@ def make_mask_file() -> str:
     return path
 
 
+def make_empty_mcp_file() -> str:
+    """A read-only `{"mcpServers": {}}` file to bind over a workspace mcp_config.json (agy denies mcp(*))."""
+    fd, path = tempfile.mkstemp(prefix="delegate-mcp-")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write('{"mcpServers": {}}\n')
+    os.chmod(path, 0o444)
+    atexit.register(_remove_quietly, path)
+    return path
+
+
 def _node_package_root(path: str) -> str | None:
     """Nearest node_modules/<pkg> (or @scope/<pkg>) directory enclosing path, if any."""
     parts = os.path.abspath(path).split(os.sep)
@@ -1067,6 +1077,10 @@ def agy_command(
     if stage:
         # why: cp -a keeps the 0600 copies; they land as regular files on the state tmpfs, never as mounts
         cmd = ["/bin/sh", "-c", '/bin/cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "delegate-agy", agy_stage_path(home), state] + cmd
+    # why: print mode loads <cwd>/.agents/mcp_config.json while settings deny mcp(*); hide its servers
+    mcp = os.path.join(cwd, ".agents", "mcp_config.json")
+    if os.path.isfile(mcp):
+        prefix += ["--ro-bind", make_empty_mcp_file(), mcp]
     return prefix + cmd
 
 
