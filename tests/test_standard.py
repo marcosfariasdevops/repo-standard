@@ -145,6 +145,44 @@ class NewRepoTest(unittest.TestCase):
         self.assertIn('globs: "pkg/**"', rule)
         self.assertTrue((self.repo / ".agents/rules/pkg.md").is_file())
         self.assertFalse((self.repo / ".agents/rules/templates-base.md").exists())
+        # No MCP config without the delegate server and the gate script.
+        self.assertFalse((self.repo / ".agents/mcp_config.json").exists())
+
+    def test_antigravity_mcp_config_drift(self) -> None:
+        cfg = self.repo / ".standard.toml"
+        cfg.write_text(cfg.read_text().replace('agents = ["claude", "codex"]', 'agents = ["claude", "codex", "antigravity"]'))
+        server = self.repo / "skills/delegate/scripts/run_check_mcp.py"
+        server.parent.mkdir(parents=True)
+        server.write_text("# stub\n")
+        gate = self.repo / "scripts/check/gate.sh"
+        gate.parent.mkdir(parents=True, exist_ok=True)
+        gate.write_text("exit 0\n")
+        render = [sys.executable, str(self.repo / "scripts/agents/render.py")]
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        path = self.repo / ".agents/mcp_config.json"
+        entry = json.loads(path.read_text())["mcpServers"]["run_check"]
+        self.assertEqual(entry["command"], "sh")
+        self.assertIn("run_check_mcp.py", entry["args"][1])
+        self.assertIn("scripts/check/gate.sh", entry["args"][1])
+        self.assertEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
+        path.write_text(path.read_text().replace("run_check", "other"))
+        proc = run(render + ["--check"], cwd=self.repo)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("out of step: .agents/mcp_config.json", proc.stdout)
+        # Disabling the target removes the generated file.
+        cfg.write_text(cfg.read_text().replace(', "antigravity"', ""))
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        self.assertFalse(path.exists())
+
+    def test_antigravity_command_execution_policy_is_opt_in(self) -> None:
+        cfg = self.repo / ".standard.toml"
+        text = cfg.read_text().replace('agents = ["claude", "codex"]', 'agents = ["claude", "codex", "antigravity"]')
+        cfg.write_text(text + '\n[agent_adapters.antigravity.deep]\ncommand_execution_policy = "unrestricted"\n')
+        render = [sys.executable, str(self.repo / "scripts/agents/render.py")]
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        deep = (self.repo / ".agents/agents/reviewer-deep.md").read_text()
+        self.assertIn("commandExecutionPolicy: unrestricted", deep)
+        self.assertNotIn("commandExecutionPolicy", (self.repo / ".agents/agents/reviewer-light.md").read_text())
 
     def test_check_passes_then_detects_drift(self) -> None:
         self.assertEqual(run([sys.executable, str(STANDARD), "check", str(self.repo)]).returncode, 0)

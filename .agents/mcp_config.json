@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "run_check": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "root=$(git rev-parse --show-toplevel) && exec python3 \"$root/skills/delegate/scripts/run_check_mcp.py\" \"$root\" \"sh scripts/check/gate.sh\""
+      ]
+    }
+  }
+}

@@ -50,6 +50,7 @@ MANAGED_GLOBS = (
     ".codex/agents/*.toml",
     ".agents/agents/*.md",
     ".agents/rules/*.md",
+    ".agents/mcp_config.json",
 )
 MANAGED_DIRS = (
     ".claude/agents",
@@ -195,11 +196,27 @@ def antigravity_text(entry: dict[str, str], adapters: dict) -> str:
     model = adapter_value(entry, "antigravity", "model", adapters)
     if model:
         lines.append(f"model: {model}")
+    policy = adapter_value(entry, "antigravity", "command_execution_policy", adapters)
+    if policy:
+        lines.append(f"commandExecutionPolicy: {policy}")
     lines.append(f"tools: [{tools}]")
     lines.append("---")
     lines.append(f"<!-- Generated from .agents/roles/{entry['role_file']} by scripts/agents/render.py: edit the role, never this file. -->")
     lines.append(entry["body"].rstrip())
     return "\n".join(lines) + "\n"
+
+
+MCP_SERVER_REL = "skills/delegate/scripts/run_check_mcp.py"
+MCP_CHECK_REL = "scripts/check/gate.sh"
+MCP_LAUNCH = 'root=$(git rev-parse --show-toplevel) && exec python3 "$root/%s" "$root" "sh %s"' % (MCP_SERVER_REL, MCP_CHECK_REL)
+
+
+def antigravity_mcp_config(root: Path) -> str | None:
+    """Workspace `.agents/mcp_config.json` exposing `run_check`; only where the repo ships both the server and the gate."""
+    if not (root / MCP_SERVER_REL).is_file() or not (root / MCP_CHECK_REL).is_file():
+        return None
+    config = {"mcpServers": {"run_check": {"command": "sh", "args": ["-c", MCP_LAUNCH]}}}
+    return json.dumps(config, indent=2) + "\n"
 
 
 def rule_name(path: str) -> str:
@@ -221,6 +238,9 @@ def expected_files(root: Path) -> dict[str, str]:
             if "antigravity" in target_set:
                 out[f".agents/agents/{name}.md"] = antigravity_text(entry, adapters)
     if "antigravity" in target_set:
+        mcp = antigravity_mcp_config(root)
+        if mcp is not None:
+            out[".agents/mcp_config.json"] = mcp
         nested: list[str] = []
         for path in sorted(root.rglob("AGENTS.md")):
             rel = path.relative_to(root).as_posix()
