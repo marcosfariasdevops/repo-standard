@@ -1318,8 +1318,10 @@ def _agy_check_db(path: str, allowed: frozenset = AGY_DB_SCHEMA, version: str | 
     The first statement on the db reads sqlite_schema, and every row must be byte-equal to one in `allowed`
     (AGY_DB_SCHEMA, plus the rows of the host copy a resume started from): a trigger, view, virtual table, CHECK,
     DEFAULT or expression index a run added would run inside unsandboxed host agy when the conversation is resumed.
-    No pragma, integrity check, table read or checkpoint runs before that passes, so no virtual-table module (FTS5's
-    xConnect, xIntegrity) ever runs on a run's data; schema loading itself never connects a module.
+    Only the two connection flag pragmas of _agy_connect (trusted_schema=OFF, cell_size_check=ON), which do not read
+    the file, run before the exact schema match; no pragma that reads the db, integrity check, table read or
+    checkpoint runs before it passes, so no virtual-table module (FTS5's xConnect, xIntegrity) ever runs on a run's
+    data; schema loading itself never connects a module.
     """
     try:
         con = _agy_connect(path)

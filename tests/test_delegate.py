@@ -1305,20 +1305,24 @@ class EnginesAdapterTest(unittest.TestCase):
                     plain.execute("SELECT count(*) FROM v").fetchall()
                 plain.close()
                 traced: list[str] = []
-                connect = engines._agy_connect
+                connect = sqlite3.connect
 
-                def tracing(path):
-                    con = connect(path)
+                def tracing(*args, **kwargs):
+                    con = connect(*args, **kwargs)
                     con.set_trace_callback(traced.append)
                     return con
 
                 box.session = "11111111-1111-4111-8111-111111111111"
-                with mock.patch.object(engines, "_agy_connect", tracing):
+                # Traced from the connect itself, so a statement added to _agy_connect later shows up here.
+                with mock.patch.object(engines.sqlite3, "connect", tracing):
                     [problem] = engines.agy_box_problems(box)
                 self.assertIn("schema not in the allowlist", problem)
                 self.assertIn("table v", problem)
                 self.assertNotIn("fts5", problem)
-                self.assertEqual(traced, ["SELECT type, name, tbl_name, sql FROM sqlite_schema"])
+                self.assertEqual(
+                    traced,
+                    ["PRAGMA trusted_schema=OFF", "PRAGMA cell_size_check=ON", "SELECT type, name, tbl_name, sql FROM sqlite_schema"],
+                )
 
     def test_agy_resumed_db_may_keep_the_host_copy_schema_but_no_executable_rows(self) -> None:
         home, state = self._agy_home("schemaresume")
@@ -3035,6 +3039,43 @@ class DelegateFlowTest(unittest.TestCase):
         # Nothing of the run reached the host: not the plants, not its valid db.
         self.assertEqual(_tree(state), before)
         self.assertFalse(boxes[0].exists())
+
+    def test_agy_resume_of_a_host_copy_with_extra_rows_warns_and_of_an_invalid_one_exits_3(self) -> None:
+        home, state = self._planting_home("resumeextrahome")
+        prompt = self.tmp / "agy-resume-extra.md"
+        prompt.write_text("Remember the word.\n")
+        conv = "11111111-1111-4111-8111-111111111111"
+        db = state / f"conversations/{conv}.db"
+        calls = []
+
+        def run_engine(cmd, cwd, timeout=None, env=None):
+            calls.append(cmd)
+            box_db = self._box_of(cmd) / f"conversations/{conv}.db"
+            if not box_db.exists():
+                _write_conversation(box_db, ["turn"])
+            envelope = {"conversation_id": conv, "status": "SUCCESS", "response": "ok", "usage": {}}
+            return 0, json.dumps(envelope), "", False
+
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual(code, 0, err)
+        first = ledger.entries(str(self.repo))[-1]["id"]
+        # A plain table the user's own host agy (or anything outside the sandbox) added: allowed, and reported.
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE legacy (x blob)")
+        con.close()
+        code, err, _ = self._agy_main(argv + ["--continue", first], {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual((code, len(calls)), (0, 2), err)
+        self.assertIn(f"the host copy of agy conversation {conv} has schema rows agy 1.6.1 does not write", err)
+        self.assertIn("may keep them unchanged: table legacy", err)
+        self.assertIn("a CHECK, a DEFAULT expression or an expression index", err)
+        # A host copy that is not valid SQLite refuses the resume before any round.
+        db.write_bytes(b"not a database" * 100)
+        code, err, _ = self._agy_main(argv + ["--continue", first], {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual((code, len(calls)), (3, 2), err)
+        self.assertIn(f"the host copy of agy conversation {conv} is not a valid SQLite database", err)
+        self.assertEqual(db.read_bytes(), b"not a database" * 100)
+        self.assertEqual(list((self.tmp / "xdg-run").glob("delegate-agy-*")), [])
 
     def test_agy_resume_pair_stages_and_copies_back_the_conversation(self) -> None:
         home, state = self._planting_home("resumeflowhome")

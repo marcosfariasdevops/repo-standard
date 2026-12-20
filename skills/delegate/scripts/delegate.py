@@ -970,7 +970,8 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
                     print(
                         f"{NAME}: the host copy of agy conversation {session} has schema rows agy "
                         f"{engines.AGY_DB_SCHEMA_VERSION} does not write; they were already on the host, so this resume "
-                        "may keep them unchanged: " + ", ".join(box.host_extra),
+                        "may keep them unchanged: " + ", ".join(box.host_extra) + ". A plain row can still hold a CHECK, a "
+                        "DEFAULT expression or an expression index: review that db if these rows are unexpected",
                         file=sys.stderr,
                     )
             except engines.AgyStateError as error:
