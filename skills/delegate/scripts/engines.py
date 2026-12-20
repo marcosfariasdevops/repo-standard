@@ -1978,6 +1978,136 @@ def _agy_put_tree(src_fd: int, dst_fd: int, label: str, copied: list[str]) -> No
             raise _AgyInstallError(path, error) from error
 
 
+_AGY_SETTLE = 0.05  # seconds a host open that raced the rename gets to reach its fd table before the last scan
+
+
+def _agy_lock(fd: int) -> None:
+    """An open file description write lock on the whole file (F_OFD_SETLK): BlockingIOError or PermissionError when
+    another process holds any POSIX lock on it. why: OFD locks, unlike classic POSIX ones, survive this process
+    closing another fd to the same file, and conflict with the classic locks SQLite takes."""
+    fcntl.fcntl(fd, fcntl.F_OFD_SETLK, struct.pack(_AGY_FLOCK, fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0))
+
+
+def _agy_hold(conv_fd: int, conv: str) -> dict[str, int] | None:
+    """Write-lock the host db, -wal and -shm that exist (by fd, whole file); None when any is locked elsewhere.
+
+    SQLite takes a lock on the db before it reads it or opens its WAL, and every open connection in WAL mode holds
+    one on the -shm, so while these are held no connection is open and none can start. A symlink, a non-regular file
+    or one this process cannot open read-write counts as in use. The caller closes the fds, which releases the locks.
+    """
+    held: dict[str, int] = {}
+    try:
+        for suffix in (".db", ".db-wal", ".db-shm"):
+            try:
+                fd = os.open(conv + suffix, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=conv_fd)
+            except FileNotFoundError:
+                continue
+            held[suffix] = fd
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise BlockingIOError(errno.EAGAIN, "not a regular file")
+            _agy_lock(fd)
+    except OSError:
+        for fd in held.values():
+            os.close(fd)
+        return None
+    return held
+
+
+def _agy_openers(fds: list[int]) -> list[int] | None:
+    """Pids of other processes holding any of the files of `fds` open (Linux /proc, matched by device and inode).
+
+    why: an idle connection in rollback-journal mode, or a host agy that opened the db and now waits on a lock,
+    holds no lock; only its fd shows it. None when /proc cannot be read (the caller then never replaces the db).
+    """
+    keys = {(st.st_dev, st.st_ino) for st in map(os.fstat, fds)}
+    if not keys:
+        return []
+    me = os.getpid()
+    found: list[int] = []
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit() and int(p) != me]
+    except OSError:
+        return None
+    for pid in pids:
+        try:
+            names = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue  # gone, or another user's (which cannot open the user's 0700 state dir)
+        for name in names:
+            try:
+                st = os.stat(f"/proc/{pid}/fd/{name}")
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) in keys:
+                found.append(pid)
+                break
+    return found
+
+
+def _agy_openers_text(openers: list[int] | None) -> str:
+    if openers is None:
+        return "cannot tell whether another process has it open: /proc is not readable"
+    return f"open in another process, pid {', '.join(map(str, openers))}"
+
+
+def _agy_swap_db(snap_conv: int, conv: str, conv_fd: int, held: dict[str, int], fds: list[int]) -> str | None:
+    """Rename the snapshot db over the host one while `held` keeps its old files locked; None, or why it was rolled back.
+
+    The new db is written under an O_EXCL temp name and locked before it gets the real name. The old db, -wal and -shm
+    get hard-linked backup names first; the old -wal and -shm are removed (a stale WAL would be replayed onto the new
+    db), the new db is renamed into place, and once a host open racing the rename has had _AGY_SETTLE to land, /proc
+    is scanned for any other process holding an old file open. One that did would go on writing into the old,
+    unlinked db once the locks are released, so the old files are renamed back (the host copy wins) and the run's
+    copy is discarded. With no host db, the new one is linked in only if none appeared meanwhile.
+    """
+    tmp = _agy_write_temp(snap_conv, conv + ".db", conv_fd)
+    backups: dict[str, str] = {}
+    restore = False
+    try:
+        new_fd = os.open(tmp, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=conv_fd)
+        fds.append(new_fd)
+        _agy_lock(new_fd)
+        if ".db" not in held:
+            try:
+                os.link(tmp, conv + ".db", src_dir_fd=conv_fd, dst_dir_fd=conv_fd, follow_symlinks=False)
+            except FileExistsError:
+                return "appeared on the host during the copy-back"
+            return None
+        stamp = f"delegate-old-{os.getpid()}-{time.time_ns()}"
+        for suffix, fd in held.items():
+            name = f".{conv}{suffix}.{stamp}"
+            os.link(conv + suffix, name, src_dir_fd=conv_fd, dst_dir_fd=conv_fd, follow_symlinks=False)
+            backups[suffix] = name
+            linked, old = os.lstat(name, dir_fd=conv_fd), os.fstat(fd)
+            if (linked.st_dev, linked.st_ino) != (old.st_dev, old.st_ino):
+                raise OSError(errno.ESTALE, f"{conv}{suffix} was replaced on the host during the copy-back")
+        restore = True
+        for suffix in (".db-wal", ".db-shm"):
+            try:
+                os.unlink(conv + suffix, dir_fd=conv_fd)
+            except FileNotFoundError:
+                pass
+        os.rename(tmp, conv + ".db", src_dir_fd=conv_fd, dst_dir_fd=conv_fd)
+        time.sleep(_AGY_SETTLE)
+        openers = _agy_openers(list(held.values()))
+        if openers is None or openers:
+            return f"{_agy_openers_text(openers)} during the copy-back: the host copy was restored"
+        restore = False
+        return None
+    finally:
+        if restore:
+            for suffix, name in backups.items():
+                try:
+                    os.rename(name, conv + suffix, src_dir_fd=conv_fd, dst_dir_fd=conv_fd)
+                except OSError:
+                    pass
+        for name in [tmp, *backups.values()]:
+            try:
+                os.unlink(name, dir_fd=conv_fd)
+            except OSError:
+                pass
+
+
 def _agy_install(box: AgyBox, snap: str) -> AgyCopyBack:
     """Copy the validated snapshot of the run's conversation into the host state dir, by fd only.
 
@@ -2016,12 +2146,18 @@ def _agy_install(box: AgyBox, snap: str) -> AgyCopyBack:
                 return AgyCopyBack(refused=[f"{step} (on the host: not writable)"])
         conv_fd, brain_fd = fds[-2], fds[-1]
         step = f"conversations/{conv}.db"
-        if _agy_in_use(conv_fd, conv):
-            return AgyCopyBack(kept=[f"conversations/{conv}.db (open in another agy process, an interactive session or `agy server`)"])
-        if _agy_host_keys(conv_fd, conv) != box.host.get(conv, dict.fromkeys(AGY_DB_SUFFIXES)):
-            return AgyCopyBack(kept=[f"conversations/{conv}.db (changed on the host during the run)"])
         if has_db and stat.S_ISDIR((_agy_lstat_key(conv_fd, conv + ".db") or [0, 0])[1]):
             return AgyCopyBack(refused=[f"conversations/{conv}.db (on the host: a directory)"])
+        # why: held from the in-use check to the rename, so no SQLite connection can start on the host copy meanwhile
+        held = _agy_hold(conv_fd, conv)
+        if held is None:
+            return AgyCopyBack(kept=[f"conversations/{conv}.db (open in another agy process, an interactive session or `agy server`)"])
+        fds += held.values()
+        if _agy_host_keys(conv_fd, conv) != box.host.get(conv, dict.fromkeys(AGY_DB_SUFFIXES)):
+            return AgyCopyBack(kept=[f"conversations/{conv}.db (changed on the host during the run)"])
+        openers = _agy_openers(list(held.values()))
+        if openers is None or openers:
+            return AgyCopyBack(kept=[f"conversations/{conv}.db ({_agy_openers_text(openers)})"])
         if has_brain:
             step = f"brain/{conv}"
             host_tree = None
@@ -2046,22 +2182,9 @@ def _agy_install(box: AgyBox, snap: str) -> AgyCopyBack:
             _agy_put_tree(src, dst, f"brain/{conv}", copied)
         if has_db:
             step, writing = f"conversations/{conv}.db", True
-            tmp = _agy_write_temp(snap_conv, conv + ".db", conv_fd)
-            try:
-                # why: a WAL or index left beside the old db would be replayed onto the new one; removed only once
-                # the new db is safely written, so a failed write leaves the old db and its WAL as they were
-                for suffix in (".db-wal", ".db-shm"):
-                    try:
-                        os.unlink(conv + suffix, dir_fd=conv_fd)
-                    except FileNotFoundError:
-                        pass
-                os.rename(tmp, conv + ".db", src_dir_fd=conv_fd, dst_dir_fd=conv_fd)
-            except BaseException:
-                try:
-                    os.unlink(tmp, dir_fd=conv_fd)
-                except OSError:
-                    pass
-                raise
+            why = _agy_swap_db(snap_conv, conv, conv_fd, held, fds)
+            if why:
+                return AgyCopyBack(copied=copied, kept=[f"conversations/{conv}.db ({why})"])
             copied.append(f"conversations/{conv}.db")
     except _AgyInstallError as error:
         return AgyCopyBack(copied=copied, failed=[f"{error.label} ({error.strerror})"])

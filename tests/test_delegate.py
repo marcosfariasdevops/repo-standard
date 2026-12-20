@@ -1316,6 +1316,89 @@ class EnginesAdapterTest(unittest.TestCase):
                     if not rel.endswith(("-wal", "-shm")):
                         self.assertEqual(_tree(state)[rel], value, rel)
 
+    def test_agy_copy_back_never_loses_a_host_open_racing_the_rename(self) -> None:
+        conv = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        writer = (
+            "import sqlite3, sys\n"
+            "con = sqlite3.connect(sys.argv[1], timeout=30)\n"
+            "print('open', flush=True)\n"
+            "con.execute(\"INSERT INTO steps (step_payload) VALUES ('host write')\")\n"
+            "con.commit()\n"
+            "print('done', flush=True)\n"
+        )
+        home, state = self._agy_home("racehome")
+        db = state / f"conversations/{conv}.db"
+        _write_conversation(db, ["first"])
+        box = self._box(home, session=conv)
+        _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
+        procs: list[subprocess.Popen] = []
+        real_write = engines._agy_write_temp
+
+        def racing(src_fd, name, dst_fd):
+            # A host agy opens the conversation after the in-use check and before the rename.
+            if name.endswith(".db") and not procs:
+                procs.append(subprocess.Popen([sys.executable, "-c", writer, str(db)], stdout=subprocess.PIPE, text=True))
+                self.addCleanup(lambda: (procs[0].kill(), procs[0].wait(), procs[0].stdout.close()))
+                self.assertEqual(procs[0].stdout.readline().strip(), "open")
+            return real_write(src_fd, name, dst_fd)
+
+        with mock.patch.object(engines, "_agy_write_temp", side_effect=racing):
+            result = engines.agy_copy_back(box)
+        self.assertEqual((result.copied, result.refused, result.failed), ([], [], []))
+        [kept] = result.kept
+        self.assertIn(f"conversations/{conv}.db (open in another process, pid {procs[0].pid} during the copy-back", kept)
+        self.assertIn("the host copy was restored", kept)
+        # The host session was held back by the locks, then wrote into the restored host copy: nothing is lost.
+        self.assertEqual(procs[0].stdout.readline().strip(), "done")
+        self.assertEqual(procs[0].wait(timeout=30), 0)
+        self.assertEqual(_read_conversation(db), ["first", "host write"])
+        self.assertEqual([n for n in os.listdir(state / "conversations") if "delegate" in n], [])
+
+    def test_agy_copy_back_keeps_a_host_copy_open_without_a_lock_or_appearing_meanwhile(self) -> None:
+        conv = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        # An open fd and no lock (an idle rollback-journal connection): seen before anything is written.
+        home, state = self._agy_home("idlehome")
+        db = state / f"conversations/{conv}.db"
+        _write_conversation(db, ["first"])
+        box = self._box(home, session=conv)
+        _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
+        (Path(box.path) / f"brain/{conv}").mkdir(exist_ok=True)
+        (Path(box.path) / f"brain/{conv}/plan.md").write_text("run plan")
+        idle = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; f = open(sys.argv[1], 'rb'); print('open', flush=True); time.sleep(60)", str(db)],
+            stdout=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(lambda: (idle.kill(), idle.wait(), idle.stdout.close()))
+        self.assertEqual(idle.stdout.readline().strip(), "open")
+        before = _tree(state)
+        result = engines.agy_copy_back(box)
+        self.assertEqual((result.copied, result.refused, result.failed), ([], [], []))
+        self.assertEqual(result.kept, [f"conversations/{conv}.db (open in another process, pid {idle.pid})"])
+        self.assertEqual(_tree(state), before)
+        # /proc unreadable: nothing can prove the db is closed, so it is kept.
+        idle.kill()
+        with mock.patch.object(engines, "_agy_openers", return_value=None):
+            self.assertIn("/proc is not readable", engines.agy_copy_back(box).kept[0])
+        self.assertEqual(_tree(state), before)
+        # A new conversation id a host session creates during the copy-back is never replaced.
+        home, state = self._agy_home("appearhome")
+        box = self._box(home)
+        box.session = conv
+        _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
+        real_write = engines._agy_write_temp
+
+        def appearing(src_fd, name, dst_fd):
+            tmp = real_write(src_fd, name, dst_fd)
+            if name.endswith(".db"):
+                _write_conversation(state / f"conversations/{conv}.db", ["host"])
+            return tmp
+
+        with mock.patch.object(engines, "_agy_write_temp", side_effect=appearing):
+            result = engines.agy_copy_back(box)
+        self.assertEqual(result.kept, [f"conversations/{conv}.db (appeared on the host during the copy-back)"])
+        self.assertEqual(_read_conversation(state / f"conversations/{conv}.db"), ["host"])
+        self.assertEqual([n for n in os.listdir(state / "conversations") if "delegate" in n], [])
+
     def test_agy_copy_back_never_writes_through_a_host_symlink(self) -> None:
         home, state = self._agy_home("hostlinkhome")
         outside = self.tmp / "hostlink-outside"
