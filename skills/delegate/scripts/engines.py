@@ -920,14 +920,14 @@ def _agy_key(st: os.stat_result, entry: str, dir_fd: int) -> list:
     return key
 
 
-def agy_suspects(home: str | None = None) -> dict[str, list[int]]:
+def agy_suspects(home: str | None = None) -> dict[str, list]:
     """Every entry in the writable state dirs that host agy could load or follow, mapped to its identity key.
 
     Suspect: symlinks, device files, FIFOs and sockets, files with any exec bit, and files named like config or
     code host agy loads (AGY_RW_DENY_NAMES, *.so). Regular data files of any other name are agy's own.
     """
     state = agy_state_dir(home)
-    found: dict[str, list[int]] = {}
+    found: dict[str, list] = {}
     for name in AGY_RW_DIRS:
         root = os.path.join(state, name)
         if os.path.islink(root) or not os.path.isdir(root):
@@ -1009,6 +1009,9 @@ def _agy_move(src_fd: int, name: str, dst_fd: int, dest: str) -> None:
     elif stat.S_ISREG(st.st_mode):
         src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=src_fd)
         try:
+            # why: the entry may have been swapped for a FIFO or device since the lstat; never read one
+            if not stat.S_ISREG(os.fstat(src).st_mode):
+                raise OSError(errno.EXDEV, "cannot copy a special file across filesystems", name)
             dst = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dst_fd)
             try:
                 with os.fdopen(src, "rb", closefd=False) as fin, os.fdopen(dst, "wb", closefd=False) as fout:
@@ -1024,10 +1027,14 @@ def _agy_move(src_fd: int, name: str, dst_fd: int, dest: str) -> None:
     os.unlink(name, dir_fd=src_fd)
 
 
-def agy_quarantine(paths: list[str], home: str | None = None, target: str | None = None) -> str:
+def agy_quarantine(
+    paths: list[str], home: str | None = None, target: str | None = None
+) -> tuple[list[str], str | None]:
     """Move `paths` out of agy's state into a quarantine dir (every level 0700), which nothing loads.
 
-    Returns that dir, `target` or a fresh one. Each entry is reached through directory fds opened without
+    Returns (the paths actually removed, moved or deleted; the quarantine dir, `target` or a fresh one, or None
+    when nothing was moved into it). A path it could not reach or remove is left out, so the caller can retry
+    and report it. Each entry is reached through directory fds opened without
     following symlinks, so a parent swapped for a symlink after the scan is skipped (agy_scan_persisted's next
     pass finds the symlink itself) and the move or delete never acts on a path outside the state dir. An entry
     that can be neither moved nor copied is deleted, so it never stays where host agy loads it.
@@ -1035,11 +1042,13 @@ def agy_quarantine(paths: list[str], home: str | None = None, target: str | None
     state = agy_state_dir(home)
     # why: UTC, like ledger ids, so quarantine dirs and ledger entries sort and match on one clock
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f"-{os.getpid()}-{time.monotonic_ns() % 1000000}"
-    target = target or agy_delegate_dir(home, os.path.join("quarantine", stamp))
+    where = target or agy_delegate_dir(home, os.path.join("quarantine", stamp))
+    removed: list[str] = []
+    moved = False
     try:
         state_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
-        return target
+        return removed, target
     try:
         for path in paths:
             rel = os.path.relpath(path, state)
@@ -1048,7 +1057,7 @@ def agy_quarantine(paths: list[str], home: str | None = None, target: str | None
             except OSError:
                 continue
             try:
-                dest = os.path.join(target, rel)
+                dest = os.path.join(where, rel)
                 try:
                     _agy_private_dirs(os.path.dirname(dest), home)
                     dest_fd = _agy_open_dir(os.path.dirname(dest))
@@ -1056,37 +1065,44 @@ def agy_quarantine(paths: list[str], home: str | None = None, target: str | None
                         _agy_move(parent, name, dest_fd, os.path.basename(dest))
                     finally:
                         os.close(dest_fd)
+                    moved = True
                 except OSError:
                     try:
                         os.unlink(name, dir_fd=parent)
                     except OSError:
-                        pass
+                        continue
+                removed.append(path)
             finally:
                 os.close(parent)
     finally:
         os.close(state_fd)
-    return target
+    return removed, (where if moved else target)
 
 
 AGY_SCAN_PASSES = 3
 
 
-def agy_scan_persisted(home: str | None = None, baseline: dict | None = None) -> tuple[list[str], str | None]:
-    """Quarantine the suspect entries a run left in the writable state dirs; return (paths, quarantine dir).
+def agy_scan_persisted(
+    home: str | None = None, baseline: dict | None = None
+) -> tuple[list[str], str | None, list[str]]:
+    """Quarantine the suspect entries a run left in the writable state dirs.
 
+    Returns (paths removed, quarantine dir or None if nothing was moved, suspect paths still in place).
     `baseline` is agy_suspects() taken before the run: entries in it, unchanged at the same path, were there
-    before the run (host agy's own) and stay. Rescans until a pass finds nothing new (at most AGY_SCAN_PASSES),
-    so a directory swapped for a symlink between scan and move is caught as the symlink it became. Idempotent.
+    before the run (host agy's own) and stay. Each pass rescans, so an entry skipped because its parent was
+    swapped for a symlink is retried at its path (restored or not) and the swapped-in symlink is caught too;
+    after AGY_SCAN_PASSES a last scan names what is still in place. Idempotent.
     """
-    found: list[str] = []
+    removed: list[str] = []
     where = None
     for _ in range(AGY_SCAN_PASSES):
-        bad = [path for path in agy_find_persisted(home, baseline) if path not in found]
+        bad = agy_find_persisted(home, baseline)
         if not bad:
-            break
-        where = agy_quarantine(bad, home, where)
-        found += bad
-    return sorted(found), where
+            return sorted(removed), where, []
+        gone, target = agy_quarantine(bad, home, where)
+        where = where or target
+        removed += [path for path in gone if path not in removed]
+    return sorted(removed), where, agy_find_persisted(home, baseline)
 
 
 AGY_JOURNAL = re.compile(r"run-\d+-\d+\.json")
@@ -1185,11 +1201,15 @@ def agy_recover(home: str | None = None, warn=None) -> tuple[list[str], str | No
         bad: set[str] = set()
         for _path, _fd, baseline in stale:
             bad.update(agy_find_persisted(home, baseline))
-        paths = sorted(bad)
-        where = agy_quarantine(paths, home) if paths else None
+        removed, where = agy_quarantine(sorted(bad), home) if bad else ([], None)
+        left = sorted({path for _path, _fd, baseline in stale for path in agy_find_persisted(home, baseline)})
+        if left:
+            # why: keep the journals, so the next run's recovery retries what this one could not remove
+            warn("delegate: could not quarantine, still in place (remove them before running host agy): " + ", ".join(left))
+            return sorted(removed), where
         for path, _fd, _baseline in stale:
             _remove_quietly(path)
-        return paths, where
+        return sorted(removed), where
     finally:
         for _path, fd, _baseline in stale:
             os.close(fd)

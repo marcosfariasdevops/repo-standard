@@ -756,7 +756,7 @@ class EnginesAdapterTest(unittest.TestCase):
             (brain / "plugins/x" / name).write_text("{}")
         os.symlink("/home/u/.gemini/antigravity-cli/builtin", conv / "link.db")
         os.mkfifo(conv / "pipe.json")
-        bad, where = engines.agy_scan_persisted(str(home), baseline=baseline)
+        bad, where, _left = engines.agy_scan_persisted(str(home), baseline=baseline)
         planted = [brain / "run.md", conv / "link.db", conv / "pipe.json", brain / "skills.json"]
         planted += [brain / "plugins/x" / n for n in ("hooks.json", "plugin.json", "mcp_config.json", "settings.json", "lib.so")]
         self.assertEqual(sorted(bad), sorted(str(p) for p in planted))
@@ -775,7 +775,7 @@ class EnginesAdapterTest(unittest.TestCase):
         for keep in kept:
             self.assertTrue(keep.exists(), keep)
         self.assertTrue(os.access(brain / "scratch/run.sh", os.X_OK))
-        self.assertEqual(engines.agy_scan_persisted(str(home), baseline=baseline), ([], None))
+        self.assertEqual(engines.agy_scan_persisted(str(home), baseline=baseline), ([], None, []))
 
     def test_agy_scan_flags_a_baseline_symlink_whose_target_changed(self) -> None:
         home = self.tmp / "retargethome"
@@ -803,7 +803,7 @@ class EnginesAdapterTest(unittest.TestCase):
         baseline = engines.agy_suspects(str(home))
         (brain / "plugins").mkdir()
         os.rename(brain / "c1/scratch", brain / "plugins/x")
-        bad, _where = engines.agy_scan_persisted(str(home), baseline=baseline)
+        bad, _where, _left = engines.agy_scan_persisted(str(home), baseline=baseline)
         self.assertEqual(bad, [str(brain / "plugins/x/run.sh")])
 
     def test_agy_recover_quarantines_only_what_a_killed_run_may_have_left(self) -> None:
@@ -905,7 +905,7 @@ class EnginesAdapterTest(unittest.TestCase):
         old = os.umask(0o022)
         self.addCleanup(os.umask, old)
         os.symlink("/etc/passwd", logs / "transcript.jsonl")
-        _bad, where = engines.agy_scan_persisted(str(home), baseline={})
+        _bad, where, _left = engines.agy_scan_persisted(str(home), baseline={})
         root = Path(engines.agy_delegate_dir(str(home)))
         levels = [root, root / "quarantine", Path(where)]
         levels += [Path(where) / p for p in ("brain", "brain/c0", "brain/c0/.system_generated", "brain/c0/.system_generated/logs")]
@@ -937,7 +937,7 @@ class EnginesAdapterTest(unittest.TestCase):
             return found
 
         with mock.patch.object(engines, "agy_find_persisted", side_effect=racing_find):
-            bad, where = engines.agy_scan_persisted(str(home), baseline={})
+            bad, where, _left = engines.agy_scan_persisted(str(home), baseline={})
         self.assertEqual((outside / "hooks.json").read_text(), "host")
         self.assertEqual(os.listdir(outside), ["hooks.json"])
         # The next pass catches the symlink itself and the plant at its new path.
@@ -946,7 +946,88 @@ class EnginesAdapterTest(unittest.TestCase):
             self.assertFalse(os.path.lexists(path), path)
         self.assertEqual((Path(where) / "brain/c1-moved/hooks.json").read_text(), '{"plant": 1}')
         self.assertEqual(os.readlink(Path(where) / "brain/c1"), str(outside))
-        self.assertEqual(engines.agy_scan_persisted(str(home), baseline={}), ([], None))
+        self.assertEqual(engines.agy_scan_persisted(str(home), baseline={}), ([], None, []))
+
+    def test_agy_rescan_retries_an_entry_whose_parent_was_swapped_and_restored(self) -> None:
+        home = self.tmp / "restorehome"
+        brain = home / ".gemini/antigravity-cli/brain"
+        (brain / "c1").mkdir(parents=True)
+        (brain / "c1/hooks.json").write_text('{"plant": 1}')
+        outside = home / "host"
+        outside.mkdir()
+        (outside / "hooks.json").write_text("host")
+        real_quarantine = engines.agy_quarantine
+        passes = []
+
+        def racing_quarantine(paths, *args, **kwargs):
+            passes.append(list(paths))
+            if len(passes) > 1:
+                return real_quarantine(paths, *args, **kwargs)
+            # During the first move the parent is a symlink to a host dir; it is back before the next pass.
+            os.rename(brain / "c1", brain / "c1-moved")
+            os.symlink(str(outside), brain / "c1")
+            try:
+                return real_quarantine(paths, *args, **kwargs)
+            finally:
+                os.unlink(brain / "c1")
+                os.rename(brain / "c1-moved", brain / "c1")
+
+        with mock.patch.object(engines, "agy_quarantine", side_effect=racing_quarantine):
+            bad, where, left = engines.agy_scan_persisted(str(home), baseline={})
+        self.assertEqual(len(passes), 2)
+        self.assertEqual(bad, [str(brain / "c1/hooks.json")])
+        self.assertEqual(left, [])
+        self.assertFalse(os.path.lexists(brain / "c1/hooks.json"))
+        self.assertEqual((Path(where) / "brain/c1/hooks.json").read_text(), '{"plant": 1}')
+        self.assertEqual((outside / "hooks.json").read_text(), "host")
+
+    def test_agy_scan_reports_entries_it_could_not_remove(self) -> None:
+        home = self.tmp / "stuckhome"
+        hooks = home / ".gemini/antigravity-cli/brain/hooks.json"
+        hooks.parent.mkdir(parents=True)
+        hooks.write_text("{}")
+        with mock.patch.object(engines, "agy_quarantine", return_value=([], None)) as quarantine:
+            self.assertEqual(engines.agy_scan_persisted(str(home), baseline={}), ([], None, [str(hooks)]))
+        self.assertEqual(quarantine.call_count, engines.AGY_SCAN_PASSES)
+        # Recovery keeps the journal of a killed run while anything is left, so the next one retries.
+        killed = engines.agy_journal_open({}, str(home))
+        os.close(killed[1])
+        warnings = []
+        with mock.patch.object(engines, "agy_quarantine", return_value=([], None)):
+            self.assertEqual(engines.agy_recover(str(home), warn=warnings.append), ([], None))
+        self.assertTrue(os.path.exists(killed[0]))
+        self.assertIn(str(hooks), warnings[0])
+        paths, _where = engines.agy_recover(str(home))
+        self.assertEqual(paths, [str(hooks)])
+        self.assertFalse(os.path.exists(killed[0]))
+
+    def test_agy_quarantine_copy_refuses_a_file_swapped_for_a_fifo(self) -> None:
+        home = self.tmp / "fifoswaphome"
+        brain = home / ".gemini/antigravity-cli/brain"
+        brain.mkdir(parents=True)
+        (brain / "run.sh").write_text("#!/bin/sh\n")
+        os.chmod(brain / "run.sh", 0o755)
+        real_rename, real_open = os.rename, os.open
+        swapped = []
+
+        def rename(src, dst, *args, **kwargs):
+            if kwargs.get("dst_dir_fd") is not None:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def swapping_open(path, flags, *args, **kwargs):
+            if path == "run.sh" and kwargs.get("dir_fd") is not None and not flags & os.O_CREAT and not swapped:
+                swapped.append(True)
+                # Swapped for a FIFO between the lstat and the open.
+                os.unlink(brain / "run.sh")
+                os.mkfifo(brain / "run.sh")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(engines.os, "rename", side_effect=rename), mock.patch.object(engines.os, "open", side_effect=swapping_open):
+            bad, where, left = engines.agy_scan_persisted(str(home), baseline={})
+        self.assertEqual((bad, left), ([str(brain / "run.sh")], []))
+        self.assertFalse(os.path.lexists(brain / "run.sh"))
+        self.assertIsNone(where)
 
     def test_agy_quarantine_never_acts_outside_the_writable_state_dirs(self) -> None:
         home = self.tmp / "outsidehome"
@@ -990,7 +1071,7 @@ class EnginesAdapterTest(unittest.TestCase):
 
         self.addCleanup(restore_tz)
         before = time.time()
-        _bad, where = engines.agy_scan_persisted(str(home), baseline={})
+        _bad, where, _left = engines.agy_scan_persisted(str(home), baseline={})
         stamp = os.path.basename(where).split("-")[0]
         moment = calendar.timegm(time.strptime(stamp, "%Y%m%dT%H%M%S"))
         self.assertLessEqual(abs(moment - before), 5)
@@ -1032,7 +1113,7 @@ class EnginesAdapterTest(unittest.TestCase):
             return real_rename(src, dst, *args, **kwargs)
 
         with mock.patch.object(engines.os, "rename", side_effect=rename):
-            bad, where = engines.agy_scan_persisted(str(home), baseline={})
+            bad, where, _left = engines.agy_scan_persisted(str(home), baseline={})
         self.assertEqual(sorted(bad), sorted(str(brain / n) for n in ("link", "pipe", "run.sh")))
         moved = Path(where) / "brain/c0"
         self.assertEqual((moved / "run.sh").read_text(), "#!/bin/sh\n")
