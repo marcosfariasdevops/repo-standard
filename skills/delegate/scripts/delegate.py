@@ -853,8 +853,11 @@ PERSISTED_MESSAGE = "agy left files host agy would load in its persistent state;
 
 
 class _SigtermGuard:
-    """SIGTERM handler for a sandboxed agy run: the first signal becomes SystemExit so execute()'s finally scans
-    agy's state; any later one, or one during that cleanup, is held until the previous handler is back."""
+    """SIGTERM and SIGINT handler for a sandboxed agy run: the first signal becomes SystemExit (SIGTERM) or
+    KeyboardInterrupt (SIGINT) so execute()'s finally scans agy's state; any later one, or one during that
+    cleanup, is held until the previous handlers are back."""
+
+    SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
     def __init__(self):
         self.fired = False
@@ -867,19 +870,22 @@ class _SigtermGuard:
             self.pending = signum
             return
         self.fired = True
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
         raise SystemExit(128 + signum)
 
     def install(self) -> bool:
         try:
-            self.previous = signal.signal(signal.SIGTERM, self)
+            self.previous = {signum: signal.signal(signum, self) for signum in self.SIGNALS}
         except ValueError:  # why: not the main thread; job mode installs its own handler
             return False
         return True
 
     def restore(self) -> None:
-        signal.signal(signal.SIGTERM, self.previous)
+        for signum, previous in self.previous.items():
+            signal.signal(signum, previous)
         if self.pending is not None and not self.fired:
-            # why: a SIGTERM during cleanup on a normal exit still ends the process, now through the old handler
+            # why: a signal during cleanup on a normal exit still ends the process, now through the old handler
             signal.raise_signal(self.pending)
 
 
@@ -925,7 +931,9 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
         )
     finally:
         if guard is not None:
-            guard.cleaning = True  # why: a repeated SIGTERM must not cut the scan, the stage removal or the restore
+            guard.cleaning = True  # why: a repeated SIGTERM or SIGINT must not cut the scan, removals or restore
+        # why: the journal goes only once the scan returned; an interrupted scan leaves it for agy_recover()
+        scanned = stage is None
         try:
             # why: the engine must be dead before the scan, or it could plant files after it
             kill_engines()
@@ -935,10 +943,11 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
                 planted, where = engines.agy_scan_persisted(baseline=baseline)
                 if planted:
                     print(f"{NAME}: {PERSISTED_MESSAGE}" + _quarantine_note(planted, where), file=sys.stderr)
+                scanned = True
         finally:
             if stage is not None:
                 shutil.rmtree(stage, ignore_errors=True)
-            engines.agy_journal_close(journal)
+            engines.agy_journal_close(journal, keep=not scanned)
             if mask_file is not None:
                 try:
                     os.unlink(mask_file)
