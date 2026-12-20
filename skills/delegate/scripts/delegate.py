@@ -875,8 +875,14 @@ class _SigtermGuard:
         raise SystemExit(128 + signum)
 
     def install(self) -> bool:
+        self.previous = {}
         try:
-            self.previous = {signum: signal.signal(signum, self) for signum in self.SIGNALS}
+            for signum in self.SIGNALS:
+                # why: a signal the parent ignores (a run started with `&` from a script ignores SIGINT) stays
+                # ignored, so the run never ends on a signal it was never meant to receive
+                if signal.getsignal(signum) is signal.SIG_IGN:
+                    continue
+                self.previous[signum] = signal.signal(signum, self)
         except ValueError:  # why: not the main thread; job mode installs its own handler
             return False
         return True

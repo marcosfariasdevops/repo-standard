@@ -995,6 +995,27 @@ class EnginesAdapterTest(unittest.TestCase):
         moment = calendar.timegm(time.strptime(stamp, "%Y%m%dT%H%M%S"))
         self.assertLessEqual(abs(moment - before), 5)
 
+    def test_sigterm_guard_leaves_ignored_signals_ignored(self) -> None:
+        for ignored, handled in ((signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)):
+            with self.subTest(ignored=ignored):
+                previous = {s: signal.getsignal(s) for s in (ignored, handled)}
+                signal.signal(ignored, signal.SIG_IGN)
+                try:
+                    guard = delegate._SigtermGuard()
+                    self.assertTrue(guard.install())
+                    try:
+                        self.assertIs(signal.getsignal(ignored), signal.SIG_IGN)
+                        self.assertIs(signal.getsignal(handled), guard)
+                        os.kill(os.getpid(), ignored)  # ignored: neither raised nor held
+                        self.assertFalse(guard.fired)
+                        self.assertIsNone(guard.pending)
+                    finally:
+                        guard.restore()
+                    self.assertIs(signal.getsignal(ignored), signal.SIG_IGN)
+                    self.assertIs(signal.getsignal(handled), previous[handled])
+                finally:
+                    signal.signal(ignored, previous[ignored])
+
     def test_agy_quarantine_copies_across_filesystems(self) -> None:
         home = self.tmp / "exdevhome"
         brain = home / ".gemini/antigravity-cli/brain/c0"
