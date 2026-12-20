@@ -1121,7 +1121,7 @@ def parse_agy_events(stdout: str, stderr: str = "", structured: bool = False) ->
         )
     elif notices:
         error = f"agy soft-denied a tool in headless mode and exited 0: {notices[-1]}"
-    report = env.get("structured_output")
+    report = env.get("structured_output") if structured else None
     if isinstance(report, dict):
         text = json.dumps(report)
     else:

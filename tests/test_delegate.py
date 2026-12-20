@@ -1493,7 +1493,8 @@ class DelegateFlowTest(unittest.TestCase):
         # The skill sits under the masked $HOME, so the sandbox must bind the schema file read-only after the tmpfs.
         binds = [(boxed[i + 1], boxed[i + 2]) for i, t in enumerate(boxed[:start]) if t == "--ro-bind"]
         self.assertIn((str(schema), str(schema)), binds)
-        self.assertGreater(boxed.index("--ro-bind", boxed.index(str(schema)) - 1), boxed.index("--tmpfs"))
+        home_tmpfs = next(i for i in range(start) if boxed[i : i + 2] == ["--tmpfs", str(home)])
+        self.assertGreater(boxed.index("--ro-bind", boxed.index(str(schema)) - 1), home_tmpfs)
 
     def test_parse_agy_events_structured_output(self) -> None:
         report = {"verdict": "pass", "findings": [], "notes": "ok"}
@@ -1506,10 +1507,11 @@ class DelegateFlowTest(unittest.TestCase):
             bad = engines.parse_agy_events(json.dumps(missing), structured=True)
             self.assertTrue(bad["failed"])
             self.assertIn("no structured_output", bad["error"])
-        # A round without a schema keeps the free-text response.
+        # A round without a schema keeps the free-text response, even when agy adds structured_output.
         plain = engines.parse_agy_events(json.dumps(env))
         self.assertFalse(plain["failed"])
         self.assertEqual(plain["text"], "free text")
+        self.assertEqual(engines.parse_agy_events(json.dumps(dict(env, structured_output=report)))["text"], "free text")
         # An error envelope keeps its own error.
         err = engines.parse_agy_events(json.dumps({"status": "ERROR", "error": "boom"}), structured=True)
         self.assertEqual(err["error"], "boom")
@@ -1557,6 +1559,19 @@ class DelegateFlowTest(unittest.TestCase):
         proc = self._delegate(nofield, "--explore", "--no-sandbox", "--json")
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("no structured_output", json.loads(proc.stdout)["error"])
+
+        # A review round without structured_output is recorded as an unclear verdict.
+        calls.write_text("")
+        noreview = self._make_fake_agy(
+            "schema = args[args.index('--json-schema') + 1] if '--json-schema' in args else ''\n"
+            "if schema:\n"
+            "    envelope(response='looks fine to me')\n"
+            "else:\n"
+            "    open('src/app.py', 'w').write('VALUE = 43\\n')\n"
+            "    envelope()\n"
+        )
+        proc = self._delegate(noreview, "--review", "always", "--no-sandbox", "--json")
+        self.assertEqual(json.loads(proc.stdout)["review"]["verdict"], "unclear", proc.stderr)
 
     def test_agy_dry_run_wraps_in_bwrap_with_state_dir_only(self) -> None:
         home = self.tmp / "home"
