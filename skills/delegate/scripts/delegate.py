@@ -476,8 +476,11 @@ def backoff(retries: int, retry_after: float | None = None) -> int:
     return int(retry_after) if retry_after else BACKOFF[min(retries, len(BACKOFF) - 1)]
 
 
-def kill_engines() -> None:
-    """SIGKILL every live engine process group and reap it, so nothing writes after this returns."""
+def kill_engines(wait: bool = True) -> None:
+    """SIGKILL every live engine process group; with wait, also reap it, so nothing writes after this returns.
+
+    A signal handler must pass wait=False: Popen.wait() takes a lock the interrupted code may hold.
+    """
     for proc in ENGINE:
         if proc.poll() is not None:
             continue
@@ -485,11 +488,13 @@ def kill_engines() -> None:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.wait()
+        if wait:
+            proc.wait()
 
 
 def stop_engine(signum, _frame):
-    kill_engines()
+    # No wait here: the finally in execute() reaps the engine before the final scan.
+    kill_engines(wait=False)
     sys.exit(128 + signum)
 
 

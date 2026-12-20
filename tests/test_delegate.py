@@ -1769,9 +1769,19 @@ class DelegateFlowTest(unittest.TestCase):
             raise SystemExit(143)
 
         self.addCleanup(delegate.ENGINE.clear)
+        real_scan = delegate.engines.agy_scan_persisted
+        alive_at_scan = []
+
+        def scan(*args, **kwargs):
+            alive_at_scan.extend(proc.poll() is None for proc in procs)
+            return real_scan(*args, **kwargs)
+
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        with self.assertRaises(SystemExit):
-            self._agy_main(argv, {"HOME": str(home)}, run_engine=interrupted_run_engine)
+        with mock.patch.object(delegate.engines, "agy_scan_persisted", side_effect=scan):
+            with self.assertRaises(SystemExit):
+                self._agy_main(argv, {"HOME": str(home)}, run_engine=interrupted_run_engine)
+        self.assertTrue(alive_at_scan)
+        self.assertNotIn(True, alive_at_scan)
         self.assertIsNotNone(procs[0].poll())
         self.assertEqual(procs[0].returncode, -signal.SIGKILL)
         time.sleep(0.8)
