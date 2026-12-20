@@ -306,6 +306,16 @@ class NewRepoTest(unittest.TestCase):
             self.assertEqual({k: v for k, v in data.items() if k != "mcpServers"}, start)
             self.assertEqual(run(render + ["--check"], cwd=self.repo).returncode, 0)
 
+    def test_generated_antigravity_agents_leave_command_execution_policy_unset(self) -> None:
+        render = self._antigravity_repo(with_server=False)
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        agents = sorted((self.repo / ".agents/agents").glob("*.md"))
+        self.assertTrue(agents)
+        for path in agents:
+            text = path.read_text()
+            self.assertNotIn("commandExecutionPolicy", text, path.name)
+            self.assertIn("review.sh", text, path.name)
+
     def test_antigravity_command_execution_policy_is_opt_in_and_validated(self) -> None:
         render = self._antigravity_repo(with_server=False)
         cfg = self.repo / ".standard.toml"

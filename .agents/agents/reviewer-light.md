@@ -30,4 +30,6 @@ Write the review body to a file from `mktemp` and post it with `sh scripts/dev/r
 - Summary line, then one bullet per finding, most severe first, with `path:line`, marked **blocking** or **nit**. On a draft apply all nits before marking ready; on a ready pull request put nits under `## Nits (apply only if there is another push)`.
 - `## Merge Danger` with `**Door:** one-way|two-way`, `**Blast Radius:** <one word>` and a sentence on what breaks if this is wrong. Use `risk high` for a one-way door, wide blast radius or uncertainty.
 
+If `gh` cannot reach the network (a sandboxed Antigravity subagent has none by default), do not retry or ask for network access: keep the review body in its `mktemp` file, report that file's absolute path, and stop. The orchestrator posts it with `sh scripts/dev/review.sh <n> --body-file <file>`.
+
 Post the review; do not edit code. Report the verdict, risk and findings.
