@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Engine adapters for delegate.py: opencode, codex and claude.
+"""Engine adapters for delegate.py: opencode, codex, claude and agy (Antigravity CLI).
 
 Each adapter knows how to build a sandboxed CLI invocation, continue an engine session,
 and parse JSON event output into a normalized summary dict.
@@ -9,8 +9,10 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,7 +20,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scope as scoping  # noqa: E402
 
-ENGINES = ["opencode", "codex", "claude"]
+ENGINES = ["opencode", "codex", "claude", "agy"]
 DEFAULT_ENGINE = "opencode"
 ORDER = ["easy", "medium", "hard"]
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
@@ -41,6 +43,12 @@ ENGINE_TIERS = {
         "medium": {"model": "claude-opus-5-5", "effort": "medium"},
         "hard": {"model": "claude-opus-5-5", "effort": "xhigh"},
     },
+    # why: agy model IDs carry the effort as a suffix (`agy models`), so the built-in tiers need no effort
+    "agy": {
+        "easy": {"model": "gemini-4-hydrogen-low", "effort": None},
+        "medium": {"model": "gemini-4-carbon-medium", "effort": None},
+        "hard": {"model": "gemini-4-neon-high", "effort": None},
+    },
 }
 
 PROFILE = "delegate"
@@ -48,6 +56,8 @@ CODEX_CHECK_SERVER = "delegate_check"
 CLAUDE_CHECK_SERVER = "delegate-check"
 CLAUDE_CHECK_TOOL = f"mcp__{CLAUDE_CHECK_SERVER}__run_check"
 FREE_EXTRA = {"opencode/big-pickle"}
+OPENCODE_STATE_DIRS = (".local/share/opencode", ".local/state/opencode", ".cache/opencode", ".config/opencode")
+AGY_STATE_DIRS = (".gemini/antigravity-cli",)
 
 
 def is_free(model: str) -> bool:
@@ -185,8 +195,14 @@ def sandbox_prefix(
     mask_file: str | None = None,
     xdg_runtime_dir: str | None = None,
     docker_sockets: tuple[str, ...] | list[str] | None = None,
+    state_dirs: tuple[str, ...] | list[str] = OPENCODE_STATE_DIRS,
+    extra_args: list[str] | tuple = (),
 ) -> list[str]:
-    """Bubblewrap argv holding OpenCode to its scope while isolating $HOME and keeping .git read-only."""
+    """Bubblewrap argv holding an engine to its scope while isolating $HOME and keeping .git read-only.
+
+    state_dirs are the engine's own auth and state directories under $HOME, bound writable when present;
+    extra_args are bubblewrap arguments placed right after them (agy's state directory layout).
+    """
     home = os.path.abspath(home or os.path.expanduser("~"))
     cmd = [
         bwrap,
@@ -229,13 +245,12 @@ def sandbox_prefix(
     sockets = ("/var/run/docker.sock", "/run/docker.sock") if docker_sockets is None else docker_sockets
     seen_sockets: set[str] = set()
     for sock in sockets:
-        if not os.path.exists(sock):
-            continue
+        # why: bwrap cannot create a mount target through a symlinked parent (/var/run -> /run) on some hosts
         real = os.path.realpath(sock)
-        if real in seen_sockets:
+        if real in seen_sockets or not os.path.exists(real):
             continue
         seen_sockets.add(real)
-        cmd += ["--ro-bind", mask(), sock]
+        cmd += ["--ro-bind", mask(), real]
     home_under_cwd = _is_under(home, cwd) or _is_under(home, cwd, resolve=False)
     isolate_home = os.path.isdir(home) and os.path.realpath(home) != os.sep and not home_under_cwd
     if isolate_home:
@@ -245,10 +260,11 @@ def sandbox_prefix(
         cwd_under_home = _is_under(cwd, home) or _is_under(cwd, home, resolve=False)
         if cwd_under_home and not (write and plan is None):
             cmd += ["--ro-bind", cwd, cwd]
-    for rel in (".local/share/opencode", ".local/state/opencode", ".cache/opencode", ".config/opencode"):
+    for rel in state_dirs:
         path = os.path.join(home, rel)
         if os.path.isdir(path):
             cmd += ["--bind", path, path]
+    cmd += list(extra_args)
     if write:
         paths = [cwd] if plan is None else [os.path.join(cwd, p) for p in plan["write"] + plan["outputs"]]
         for path in paths:
@@ -609,4 +625,509 @@ def parse_claude_events(stdout: str) -> dict:
         "text": result_text,
         "error": (result_text or "claude returned error") if is_error else None,
         "retry_after": None,
+    }
+
+
+# --- Antigravity CLI (agy) adapter ---
+
+AGY_EFFORT_SUFFIX = re.compile(r"-(none|low|medium|high|xhigh|max)$")
+AGY_DENIAL = re.compile(r"headless mode cannot prompt for|auto-denied", re.IGNORECASE)
+# why: shared with delegate.FAILURE_KINDS so a sign-in failure is recognised the same way everywhere
+AUTH_FAILURE = re.compile(
+    r"authentication (required|failed)|not signed in|sign in to|not logged into antigravity", re.IGNORECASE
+)
+AGY_LOGIN_HINT = (
+    "the sandboxed run reads a file token from ~/.gemini/antigravity-cli, not the desktop keyring: "
+    "run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` once"
+)
+# why: environment for every agy run; the sandboxed run cannot reach the keyring over D-Bus
+AGY_ENV = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
+AGY_SANDBOX_ENV = {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
+# why: the allowed git commands must not start a pager, an external diff or a host-configured helper
+AGY_GIT_ENV = {"GIT_PAGER": "cat", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+AGY_GIT_UNSET = ("GIT_EXTERNAL_DIFF",)
+# The file token written by `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` (agy 1.6.1).
+AGY_TOKEN_NAME = "antigravity-oauth-token-unified"
+# why: a later agy may rename the token file; then it is found by content, or DELEGATE_AGY_TOKEN_FILE names it
+AGY_TOKEN_MARKERS = (b"refresh_token", b"refreshToken")
+AGY_TOKEN_MAX_BYTES = 65536
+AGY_TOKEN_SKIP = {"settings.json", "conversation_summaries.db", "installation_id"}
+# Read-only commands an agy run may use inside bubblewrap, matched by agy as token prefixes.
+# why: only tools with no exec, pager or output-file option; git grep -O, find -exec and rg --pre run programs,
+# and an allow rule makes agy skip its own safety review, so they are left out (grep -r and agy's tools search)
+AGY_READ_COMMANDS = (
+    "git status",
+    "git diff",
+    "git log",
+    "git show",
+    "git ls-files",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+)
+# why: deny wins over allow in agy; the git ones back up AGY_GIT_ENV for the allowed git commands
+# why: git writes or runs programs through these options; match them after git, whatever quotes or blanks precede them
+AGY_GIT_WRITE_OPTIONS = ("--output", "--ext", "--textc")
+AGY_DENY_PATTERNS = tuple(f"[\\s\\S]*\\bgit\\b[\\s\\S]*{opt}[\\s\\S]*" for opt in AGY_GIT_WRITE_OPTIONS)
+AGY_DENY_COMMANDS = (
+    "command(git commit)",
+    "command(git push)",
+    *(f"command(regex:{p})" for p in AGY_DENY_PATTERNS),
+)
+
+
+def agy_model(spec: dict) -> tuple[str, str | None]:
+    """(model, --effort value) for agy: an effort replaces the model's effort suffix, or else goes to --effort."""
+    model, effort = spec["model"], spec.get("effort")
+    if not effort:
+        return model, None
+    if AGY_EFFORT_SUFFIX.search(model):
+        return AGY_EFFORT_SUFFIX.sub(f"-{effort}", model), None
+    return model, effort
+
+
+def agy_check_rule(check: str | None) -> str | None:
+    """`command(<check>)` allow rule, or None when agy's `action(target)` syntax cannot hold the check safely.
+
+    A ')' or '(' inside the target could end the rule early and allow a shorter prefix than the check, a newline
+    could split it, and '*' or a leading 'regex:' would widen it into a pattern, so such a check gets no rule:
+    agy cannot run it, delegate still runs it after each round.
+    """
+    if not check or any(c in check for c in "()*\n\r") or check.startswith("regex:"):
+        return None
+    # why: a deny rule wins, so a check it matches would be soft-denied; leave it to delegate
+    if any(re.fullmatch(p, check) for p in AGY_DENY_PATTERNS):
+        return None
+    return f"command({check})"
+
+
+def agy_state_dir(home: str | None = None) -> str:
+    return os.path.join(os.path.abspath(home or os.path.expanduser("~")), AGY_STATE_DIRS[0])
+
+
+def agy_token_files(home: str | None = None, env=None) -> list[str]:
+    """The agy file token(s) in ~/.gemini/antigravity-cli, written by `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login`."""
+    env = os.environ if env is None else env
+    state = agy_state_dir(home)
+    explicit = env.get("DELEGATE_AGY_TOKEN_FILE")
+    if explicit:
+        path = explicit if os.path.isabs(explicit) else os.path.join(state, explicit)
+        # why: the token is copied into the sandbox, so the override must not point at any other host file
+        inside = _is_under(path, state) and os.path.realpath(path) != os.path.realpath(state)
+        return [path] if inside and os.path.isfile(path) else []
+    known = os.path.join(state, AGY_TOKEN_NAME)
+    if os.path.isfile(known) and not os.path.islink(known):
+        return [known]
+    if not os.path.isdir(state):
+        return []
+    found = []
+    for name in sorted(os.listdir(state)):
+        path = os.path.join(state, name)
+        if name in AGY_TOKEN_SKIP or name.endswith((".db", ".log")) or os.path.islink(path):
+            continue
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) > AGY_TOKEN_MAX_BYTES:
+                continue
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if any(marker in data for marker in AGY_TOKEN_MARKERS):
+            found.append(path)
+    return found
+
+
+AGY_STAGE = ".delegate-agy-stage"
+AGY_STAGE_MAX_BYTES = 64 << 20
+# Host state that must persist across runs (resume, plans): the only subdirectories bound writable.
+AGY_RW_DIRS = ("conversations", "brain")
+# Subdirectories agy writes but nothing needs kept: an empty tmpfs each run (media_cas can grow large).
+AGY_SCRATCH_DIRS = ("log", "crashes", "media_cas")
+# Subdirectories agy reads and rewrites (default project ID, conversation metadata): copied in, writes discarded.
+AGY_COPY_DIRS = ("cache", "implicit", "presence")
+# Names host agy loads as config or code; created in AGY_RW_DIRS during a run, they are removed and fail it.
+AGY_RW_DENY_NAMES = (
+    "hooks.json",
+    "plugin.json",
+    "plugins.json",
+    "mcp_config.json",
+    "mcp.json",
+    ".mcp.json",
+    "settings.json",
+    "sidecar.json",
+    "sidecars.json",
+    "skills.json",
+    "rules.json",
+    "agents.json",
+)
+AGY_RW_DENY_SUFFIXES = (".so",)
+AGY_SECRET_KEYS = ("access_token", "refresh_token", "id_token")
+
+
+def _agy_staged(path: str) -> bool:
+    """Top-level state files copied into the sandbox, never mounted: the token, settings and the SQLite db."""
+    return os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) <= AGY_STAGE_MAX_BYTES
+
+
+def agy_state_layout(home: str | None = None, stage: str | None = None) -> list[str]:
+    """bubblewrap arguments that rebuild ~/.gemini/antigravity-cli as a tmpfs directory.
+
+    Only AGY_RW_DIRS are bound writable, so conversations persist; AGY_SCRATCH_DIRS get an empty tmpfs and
+    AGY_COPY_DIRS a discarded copy from the stage; every
+    other subdirectory (bin, builtin, plugin_data, updater, unknown future ones) is bound read-only, because host
+    agy runs code from them outside any sandbox. Relative symlinks are recreated. Top-level files, the token and
+    conversation_summaries.db among them, are copied in from the private stage as regular files: agy's token
+    rename stays inside one filesystem, and the WAL-mode db never shares a host file with a sandbox WAL.
+    """
+    state = agy_state_dir(home)
+    if not os.path.isdir(state):
+        return []
+    args = ["--tmpfs", state]
+    for name in sorted(os.listdir(state)):
+        path = os.path.join(state, name)
+        if os.path.islink(path):
+            target = os.readlink(path)
+            if not os.path.isabs(target) and ".." not in target.split(os.sep):
+                args += ["--symlink", target, path]
+        elif name in AGY_SCRATCH_DIRS and os.path.isdir(path):
+            args += ["--tmpfs", path]
+        elif name in AGY_COPY_DIRS and os.path.isdir(path):
+            continue  # why: the stage carries a copy; the wrapper's cp recreates it on the state tmpfs
+        elif name in AGY_RW_DIRS and os.path.isdir(path):
+            args += ["--bind", path, path]
+        elif os.path.isdir(path):
+            args += ["--ro-bind", path, path]
+    if stage:
+        args += ["--ro-bind", stage, agy_stage_path(home)]
+    return args
+
+
+def agy_stage_path(home: str | None = None) -> str:
+    return os.path.join(os.path.abspath(home or os.path.expanduser("~")), AGY_STAGE)
+
+
+def agy_state_stage(home: str | None = None, env: dict | None = None) -> str:
+    """A private 0700 dir with 0600 copies of the top-level state files the sandbox gets as regular files.
+
+    Lives in $XDG_RUNTIME_DIR when set (a per-user tmpfs), so a killed run leaves no copy on disk. The host token
+    is never mounted; agy refreshes into the sandbox's copy, which is discarded after the run (Google refresh
+    tokens do not rotate, so the host file stays valid). Removed again if a copy fails.
+    """
+    env = os.environ if env is None else env
+    runtime = env.get("XDG_RUNTIME_DIR")
+    state = agy_state_dir(home)
+    tmp = tempfile.mkdtemp(prefix="delegate-agy-stage-", dir=runtime if runtime and os.path.isdir(runtime) else None)
+    try:
+        os.chmod(tmp, 0o700)
+        files = []
+        for name in sorted(os.listdir(state)) if os.path.isdir(state) else []:
+            path = os.path.join(state, name)
+            if name in AGY_COPY_DIRS and os.path.isdir(path) and not os.path.islink(path):
+                for dirpath, dirnames, filenames in os.walk(path):
+                    dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+                    files += [os.path.relpath(os.path.join(dirpath, f), state) for f in sorted(filenames)]
+            elif _agy_staged(path):
+                files.append(name)
+        for rel in files:
+            path = os.path.join(state, rel)
+            if not _agy_staged(path):
+                continue
+            os.makedirs(os.path.dirname(os.path.join(tmp, rel)), mode=0o700, exist_ok=True)
+            fd = os.open(os.path.join(tmp, rel), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return tmp
+
+
+def agy_token_secrets(stage: str | None, home: str | None = None, env: dict | None = None) -> tuple[str, ...]:
+    """Token strings from the staged token files, for redaction: the allowed `cat` can read the copy."""
+    if not stage:
+        return ()
+    names = {os.path.basename(p) for p in agy_token_files(home, env=env)}
+    found: set[str] = set()
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in AGY_SECRET_KEYS and isinstance(item, str) and len(item) >= 8:
+                    found.add(item)
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    for name in sorted(names):
+        path = os.path.join(stage, name)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        try:
+            walk(json.loads(raw))
+        except ValueError:
+            pass
+        found.update(re.findall(r"ya29\.[\w.-]{8,}|1//[\w.-]{8,}", raw))
+    return tuple(sorted(found))
+
+
+def agy_scan_persisted(home: str | None = None, since: float = 0.0) -> list[str]:
+    """Remove what a run left in the writable state dirs that agy itself never writes; return those paths.
+
+    Checks entries created or changed since `since`: symlinks, device files, FIFOs and sockets, files with any
+    exec bit, and files named like config or code host agy loads (AGY_RW_DENY_NAMES, *.so). Regular data files
+    of any other name (scratch files, messages, screenshots) are agy's own and stay. Idempotent.
+    """
+    bad = agy_find_persisted(home, since)
+    for path in bad:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return bad
+
+
+def agy_find_persisted(home: str | None = None, since: float = 0.0) -> list[str]:
+    """The entries agy_scan_persisted() would remove, without removing them; since=0 checks everything."""
+    state = agy_state_dir(home)
+    bad: list[str] = []
+    for name in AGY_RW_DIRS:
+        root = os.path.join(state, name)
+        if os.path.islink(root) or not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            for entry in dirnames + filenames:
+                path = os.path.join(dirpath, entry)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue  # why: host agy renames and removes files here while the run is scanned
+                if max(st.st_ctime, st.st_mtime) < since:
+                    continue
+                mode = st.st_mode
+                if stat.S_ISDIR(mode):
+                    continue
+                if (
+                    stat.S_ISLNK(mode)
+                    or not stat.S_ISREG(mode)
+                    or mode & 0o111
+                    or entry in AGY_RW_DENY_NAMES
+                    or entry.endswith(AGY_RW_DENY_SUFFIXES)
+                ):
+                    bad.append(path)
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+    return bad
+
+
+def agy_rules(check: str | None, write: bool = True) -> str:
+    """Note appended to every agy prompt: headless agy soft-denies any command it has no allow rule for."""
+    commands = ", ".join(f"`{c}`" for c in AGY_READ_COMMANDS)
+    if agy_check_rule(check):
+        commands += f", and the check `{check}`"
+    elif check:
+        commands += f" (not the check `{check}`: delegate runs it after your round)"
+    tools = (
+        "Read, search and edit files with your file tools."
+        if write
+        else "Read and search files with your file tools; change no file."
+    )
+    return (
+        "\n\n---\nThis is a headless run: every shell command except the ones allowed here is denied, and a denied "
+        f"command fails the run. Allowed read-only commands: {commands}. {tools}\n"
+    )
+
+
+def _agy_paths(path: str) -> list[str]:
+    """The path as given and its resolved form, so rules match whichever one agy sees."""
+    out = [os.path.abspath(path)]
+    real = os.path.realpath(path)
+    if real not in out:
+        out.append(real)
+    return out
+
+
+def agy_settings(
+    cwd: str,
+    plan: dict | None = None,
+    write: bool = True,
+    check: str | None = None,
+    git_dirs: tuple[str, ...] | list[str] | None = None,
+    token_files: tuple[str, ...] | list[str] = (),
+) -> dict:
+    """Session-only `--settings` for agy: writes only to the unit's paths, read-only commands plus the check,
+    no MCP, no web, no commit.
+
+    Workspace edits are auto-approved in accept-edits mode whatever the rules say, so bubblewrap (and the
+    post-run scope guard) hold writes to the unit; these rules add what bubblewrap cannot express.
+    """
+    allow = [f"command({c})" for c in AGY_READ_COMMANDS]
+    deny = ["mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", *AGY_DENY_COMMANDS]
+    for gpath in resolve_git_dirs(cwd, git_dirs):
+        deny += [f"write_file({p})" for p in _agy_paths(gpath)]
+    # why: agy reads its token itself; its file tools never need to
+    for token in token_files:
+        deny += [f"read_file({p})" for p in _agy_paths(token)]
+    if not write:
+        deny.append("write_file(*)")
+    if plan is not None:
+        if write:
+            for rel in plan["write"] + plan["outputs"]:
+                allow += [f"write_file({p})" for p in _agy_paths(os.path.join(cwd, rel))]
+        for rel in plan.get("deny_write", []):
+            deny += [f"write_file({p})" for p in _agy_paths(os.path.join(cwd, rel))]
+        # why: a denied read also denies the write of the same path
+        for rel in plan["deny_read"]:
+            deny += [f"read_file({p})" for p in _agy_paths(os.path.join(cwd, rel))]
+    rule = agy_check_rule(check)
+    if rule:
+        allow.append(rule)
+    return {
+        "agentMode": "accept-edits",
+        "toolPermission": "request-review",
+        # why: agy's terminal sandbox has no effect nested in bubblewrap (tested with agy 1.6.1)
+        "enableTerminalSandbox": False,
+        "allowNonWorkspaceAccess": False,
+        "artifactReviewPolicy": "always-proceed",
+        "disableSlashCommands": True,
+        "useG1Credits": False,
+        "trustedWorkspaces": [],
+        "permissions": {"allow": allow, "deny": deny},
+    }
+
+
+def agy_command(
+    agy: str,
+    spec: dict,
+    prompt: str,
+    cwd: str,
+    write: bool = True,
+    plan: dict | None = None,
+    check: str | None = None,
+    sandbox: bool = True,
+    bwrap: str = "bwrap",
+    session: str | None = None,
+    git_dirs: tuple[str, ...] | list[str] | None = None,
+    home: str | None = None,
+    mask_file: str | None = None,
+    stage: str | None = None,
+) -> list[str]:
+    """`agy -p` argv in print mode with JSON output, wrapped in bubblewrap unless --no-sandbox.
+
+    Inside bubblewrap the state directory is a tmpfs (agy_state_layout); a shell first copies the private
+    stage (agy_state_stage) into it, then execs agy.
+    """
+    stage = stage if sandbox else None
+    state = agy_state_dir(home)
+    staged = sorted(n for n in os.listdir(stage) if os.path.isfile(os.path.join(stage, n))) if stage else []
+    # why: every staged file (token, settings, db) and any token agy_token_files found stays out of the file tools
+    tokens = [os.path.join(root, n) for n in staged for root in (state, agy_stage_path(home))]
+    tokens += [t for t in (agy_token_files(home) if stage else []) if t not in tokens]
+    model, effort = agy_model(spec)
+    settings = agy_settings(cwd, plan=plan, write=write, check=check, git_dirs=git_dirs, token_files=tokens)
+    cmd = [
+        agy,
+        "--output-format",
+        "json",
+        "--mode",
+        "accept-edits",
+        "--no-server",
+        "--disable-slash-commands",
+        "--model",
+        model,
+    ]
+    cmd += ["--effort", effort] if effort else []
+    cmd += ["--settings", json.dumps(settings, separators=(",", ":"))]
+    cmd += ["--conversation", session] if session else []
+    cmd += ["-p", prompt + agy_rules(check, write)]
+    if not sandbox:
+        return cmd
+    prefix = sandbox_prefix(
+        cwd,
+        plan,
+        write,
+        home=home,
+        bwrap=bwrap,
+        git_dirs=git_dirs,
+        binary=agy,
+        mask_file=mask_file,
+        state_dirs=(),
+        extra_args=agy_state_layout(home, stage),
+    )
+    if stage:
+        # why: cp -a keeps the 0600 copies; they land as regular files on the state tmpfs, never as mounts
+        cmd = ["/bin/sh", "-c", '/bin/cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "delegate-agy", agy_stage_path(home), state] + cmd
+    return prefix + cmd
+
+
+def _agy_envelope(stdout: str) -> dict | None:
+    """The JSON envelope of `agy -p --output-format json` (or a stream-json `result` event)."""
+    text = stdout.strip()
+    for candidate in [text] + text.splitlines()[::-1]:
+        try:
+            e = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("event") == "result":
+            e = e.get("result")
+        if isinstance(e, dict) and "status" in e:
+            return e
+    return None
+
+
+def _agy_denied(actions) -> str:
+    names = []
+    for a in actions if isinstance(actions, list) else []:
+        if isinstance(a, dict):
+            name = a.get("action") or a.get("tool_name") or a.get("display_name") or "tool"
+            label = a.get("display_name")
+            names.append(f"{name} ({label})" if label and label != name else str(name))
+        else:
+            names.append(str(a))
+    return ", ".join(names) or "a tool"
+
+
+def parse_agy_events(stdout: str, stderr: str = "") -> dict:
+    """Usage, conversation id and response from `agy -p --output-format json`.
+
+    agy exits 0 when it soft-denies a tool in headless mode, so `failed` reports a run that must not pass:
+    a status other than SUCCESS, `denied_actions`, a denial notice on stderr, or no envelope at all.
+    """
+    env = _agy_envelope(stdout)
+    notices = [line.strip() for line in (stderr or "").splitlines() if AGY_DENIAL.search(line)]
+    error = None
+    if env is None:
+        last = ((stderr or "").strip().splitlines() or [""])[-1]
+        error = "agy printed no JSON envelope" + (f": {last}" if last else "")
+        env = {}
+    elif env.get("status") != "SUCCESS":
+        error = env.get("error") or f"agy ended with status {env.get('status')}"
+    elif env.get("denied_actions"):
+        error = (
+            f"agy soft-denied {_agy_denied(env['denied_actions'])} in headless mode and exited 0; "
+            "the unit's settings do not allow it"
+        )
+    elif notices:
+        error = f"agy soft-denied a tool in headless mode and exited 0: {notices[-1]}"
+    if error and AUTH_FAILURE.search(f"{error}\n{stderr or ''}"):
+        error = f"{error}; {AGY_LOGIN_HINT}"
+    usage = env.get("usage") or {}
+    return {
+        # why: agy counts cache reads inside input_tokens and thinking inside output_tokens (total = input + output)
+        "input_tokens": usage.get("input_tokens", 0),
+        "cached_tokens": usage.get("cache_read_tokens", 0),
+        "output_tokens": usage.get("output_tokens", 0),
+        "cost_usd": None,
+        "turns": env.get("num_turns"),
+        "tool_calls": None,
+        "session_id": env.get("conversation_id") or None,
+        "text": env.get("response") or "",
+        "error": error,
+        "retry_after": None,
+        "failed": error is not None,
     }

@@ -43,6 +43,7 @@ Reply with one JSON object and nothing else, with these keys:
 - "check": the command that would prove the change done, or null.
 """
 BILLING = {"free", "flat", "metered"}
+BWRAP_ENGINES = {"opencode", "agy"}
 TIER_NAMES = engines.ORDER + ["explore", "review"]
 MAX_REVIEWS = 2
 REVIEW_DIFF_LIMIT = 60000
@@ -440,7 +441,18 @@ TIMEOUT_PROMPT = (
     "completes it, without starting anything new, then report as before."
 )
 FAILURE_KINDS = [
-    ("session", re.compile(r"session.{0,40}(not found|invalid|no such|does not exist|unknown)", re.IGNORECASE)),
+    # why: a soft-denied tool (agy) fails the same way on every retry or model, so it is never retried
+    ("denied", re.compile(r"soft-denied|auto-denied", re.IGNORECASE)),
+    (
+        "session",
+        re.compile(
+            r"session.{0,40}(not found|invalid|no such|does not exist|unknown)"
+            r"|conversation (\S+ )?(not found|does not exist)|could not find conversation",
+            re.IGNORECASE,
+        ),
+    ),
+    # why: a sign-in failure never heals by retrying; agy reports it as "authentication failed or timed out"
+    ("auth", engines.AUTH_FAILURE),
     ("limit", re.compile(r"free.?limit|usage limit|quota|insufficient|billing|credit", re.IGNORECASE)),
     (
         "transient",
@@ -464,12 +476,25 @@ def backoff(retries: int, retry_after: float | None = None) -> int:
     return int(retry_after) if retry_after else BACKOFF[min(retries, len(BACKOFF) - 1)]
 
 
-def stop_engine(signum, _frame):
+def kill_engines(wait: bool = True) -> None:
+    """SIGKILL every live engine process group; with wait, also reap it, so nothing writes after this returns.
+
+    A signal handler must pass wait=False: Popen.wait() takes a lock the interrupted code may hold.
+    """
     for proc in ENGINE:
+        if proc.poll() is not None:
+            continue
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        if wait:
+            proc.wait()
+
+
+def stop_engine(signum, _frame):
+    # No wait here: the finally in execute() reaps the engine before the final scan.
+    kill_engines(wait=False)
     sys.exit(128 + signum)
 
 
@@ -531,12 +556,16 @@ def child_env(env=None, *, allow_gh: bool = False, sandboxed: bool = True, warn=
     return base
 
 
+# Google OAuth access and refresh tokens: agy can refresh its token inside the sandbox, where delegate never sees it.
+TOKEN_PATTERN = re.compile(r"ya29\.[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{20,}")
+
+
 def redact(text: str, secrets=()) -> str:
-    """Replace known secret values with `***` before saving or printing engine output."""
+    """Replace known secret values and Google OAuth token shapes with `***` before saving or printing engine output."""
     for secret in secrets:
         if secret:
             text = text.replace(secret, "***")
-    return text
+    return TOKEN_PATTERN.sub("***", text)
 
 
 def current_depth(env=None) -> int:
@@ -639,7 +668,9 @@ def run_check(cwd: str, command: str) -> tuple[bool, str]:
     return proc.returncode == 0, proc.stdout
 
 
-def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, mask_file: str | None = None):
+def engine_builders(
+    a, cwd: str, unit_scope, check: str | None, explore: bool, mask_file: str | None = None, stage=None
+):
     """Return (build_fn, build_review_fn, parse_fn) or an int exit code on missing binary."""
     write = not a.read_only
     plan = scoping.plan(cwd, unit_scope, read_block=not a.no_read_block) if unit_scope else None
@@ -717,6 +748,58 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, m
 
         return build, build_review, engines.parse_codex_events
 
+    if a.engine == "agy":
+        agy = os.environ.get("AGY_BIN") or shutil.which("agy")
+        bwrap = shutil.which("bwrap")
+        if not a.dry_run and not agy:
+            print(f"{NAME}: agy not found on PATH; install the Antigravity CLI and log in, or set AGY_BIN", file=sys.stderr)
+            return 3
+        if not a.dry_run and not bwrap and not a.no_sandbox:
+            print(
+                f"{NAME}: bwrap (bubblewrap) not found; it holds an agy run to its scope. "
+                "Install it, or pass --no-sandbox to rely on the post-run guard only",
+                file=sys.stderr,
+            )
+            return 3
+        if not a.dry_run and not a.no_sandbox and not engines.agy_token_files():
+            print(
+                f"{NAME}: no agy file token in ~/.gemini/antigravity-cli; {engines.AGY_LOGIN_HINT} "
+                "(or point DELEGATE_AGY_TOKEN_FILE at it), or pass --no-sandbox to use the keyring",
+                file=sys.stderr,
+            )
+            return 3
+
+        def build(model_spec, message, thread=None):
+            return engines.agy_command(
+                agy or "agy",
+                model_spec,
+                message,
+                cwd,
+                write=write,
+                plan=plan,
+                check=check,
+                sandbox=not a.no_sandbox,
+                bwrap=bwrap or "bwrap",
+                session=thread,
+                mask_file=mask_file,
+                stage=stage,
+            )
+
+        def build_review(model_spec, message):
+            return engines.agy_command(
+                agy or "agy",
+                model_spec,
+                message,
+                cwd,
+                write=False,
+                sandbox=not a.no_sandbox,
+                bwrap=bwrap or "bwrap",
+                mask_file=mask_file,
+                stage=stage,
+            )
+
+        return build, build_review, engines.parse_agy_events
+
     claude = os.environ.get("CLAUDE_BIN") or shutil.which("claude")
     if not a.dry_run and not claude:
         print(f"{NAME}: claude not found on PATH; install Claude Code and log in, or set CLAUDE_BIN", file=sys.stderr)
@@ -757,10 +840,46 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, m
     return build, build_review, engines.parse_claude_events
 
 
-def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
-    mask_file = engines.make_mask_file() if a.engine == "opencode" and not a.no_sandbox else None
+def parse_round(engine: str, parse, out: str, err: str) -> dict:
+    """Parse one engine round; agy also reads stderr, where it reports tools it soft-denied with exit 0."""
+    return parse(out, err) if engine == "agy" else parse(out)
+
+
+PERSISTED_MESSAGE = "agy left files host agy would load in its persistent state; removed them and failed the run: "
+
+
+def _raise_on_sigterm():
+    """Turn SIGTERM into SystemExit so execute()'s finally scans agy's state; returns the restore callable."""
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
     try:
-        return _execute(
+        previous = signal.signal(signal.SIGTERM, stop)
+    except ValueError:  # why: not the main thread; job mode installs its own handler
+        return None
+    return lambda: signal.signal(signal.SIGTERM, previous)
+
+
+def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
+    bwrapped = a.engine in BWRAP_ENGINES and not a.no_sandbox
+    tokens = engines.agy_token_files() if a.engine == "agy" and bwrapped and not a.dry_run else []
+    stage, planted, code = None, [], 1
+    if tokens:
+        existing = engines.agy_find_persisted()
+        if existing:
+            print(
+                f"{NAME}: agy's persistent state already holds entries host agy could load or follow; "
+                "inspect them (ls -la <path>) and remove them before an agy run: " + ", ".join(existing),
+                file=sys.stderr,
+            )
+            return 4
+    mask_file = engines.make_mask_file() if bwrapped else None
+    started = time.time() - 1
+    restore = _raise_on_sigterm() if tokens else None
+    try:
+        stage = engines.agy_state_stage() if tokens else None
+        code = _execute(
             a,
             spec,
             prompt,
@@ -771,17 +890,30 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             replay_of=replay_of,
             session=session,
             mask_file=mask_file,
+            stage=stage,
         )
     finally:
+        # why: the engine must be dead before the scan, or it could plant files after it
+        kill_engines()
+        # why: backstop for every path (--no-ledger, no repo, signals, errors); _execute() already scanned the
+        # ledger path, so a second scan finding nothing is the normal case
+        if stage is not None:
+            planted = engines.agy_scan_persisted(since=started)
+            if planted:
+                print(f"{NAME}: {PERSISTED_MESSAGE}" + ", ".join(planted), file=sys.stderr)
+            shutil.rmtree(stage, ignore_errors=True)
+        if restore is not None:
+            restore()
         if mask_file is not None:
             try:
                 os.unlink(mask_file)
             except FileNotFoundError:
                 pass
+    return 4 if planted and code == 0 else code
 
 
 def _execute(
-    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None
+    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None, stage=None
 ) -> int:
     write = not a.read_only
     explore = getattr(a, "explore", False)
@@ -796,7 +928,7 @@ def _execute(
     else:
         check_billing(spec, a.allow_paid)
 
-    built = engine_builders(a, cwd, unit_scope, check, explore, mask_file=mask_file)
+    built = engine_builders(a, cwd, unit_scope, check, explore, mask_file=mask_file, stage=stage)
     if isinstance(built, int):
         return built
     build, build_review, parse = built
@@ -814,15 +946,27 @@ def _execute(
     if a.dry_run:
         print(" ".join(cmd[:-1] + ["<handoff>"]))
         return 0
-    sandboxed = not a.no_sandbox if a.engine == "opencode" else True
+    sandboxed = not a.no_sandbox if a.engine in BWRAP_ENGINES else True
     engine_env = child_env(allow_gh=allow_gh, sandboxed=sandboxed)
     if a.engine == "opencode" and unit_scope is not None:
         engine_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         engine_env["OPENCODE_CONFIG_CONTENT"] = '{"mcp":{}}'
+    if a.engine == "agy":
+        engine_env.update(engines.AGY_ENV)
+        engine_env.update(engines.AGY_GIT_ENV)
+        for key in engines.AGY_GIT_UNSET:
+            engine_env.pop(key, None)
+        if sandboxed:
+            engine_env.update(engines.AGY_SANDBOX_ENV)
     secrets = tuple({engine_env[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if engine_env.get(k)})
+    secrets += engines.agy_token_secrets(stage)
     if ledger_root is None or a.no_ledger:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
-        print(redact(parse(proc.stdout)["text"], secrets))
+        result = parse_round(a.engine, parse, proc.stdout, proc.stderr)
+        print(redact(result["text"], secrets))
+        if result.get("failed") and not proc.returncode:
+            print(f"{NAME}: {redact(result['error'] or 'engine failed', secrets)}", file=sys.stderr)
+            return 1
         return proc.returncode
 
     entry = ledger.new_entry(
@@ -868,6 +1012,17 @@ def _execute(
         or (getattr(a, "review", "auto") == "auto" and a.tier == "hard")
     )
     reviews: list[str] = []
+    scan_since = time.time() - 1
+
+    def scan_persisted() -> bool:
+        """Remove what an agy round planted in its host-persistent state and mark the run failed."""
+        if stage is None:
+            return False
+        planted = engines.agy_scan_persisted(since=scan_since)
+        if planted:
+            entry["persisted"] = sorted(set(entry.get("persisted", []) + planted))
+            entry["status"] = "persisted"
+        return bool(planted)
 
     def review_round():
         if not wants_review:
@@ -882,7 +1037,9 @@ def _execute(
             a.timeout or None,
             env=engine_env,
         )
-        r = parse(rout)
+        r = parse_round(a.engine, parse, rout, rerr)
+        if r.pop("failed", False) and not rcode:
+            rcode = 1
         r["text"] = redact(r["text"], secrets)
         rerr = redact(rerr, secrets)
         data = parse_report(r["text"])
@@ -909,7 +1066,10 @@ def _execute(
         code, out, err, timed_out = run_engine(cmd, cwd, a.timeout or None, env=engine_env)
         events.append(redact(out, secrets))
         stderr += redact(err, secrets)
-        result = parse(out)
+        result = parse_round(a.engine, parse, out, err)
+        # why: agy exits 0 on a soft-denied tool; its parser marks such a round failed
+        if result.pop("failed", False) and not code:
+            code = 1
         round_text = result.pop("text")
         if round_text:
             text = redact(round_text, secrets)
@@ -921,6 +1081,8 @@ def _execute(
         entry["guard"] = scoping.guard(cwd, unit_scope, before) if unit_scope else []
         if entry["guard"]:
             entry["status"] = "scope_breach"
+            break
+        if scan_persisted():
             break
         if timed_out:
             if session and not timed_out_once:
@@ -985,6 +1147,7 @@ def _execute(
         message = fix_prompt(check, last_failure, attempt, max_attempts)
         cmd = build(current, message, session)
 
+    scan_persisted()  # why: review rounds run agy too
     totals.update({"exit": code, "secs": round(time.monotonic() - started, 1), "session_id": session})
     entry["result"] = totals
     changed = scoping.run_changed(cwd, before)
@@ -1028,6 +1191,9 @@ def _execute(
     print(f"{NAME}: ledger entry {rid} in {os.path.relpath(path, ledger_root)}", file=sys.stderr)
     if entry["guard"]:
         print(f"{NAME}: changed outside the write scope: " + ", ".join(entry["guard"]), file=sys.stderr)
+        return 4
+    if entry.get("persisted"):
+        print(f"{NAME}: {PERSISTED_MESSAGE}" + ", ".join(entry["persisted"]), file=sys.stderr)
         return 4
     if entry["status"] == "timeout":
         print(f"{NAME}: the engine ran past --timeout {a.timeout}s", file=sys.stderr)
@@ -1467,12 +1633,14 @@ def main(argv=None, unit_id: str | None = None) -> int:
         metavar="ID",
         help="continue the engine session of a ledger entry (e.g. implement after --explore)",
     )
-    p.add_argument("--engine", choices=engines.ENGINES, help="who implements: opencode (default), codex, or claude")
+    p.add_argument(
+        "--engine", choices=engines.ENGINES, help="who implements: opencode (default), codex, claude, or agy"
+    )
     p.add_argument("--allow-paid", action="store_true", help="allow metered (per-token) or non-free OpenCode models")
     p.add_argument(
         "--no-sandbox",
         action="store_true",
-        help="opencode: skip bubblewrap; the scope is then only checked after the run",
+        help="opencode, agy: skip bubblewrap; the scope is then only checked after the run",
     )
     p.add_argument(
         "--allow-domain",

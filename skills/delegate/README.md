@@ -1,6 +1,6 @@
 # delegate
 
-Universal, orchestrator-neutral delegation skill for `repo-standard` and any Git repository. An orchestrator (Antigravity, OpenCode, Codex, Claude Code, or a developer on the CLI) plans and reviews while an implementer engine (`opencode`, `codex`, or `claude`) explores, edits within a strict file scope, runs checks, fixes its own failures, and leaves clean commits on a feature branch.
+Universal, orchestrator-neutral delegation skill for `repo-standard` and any Git repository. An orchestrator (Antigravity, OpenCode, Codex, Claude Code, or a developer on the CLI) plans and reviews while an implementer engine (`opencode`, `codex`, `claude`, or `agy`) explores, edits within a strict file scope, runs checks, fixes its own failures, and leaves clean commits on a feature branch.
 
 See [SKILL.md](SKILL.md) for the agent workflow, [references/engines.md](references/engines.md) for engines/tiers/scopes, and [references/running.md](references/running.md) for CLI flags, batches, and jobs.
 
@@ -12,6 +12,7 @@ See [SKILL.md](SKILL.md) for the agent workflow, [references/engines.md](referen
   - **OpenCode** (`opencode` + `bwrap` bubblewrap on Linux, default engine).
   - **Codex** (`codex` CLI, logged in).
   - **Claude Code** (`claude` CLI, logged in, plus `bwrap` and `socat` on Linux for Claude's sandbox).
+  - **Antigravity CLI** (`agy` + `bwrap`; sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` so the sandboxed run finds a file token; it is stored as a plain file inside `~/.gemini/antigravity-cli`, never mounted itself: each run copies it into the sandbox's tmpfs state dir, where the engine's commands can still read it, and discards that copy after the run). With a host routing profile active, run it with `--plan agy`.
 
 ## Install
 
