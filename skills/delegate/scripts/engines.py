@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scope as scoping  # noqa: E402
@@ -1257,14 +1258,18 @@ def _agy_copy_conversation(src_fd: int, conv: str, dst_fd: int, strict: bool) ->
     return problems
 
 
-def _agy_connect(path: str) -> sqlite3.Connection:
+def _agy_connect(path: str, immutable: bool = False) -> sqlite3.Connection:
     """A connection hardened for a hostile file: defensive mode, no trusted schema, cell size checks.
 
+    immutable opens the file read-only with SQLite's immutable flag: no lock, no WAL and no -shm is opened or created.
     Fails closed (AgyStateError) when this Python's sqlite3 cannot turn defensive mode on (setconfig, 3.12+).
     """
     if not hasattr(sqlite3.Connection, "setconfig") or not hasattr(sqlite3, "SQLITE_DBCONFIG_DEFENSIVE"):
         raise AgyStateError("this Python's sqlite3 cannot enable SQLITE_DBCONFIG_DEFENSIVE (needs Python 3.12+)")
-    con = sqlite3.connect(path, isolation_level=None)
+    if immutable:
+        con = sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro&immutable=1", isolation_level=None, uri=True)
+    else:
+        con = sqlite3.connect(path, isolation_level=None)
     try:
         con.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
         con.execute("PRAGMA trusted_schema=OFF")
@@ -1346,6 +1351,175 @@ def _agy_check_db(path: str, allowed: frozenset = AGY_DB_SCHEMA, version: str | 
                 return "its WAL could not be checkpointed"
             os.unlink(side)
     return None
+
+
+# The db check runs in a child process under bwrap (_agy_check_db_sandboxed); these bound it.
+AGY_CHECK_TIMEOUT = 120  # seconds of wall time before the child is killed
+AGY_CHECK_LIMITS = {
+    "RLIMIT_AS": 1 << 30,
+    "RLIMIT_CPU": 60,
+    "RLIMIT_FSIZE": 2 * AGY_BOX_MAX_BYTES,
+    "RLIMIT_NOFILE": 64,
+    "RLIMIT_CORE": 0,
+}
+_AGY_CHECK_OUTPUT_MAX = 1 << 16
+_AGY_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+# The child imports this module from a read-only bind and runs _agy_check_child(src, out); nothing else.
+_AGY_CHECK_CODE = "import sys; sys.path.insert(0, sys.argv[1]); import engines; sys.exit(engines._agy_check_child(sys.argv[2], sys.argv[3]))"
+
+
+def _agy_check_prefix(src: str, out: str) -> tuple[list[str], str, str, str]:
+    """bwrap argv for the db check child, and the paths it sees for src, out and this scripts dir.
+
+    Every namespace is unshared (network included), so the child sees only /usr (with the /bin, /lib symlinks),
+    the Python prefix, /etc/ld.so.cache, this scripts dir and the snapshot dir `src`, all read-only; `out` (a
+    fresh empty dir) is its only writable path besides a tmpfs /tmp. It dies with its parent and drops every
+    capability. Raises AgyStateError when bwrap is not installed.
+    """
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise AgyStateError("bubblewrap (bwrap) is not installed, so the db cannot be checked in a sandbox")
+    cmd = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"]
+    cmd += ["--setenv", "PATH", "/usr/bin:/bin", "--ro-bind", "/usr", "/usr"]
+    for path in ("/bin", "/sbin", "/lib", "/lib32", "/lib64"):
+        if os.path.islink(path):
+            cmd += ["--symlink", os.readlink(path), path]
+        elif os.path.isdir(path):
+            cmd += ["--ro-bind", path, path]
+    seen = set()
+    for path in ("/etc/ld.so.cache", sys.base_prefix, sys.prefix, os.path.dirname(os.path.realpath(sys.executable))):
+        real = os.path.realpath(path)
+        if real in seen or real == os.sep or _is_under(real, "/usr") or not os.path.exists(real):
+            continue
+        seen.add(real)
+        cmd += ["--ro-bind", real, real]
+    cmd += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    cmd += ["--ro-bind", _AGY_SCRIPTS_DIR, "/delegate", "--ro-bind", src, "/in", "--bind", out, "/out", "--chdir", "/"]
+    return cmd, "/in", "/out", "/delegate"
+
+
+def _agy_check_child(src: str, out: str) -> int:
+    """The sandboxed half of _agy_check_db_sandboxed: read the request on stdin, check a copy, print a verdict.
+
+    The request is {"name", "allowed", "version"}; `name` and its -wal are copied from `src` into `out`, where
+    _agy_check_db checks and checkpoints them. The verdict is one JSON object, {"refused": null} with `out` holding
+    only the checkpointed db, or {"refused": "<why>"}.
+    """
+    import resource
+
+    for limit, value in AGY_CHECK_LIMITS.items():
+        resource.setrlimit(getattr(resource, limit), (value, value))
+    request = json.loads(sys.stdin.read(_AGY_CHECK_OUTPUT_MAX << 4))
+    name = request["name"]
+    if not (name.endswith(".db") and AGY_CONVERSATION_ID.fullmatch(name[:-3])):
+        raise ValueError(f"{name!r} is not a conversation db name")
+    allowed = frozenset(tuple(row) for row in request["allowed"])
+    for suffix in ("", "-wal"):
+        if os.path.isfile(os.path.join(src, name + suffix)):
+            shutil.copyfile(os.path.join(src, name + suffix), os.path.join(out, name + suffix))
+    why = _agy_check_db(os.path.join(out, name), allowed, request["version"])
+    print(json.dumps({"refused": why}), flush=True)
+    return 0
+
+
+def _agy_check_verdict(data: bytes) -> tuple[bool, str | None]:
+    """(well_formed, refusal) from the child's output: exactly one JSON object {"refused": null | "<why>"}."""
+    try:
+        verdict = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False, None
+    if not isinstance(verdict, dict) or set(verdict) != {"refused"}:
+        return False, None
+    why = verdict["refused"]
+    if why is not None and not isinstance(why, str):
+        return False, None
+    return True, why if why is None else why[:600]
+
+
+def _agy_check_db_sandboxed(
+    db_dir: str, name: str, allowed: frozenset = AGY_DB_SCHEMA, version: str | None = None
+) -> str | None:
+    """Why the db `name` in `db_dir` (a private snapshot) is refused, or None once it is replaced by the checked copy.
+
+    why: _agy_check_db reads a file the sandbox wrote, so a db built to hit a SQLite parser bug must not reach the
+    host's own SQLite. The whole check (schema match, integrity check, WAL checkpoint) runs in a child under bwrap
+    (_agy_check_prefix, AGY_CHECK_LIMITS, AGY_CHECK_TIMEOUT). A crash, a hang, a non-zero exit, a malformed verdict,
+    a missing bwrap or any unexpected output file refuses the db (fail closed). The checkpointed db the child wrote
+    is the one installed: it is copied by fd over the snapshot db, its -wal removed, and on the host only its
+    sqlite_schema is read again, immutable (no WAL, no lock), and must still match `allowed` byte for byte.
+    """
+    out = tempfile.mkdtemp(prefix="delegate-agy-dbcheck-", dir=os.path.dirname(os.path.abspath(db_dir)))
+    try:
+        try:
+            prefix, src_in, out_in, scripts_in = _agy_check_prefix(db_dir, out)
+        except AgyStateError as error:
+            return str(error)
+        argv = prefix + [os.path.realpath(sys.executable), "-I", "-S", "-B", "-c", _AGY_CHECK_CODE, scripts_in, src_in, out_in]
+        request = json.dumps({"name": name, "allowed": [list(row) for row in allowed], "version": version}).encode()
+        with tempfile.TemporaryFile() as log:
+            try:
+                proc = subprocess.Popen(
+                    argv, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.DEVNULL, cwd="/", env={"PATH": "/usr/bin:/bin"}
+                )
+            except OSError as error:
+                return f"the sandboxed db check could not start: {error.strerror or error}"
+            try:
+                proc.communicate(request, timeout=AGY_CHECK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                return f"the sandboxed db check did not finish within {AGY_CHECK_TIMEOUT}s"
+            if proc.returncode != 0:
+                how = f"signal {-proc.returncode}" if proc.returncode < 0 else f"exit {proc.returncode}"
+                return f"the sandboxed db check failed ({how})"
+            log.seek(0)
+            data = log.read(_AGY_CHECK_OUTPUT_MAX + 1)
+        ok, why = _agy_check_verdict(data) if len(data) <= _AGY_CHECK_OUTPUT_MAX else (False, None)
+        if not ok:
+            return "the sandboxed db check returned a malformed verdict"
+        if why:
+            return why
+        try:
+            return _agy_take_checked(out, db_dir, name, allowed, version)
+        except (AgyStateError, OSError) as error:
+            return f"the sandboxed db check output cannot be taken: {error}"
+    finally:
+        agy_box_remove(out)
+
+
+def _agy_take_checked(out: str, db_dir: str, name: str, allowed: frozenset, version: str | None) -> str | None:
+    """Copy the child's checkpointed db from `out` over `name` in `db_dir` by fd, then re-read its schema."""
+    out_fd = _agy_open_dir(out)
+    dst_fd = _agy_open_dir(db_dir)
+    try:
+        if os.listdir(out_fd) != [name]:
+            return "the sandboxed db check left unexpected files"
+        try:
+            src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=out_fd)
+        except OSError as error:
+            return f"the sandboxed db check output cannot be read: {_agy_open_error(out_fd, name, error)}"
+        try:
+            if not stat.S_ISREG(os.fstat(src).st_mode):
+                return "the sandboxed db check output is not a regular file"
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.unlink(name + suffix, dir_fd=dst_fd)
+                except FileNotFoundError:
+                    pass
+            _agy_copy_file(src, dst_fd, name, _AgyBudget(), f"conversations/{name}")
+        finally:
+            os.close(src)
+    finally:
+        os.close(out_fd)
+        os.close(dst_fd)
+    try:
+        con = _agy_connect(os.path.join(db_dir, name), immutable=True)
+        try:
+            return _agy_schema_refusal(_agy_schema(con), allowed, version)
+        finally:
+            con.close()
+    except sqlite3.Error as error:
+        return f"not a valid SQLite database after the sandboxed check: {error}"
 
 
 def _agy_open_state(home: str | None) -> int | None:
@@ -1667,7 +1841,9 @@ def _agy_snapshot(box: AgyBox, dest: str) -> list[str]:
         os.close(dest_fd)
     db = os.path.join(dest, "conversations", conv + ".db")
     if os.path.exists(db):
-        why = _agy_check_db(db, AGY_DB_SCHEMA | box.schemas.get(conv, frozenset()), box.agy_version)
+        why = _agy_check_db_sandboxed(
+            os.path.dirname(db), conv + ".db", AGY_DB_SCHEMA | box.schemas.get(conv, frozenset()), box.agy_version
+        )
         if why:
             problems.append(f"conversations/{conv}.db ({why})")
     elif os.path.exists(db + "-wal"):

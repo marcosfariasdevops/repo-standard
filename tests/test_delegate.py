@@ -130,6 +130,39 @@ def _tree(root: Path) -> dict[str, tuple]:
     return out
 
 
+def _bwrap_check_works() -> bool:
+    """True when bwrap can start the db check child here (some CI hosts forbid unprivileged user namespaces)."""
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        return False
+    tmp = tempfile.mkdtemp(prefix="delegate-bwrap-probe-")
+    try:
+        prefix = engines._agy_check_prefix(tmp, tmp)[0]
+        return subprocess.run(prefix + [os.path.realpath(sys.executable), "-I", "-S", "-c", "pass"], capture_output=True).returncode == 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+BWRAP_CHECK = _bwrap_check_works()
+_unsandboxed_check = None
+
+
+def setUpModule() -> None:
+    # why: where bwrap cannot run, copy-back tests still drive the same child protocol, only without bwrap; the
+    # sandbox tests themselves are skipped there
+    global _unsandboxed_check
+    if not BWRAP_CHECK:
+        _unsandboxed_check = mock.patch.object(
+            engines, "_agy_check_prefix", lambda src, out: ([], src, out, engines._AGY_SCRIPTS_DIR)
+        )
+        _unsandboxed_check.start()
+
+
+def tearDownModule() -> None:
+    if _unsandboxed_check is not None:
+        _unsandboxed_check.stop()
+
+
 class _HostSession:
     """A separate process holding a SQLite connection open on `db`, as an interactive host agy session does."""
 
@@ -1146,6 +1179,83 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertIn("conversations/22222222-2222-4222-8222-222222222222.db", problem)
         box.session = "../22222222-2222-4222-8222-222222222222"
         self.assertIn("not an agy conversation id", engines.agy_box_problems(box)[0])
+
+    def _checked_box(self, name: str) -> tuple[engines.AgyBox, Path]:
+        home, state = self._agy_home(name)
+        box = self._box(home)
+        _write_conversation(Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"])
+        box.session = "11111111-1111-4111-8111-111111111111"
+        return box, state
+
+    def test_agy_db_check_child_that_crashes_hangs_or_lies_fails_closed(self) -> None:
+        db = "11111111-1111-4111-8111-111111111111.db"
+        planted = (
+            "import sys, shutil, sqlite3\n"
+            f"shutil.copyfile(sys.argv[2] + '/{db}', sys.argv[3] + '/{db}')\n"
+            f"con = sqlite3.connect(sys.argv[3] + '/{db}')\n"
+            "con.execute('CREATE TRIGGER t AFTER INSERT ON steps BEGIN SELECT 1; END')\n"
+            "con.commit()\n"
+            "con.close()\n"
+            "print('{\"refused\": null}')\n"
+        )
+        cases = {
+            "crash": ("import os; os.abort()", "the sandboxed db check failed ("),
+            "exit": ("import sys; sys.exit(3)", "the sandboxed db check failed (exit 3)"),
+            "hang": ("while True: pass", "the sandboxed db check did not finish within 1s"),
+            "garbage": ("print('ok')", "malformed verdict"),
+            "extra key": ("print('{\"refused\": null, \"x\": 1}')", "malformed verdict"),
+            "flood": ("import sys; sys.stdout.write('{' * 70000)", "malformed verdict"),
+            "no db": ("print('{\"refused\": null}')", "left unexpected files"),
+            "a lying child": (planted, "schema not in the allowlist"),
+        }
+        for kind, (code, expected) in cases.items():
+            with self.subTest(kind):
+                box, state = self._checked_box(f"childhome-{kind.replace(' ', '-')}")
+                with mock.patch.object(engines, "_AGY_CHECK_CODE", code), mock.patch.object(engines, "AGY_CHECK_TIMEOUT", 1):
+                    result = engines.agy_copy_back(box)
+                self.assertEqual((result.copied, result.kept, result.failed), ([], [], []))
+                [problem] = result.refused
+                self.assertTrue(problem.startswith(f"conversations/{db} ("), problem)
+                self.assertIn(expected, problem)
+                self.assertEqual(os.listdir(state / "conversations"), [])
+        # No bwrap: the check cannot be sandboxed, so the db is refused.
+        box, state = self._checked_box("childhome-nobwrap")
+        with mock.patch.object(engines, "_agy_check_prefix", side_effect=engines.AgyStateError("bubblewrap (bwrap) is not installed")):
+            self.assertIn("bwrap", engines.agy_copy_back(box).refused[0])
+        self.assertEqual(os.listdir(state / "conversations"), [])
+
+    @unittest.skipUnless(BWRAP_CHECK, "needs bubblewrap with user namespaces")
+    def test_agy_db_check_child_sees_only_its_snapshot_and_no_network(self) -> None:
+        box, state = self._checked_box("childhome-isolated")
+        code = (
+            "import json, os, socket, sys, resource\n"
+            "try:\n"
+            "    open(os.path.join(sys.argv[2], 'planted'), 'w')\n"
+            "    writable = True\n"
+            "except OSError:\n"
+            "    writable = False\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import engines\n"
+            "seen = {}\n"
+            "def probe(path, allowed, version):\n"
+            "    seen.update(ifaces=[n for _, n in socket.if_nameindex()], root=sorted(os.listdir('/')), inputs=sorted(os.listdir(sys.argv[2])),\n"
+            "                writable=writable, home=os.path.exists(%r), env=sorted(os.environ),\n"
+            "                limits=[resource.getrlimit(getattr(resource, n))[0] for n in ('RLIMIT_AS', 'RLIMIT_CPU', 'RLIMIT_NOFILE')])\n"
+            "    return json.dumps(seen)\n"
+            "engines._agy_check_db = probe\n"
+            "sys.exit(engines._agy_check_child(sys.argv[2], sys.argv[3]))\n"
+        ) % str(self.tmp)
+        with mock.patch.object(engines, "_AGY_CHECK_CODE", code):
+            [problem] = engines.agy_copy_back(box).refused
+        seen = json.loads(problem[len("conversations/11111111-1111-4111-8111-111111111111.db (") : -1])
+        self.assertEqual(seen["ifaces"], ["lo"])
+        self.assertFalse(seen["writable"])
+        self.assertFalse(seen["home"])
+        self.assertNotIn("home", seen["root"])
+        self.assertEqual(seen["inputs"], ["11111111-1111-4111-8111-111111111111.db"])
+        self.assertLessEqual(set(seen["env"]), {"PATH", "PWD", "LC_CTYPE"})  # why: bwrap sets PWD, Python LC_CTYPE
+        self.assertEqual(seen["limits"], [engines.AGY_CHECK_LIMITS[n] for n in ("RLIMIT_AS", "RLIMIT_CPU", "RLIMIT_NOFILE")])
+        self.assertEqual(os.listdir(state / "conversations"), [])
 
     def test_agy_copy_back_of_a_resumed_conversation_replaces_only_its_own_files(self) -> None:
         home, state = self._agy_home("resumehome")
