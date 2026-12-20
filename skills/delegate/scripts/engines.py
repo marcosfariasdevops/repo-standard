@@ -14,7 +14,9 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -784,13 +786,16 @@ def agy_token_files(home: str | None = None, env=None) -> list[str]:
 
 AGY_STAGE = ".delegate-agy-stage"
 AGY_STAGE_MAX_BYTES = 64 << 20
-# Host state that must persist across runs (resume, plans): the only subdirectories bound writable.
-AGY_RW_DIRS = ("conversations", "brain")
+# Subdirectories agy writes per conversation (resume, plans): bound from the run's private box (agy_box_open),
+# never from the host; only the run's own conversation is copied back, validated (agy_copy_back).
+AGY_PRIVATE_DIRS = ("conversations", "brain")
+# why: delegate before #77 bound these host dirs writable; agy_recover still cleans what such a killed run left
+AGY_RW_DIRS = AGY_PRIVATE_DIRS
 # Subdirectories agy writes but nothing needs kept: an empty tmpfs each run (media_cas can grow large).
 AGY_SCRATCH_DIRS = ("log", "crashes", "media_cas")
 # Subdirectories agy reads and rewrites (default project ID, conversation metadata): copied in, writes discarded.
 AGY_COPY_DIRS = ("cache", "implicit", "presence")
-# Names host agy loads as config or code; created in AGY_RW_DIRS during a run, they are removed and fail it.
+# Names host agy loads as config or code: never copied back from a run, and the run fails naming them.
 AGY_RW_DENY_NAMES = (
     "hooks.json",
     "plugin.json",
@@ -814,15 +819,16 @@ def _agy_staged(path: str) -> bool:
     return os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) <= AGY_STAGE_MAX_BYTES
 
 
-def agy_state_layout(home: str | None = None, stage: str | None = None) -> list[str]:
-    """bubblewrap arguments that rebuild ~/.gemini/antigravity-cli as a tmpfs directory.
+def agy_state_layout(home: str | None = None, stage: str | None = None, box: str | None = None) -> list[str]:
+    """bubblewrap arguments that rebuild ~/.gemini/antigravity-cli as a tmpfs directory no host path is writable in.
 
-    Only AGY_RW_DIRS are bound writable, so conversations persist; AGY_SCRATCH_DIRS get an empty tmpfs and
-    AGY_COPY_DIRS a discarded copy from the stage; every
-    other subdirectory (bin, builtin, plugin_data, updater, unknown future ones) is bound read-only, because host
-    agy runs code from them outside any sandbox. Relative symlinks are recreated. Top-level files, the token and
-    conversation_summaries.db among them, are copied in from the private stage as regular files: agy's token
-    rename stays inside one filesystem, and the WAL-mode db never shares a host file with a sandbox WAL.
+    AGY_PRIVATE_DIRS are bound from the run's box (agy_box_open), or get an empty tmpfs without one, so nothing the
+    sandbox writes there reaches the host; AGY_SCRATCH_DIRS get an empty tmpfs and AGY_COPY_DIRS a discarded copy
+    from the stage; every other subdirectory (bin, builtin, plugin_data, updater, unknown future ones) is bound
+    read-only, because host agy runs code from them outside any sandbox. Relative symlinks are recreated. Top-level
+    files, the token and conversation_summaries.db among them, are copied in from the private stage as regular
+    files: agy's token rename stays inside one filesystem, and the WAL-mode db never shares a host file with a
+    sandbox WAL.
     """
     state = agy_state_dir(home)
     if not os.path.isdir(state):
@@ -830,6 +836,8 @@ def agy_state_layout(home: str | None = None, stage: str | None = None) -> list[
     args = ["--tmpfs", state]
     for name in sorted(os.listdir(state)):
         path = os.path.join(state, name)
+        if name in AGY_PRIVATE_DIRS:
+            continue  # why: whatever the host has there (a symlink included), the sandbox gets the box
         if os.path.islink(path):
             target = os.readlink(path)
             if not os.path.isabs(target) and ".." not in target.split(os.sep):
@@ -838,10 +846,11 @@ def agy_state_layout(home: str | None = None, stage: str | None = None) -> list[
             args += ["--tmpfs", path]
         elif name in AGY_COPY_DIRS and os.path.isdir(path):
             continue  # why: the stage carries a copy; the wrapper's cp recreates it on the state tmpfs
-        elif name in AGY_RW_DIRS and os.path.isdir(path):
-            args += ["--bind", path, path]
         elif os.path.isdir(path):
             args += ["--ro-bind", path, path]
+    for name in AGY_PRIVATE_DIRS:
+        path = os.path.join(state, name)
+        args += ["--bind", os.path.join(box, name), path] if box else ["--tmpfs", path]
     if stage:
         args += ["--ro-bind", stage, agy_stage_path(home)]
     return args
@@ -854,14 +863,13 @@ def agy_stage_path(home: str | None = None) -> str:
 def agy_state_stage(home: str | None = None, env: dict | None = None) -> str:
     """A private 0700 dir with 0600 copies of the top-level state files the sandbox gets as regular files.
 
-    Lives in $XDG_RUNTIME_DIR when set (a per-user tmpfs), so a killed run leaves no copy on disk. The host token
+    Lives in $XDG_RUNTIME_DIR (agy_runtime_dir: a per-user tmpfs, required), so a killed run leaves no copy on disk. The host token
     is never mounted; agy refreshes into the sandbox's copy, which is discarded after the run (Google refresh
     tokens do not rotate, so the host file stays valid). Removed again if a copy fails.
     """
-    env = os.environ if env is None else env
-    runtime = env.get("XDG_RUNTIME_DIR")
+    runtime = agy_runtime_dir(env)
     state = agy_state_dir(home)
-    tmp = tempfile.mkdtemp(prefix="delegate-agy-stage-", dir=runtime if runtime and os.path.isdir(runtime) else None)
+    tmp = tempfile.mkdtemp(prefix="delegate-agy-stage-", dir=runtime)
     try:
         os.chmod(tmp, 0o700)
         files = []
@@ -917,6 +925,1003 @@ def agy_token_secrets(stage: str | None, home: str | None = None, env: dict | No
             pass
         found.update(re.findall(r"ya29\.[\w.-]{8,}|1//[\w.-]{8,}", raw))
     return tuple(sorted(found))
+
+
+# --- agy run-private conversation state ---
+
+# agy conversation ids are lowercase UUIDs (agy 1.6.1); anything else is refused before it names a path.
+AGY_CONVERSATION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# The agy version AGY_DB_SCHEMA was read from; a sandboxed run refuses any other one (agy_version_drift), because
+# a new agy may migrate its schema and then every copy-back would be refused after the model round.
+AGY_DB_SCHEMA_VERSION = "1.6.1"
+# Re-pin after an agy update: run `python3 skills/delegate/scripts/agy_schema.py <db>` on a conversation db the
+# installed agy wrote in a session you started (it prints these rows read-only from a copy), have a human review the
+# SQL of every added row, paste the rows here and set AGY_DB_SCHEMA_VERSION.
+# The sqlite_schema rows (type, name, tbl_name, sql) of every conversation db agy 1.6.1 writes, read from real ones.
+# why: a run could add a trigger, view, virtual table or column default that host agy then executes on resume;
+# a copied-back db may hold only these rows, or those of the host copy it resumed.
+AGY_DB_SCHEMA = frozenset(
+    {
+        ("index", "idx_steps_status", "steps", "CREATE INDEX `idx_steps_status` ON `steps`(`status`)"),
+        ("index", "idx_steps_step_type", "steps", "CREATE INDEX `idx_steps_step_type` ON `steps`(`step_type`)"),
+        ("index", "sqlite_autoindex_trajectory_meta_1", "trajectory_meta", None),
+        ("index", "sqlite_autoindex_trajectory_metadata_blob_1", "trajectory_metadata_blob", None),
+        (
+            "table",
+            "battle_mode_infos",
+            "battle_mode_infos",
+            "CREATE TABLE `battle_mode_infos` (`idx` integer,`data` blob,PRIMARY KEY (`idx`))",
+        ),
+        (
+            "table",
+            "executor_metadata",
+            "executor_metadata",
+            "CREATE TABLE `executor_metadata` (`idx` integer,`data` blob,PRIMARY KEY (`idx`))",
+        ),
+        (
+            "table",
+            "gen_metadata",
+            "gen_metadata",
+            "CREATE TABLE `gen_metadata` (`idx` integer,`data` blob,`size` integer NOT NULL DEFAULT 0,PRIMARY KEY (`idx`))",
+        ),
+        (
+            "table",
+            "parent_references",
+            "parent_references",
+            "CREATE TABLE `parent_references` (`idx` integer,`data` blob,PRIMARY KEY (`idx`))",
+        ),
+        (
+            "table",
+            "steps",
+            "steps",
+            "CREATE TABLE `steps` (`idx` integer,`step_type` integer NOT NULL DEFAULT 0,`status` integer NOT NULL "
+            "DEFAULT 0,`has_subtrajectory` numeric NOT NULL DEFAULT false,`metadata` blob,`error_details` blob,"
+            "`permissions` blob,`task_details` blob,`render_info` blob,`step_payload` blob,`step_format` integer "
+            "NOT NULL DEFAULT 0,PRIMARY KEY (`idx`))",
+        ),
+        (
+            "table",
+            "trajectory_meta",
+            "trajectory_meta",
+            "CREATE TABLE `trajectory_meta` (`trajectory_id` text,`cascade_id` text,`trajectory_type` integer,"
+            "`source` integer,PRIMARY KEY (`trajectory_id`))",
+        ),
+        (
+            "table",
+            "trajectory_metadata_blob",
+            "trajectory_metadata_blob",
+            'CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT "main",`data` blob,PRIMARY KEY (`id`))',
+        ),
+    }
+)
+# The files of one conversation in conversations/; -shm is SQLite's rebuildable index and never copied.
+AGY_DB_SUFFIXES = (".db", ".db-wal")
+AGY_BOX_MAX_BYTES = 256 << 20
+AGY_BOX_MAX_FILES = 10000
+AGY_BOX_MAX_DEPTH = 32
+_AGY_FLOCK = "hhqqi"  # struct flock on Linux: l_type, l_whence, l_start, l_len, l_pid
+
+
+class AgyStateError(RuntimeError):
+    """A conversation cannot be staged into, or copied back out of, a run's private box."""
+
+
+class AgyBox:
+    """A run's private agy state: `conversations/` and `brain/` bound writable into the sandbox (agy_state_layout).
+
+    session is the conversation the run owns, the only one agy_copy_back() copies to the host; host maps each
+    conversation staged for resume to the stat keys of its host files at staging, so a change on the host during
+    the run (an interactive agy session, `agy conversations compact`) is never overwritten.
+    """
+
+    def __init__(self, path: str, home: str | None = None):
+        self.path = path
+        self.home = home
+        self.session: str | None = None
+        self.host: dict[str, dict] = {}
+        self.schemas: dict[str, frozenset] = {}
+        self.agy_version: str | None = None
+        self.host_extra: list[str] = []
+        self.reported: set[str] = set()
+
+
+class AgyCopyBack(tuple):
+    """agy_copy_back()'s result: copied (host paths written), refused (validation problems: nothing was copied),
+    kept (a host copy left as it was) and failed (an install error after `copied` was written)."""
+
+    def __new__(cls, copied=(), refused=(), kept=(), failed=()):
+        return super().__new__(cls, (list(copied), list(refused), list(kept), list(failed)))
+
+    copied = property(lambda self: self[0])
+    refused = property(lambda self: self[1])
+    kept = property(lambda self: self[2])
+    failed = property(lambda self: self[3])
+
+
+def _agy_lstat_key(dir_fd: int | None, name: str) -> list | None:
+    if dir_fd is None:
+        return None
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    return [st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def _agy_host_keys(conv_fd: int | None, conv: str) -> dict:
+    keys = {suffix: _agy_lstat_key(conv_fd, conv + suffix) for suffix in AGY_DB_SUFFIXES}
+    wal = keys[".db-wal"]
+    if wal is not None and stat.S_ISREG(wal[1]) and wal[2] == 0:
+        keys[".db-wal"] = None  # why: SQLite creates and drops an empty WAL on any open; it holds no change
+    return keys
+
+
+def _agy_locked(dir_fd: int, name: str) -> bool:
+    """True when another process holds a POSIX lock on `name` (SQLite does while a connection is open).
+
+    why: F_GETLK only reads the lock table; the file is opened read-only and never changed. A symlink or special
+    file counts as in use, so nothing ever acts on it.
+    """
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return True
+        probe = struct.pack(_AGY_FLOCK, fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+        return struct.unpack(_AGY_FLOCK, fcntl.fcntl(fd, fcntl.F_GETLK, probe))[0] != fcntl.F_UNLCK
+    finally:
+        os.close(fd)
+
+
+def _agy_in_use(conv_fd: int, conv: str) -> bool:
+    return any(_agy_locked(conv_fd, conv + suffix) for suffix in (".db", ".db-wal", ".db-shm"))
+
+
+def _agy_subdir(dir_fd: int, name: str, create: bool = False) -> int | None:
+    """An fd for the directory `name` in `dir_fd`, never through a symlink; None when it is missing."""
+    try:
+        return _agy_open_dir(name, dir_fd)
+    except FileNotFoundError:
+        if not create:
+            return None
+    try:
+        os.mkdir(name, 0o700, dir_fd=dir_fd)
+    except FileExistsError:
+        pass
+    return _agy_open_dir(name, dir_fd)
+
+
+def _agy_refusal(name: str, st: os.stat_result) -> str | None:
+    """Why an entry of a run's conversation must not reach the host, or None."""
+    mode = st.st_mode
+    if name in AGY_RW_DENY_NAMES or name.endswith(AGY_RW_DENY_SUFFIXES):
+        return "a name host agy loads as config or code"
+    if stat.S_ISLNK(mode):
+        return "a symlink"
+    if stat.S_ISDIR(mode):
+        return None
+    if not stat.S_ISREG(mode):
+        return "not a regular file"
+    if mode & 0o111:
+        return "executable"
+    return None
+
+
+class _AgyBudget:
+    def __init__(self):
+        self.bytes, self.files = AGY_BOX_MAX_BYTES, AGY_BOX_MAX_FILES
+
+    def take(self, label: str) -> None:
+        self.files -= 1
+        if self.files < 0:
+            raise AgyStateError(f"{label}: more than {AGY_BOX_MAX_FILES} files in one conversation")
+
+
+def _agy_copy_file(src_fd: int, dst_dir_fd: int, name: str, budget: _AgyBudget, label: str) -> None:
+    """Copy the open regular file `src_fd` to a new file `name` (O_CREAT | O_EXCL, mode 0600) in `dst_dir_fd`."""
+    budget.take(label)
+    dst = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dst_dir_fd)
+    try:
+        while True:
+            chunk = os.read(src_fd, 1 << 20)
+            if not chunk:
+                break
+            budget.bytes -= len(chunk)
+            if budget.bytes < 0:
+                raise AgyStateError(f"{label}: the conversation is larger than {AGY_BOX_MAX_BYTES >> 20} MiB")
+            os.write(dst, chunk)
+    finally:
+        os.close(dst)
+
+
+def _agy_open_error(dir_fd: int, name: str, error: OSError) -> str:
+    """Why opening `name` failed, naming a symlink as one (O_NOFOLLOW gives ELOOP, or ENOTDIR with O_DIRECTORY)."""
+    try:
+        if stat.S_ISLNK((os.lstat(name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(name)).st_mode):
+            return "a symlink"
+    except OSError:
+        pass
+    return error.strerror or str(error)
+
+
+def _agy_copy_entry(src_dir_fd: int, name: str, dst_dir_fd: int, budget, label: str, problems: list, strict: bool) -> None:
+    """Copy one regular file by fd; an entry _agy_refusal() names is a problem when strict, else skipped."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=src_dir_fd)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        if strict:
+            problems.append(f"{label} ({_agy_open_error(src_dir_fd, name, error)})")
+        return
+    try:
+        st = os.fstat(fd)
+        why = _agy_refusal(name, st)
+        if why is None and stat.S_ISDIR(st.st_mode):
+            why = "a directory"
+        if why is None and name.endswith("-wal") and st.st_size == 0:
+            return  # why: an empty WAL carries nothing; SQLite recreates it
+        if why:
+            if strict:
+                problems.append(f"{label} ({why})")
+            return
+        _agy_copy_file(fd, dst_dir_fd, name, budget, label)
+    finally:
+        os.close(fd)
+
+
+def _agy_copy_tree(src_fd: int, dst_fd: int, label: str, budget, problems: list, strict: bool, depth: int = 0) -> None:
+    if depth > AGY_BOX_MAX_DEPTH:
+        raise AgyStateError(f"{label}: nested deeper than {AGY_BOX_MAX_DEPTH} levels")
+    for name in sorted(os.listdir(src_fd)):
+        path = f"{label}/{name}"
+        try:
+            st = os.lstat(name, dir_fd=src_fd)
+        except FileNotFoundError:
+            continue
+        why = _agy_refusal(name, st)
+        if why:
+            if strict:
+                problems.append(f"{path} ({why})")
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            _agy_copy_entry(src_fd, name, dst_fd, budget, path, problems, strict)
+            continue
+        try:
+            child = _agy_open_dir(name, src_fd)
+        except OSError as error:
+            if strict:
+                problems.append(f"{path} ({_agy_open_error(src_fd, name, error)})")
+            continue
+        try:
+            budget.take(path)
+            os.mkdir(name, 0o700, dir_fd=dst_fd)
+            out = _agy_open_dir(name, dst_fd)
+            try:
+                _agy_copy_tree(child, out, path, budget, problems, strict, depth + 1)
+            finally:
+                os.close(out)
+        finally:
+            os.close(child)
+
+
+def _agy_copy_conversation(src_fd: int, conv: str, dst_fd: int, strict: bool) -> list[str]:
+    """Copy conversations/<conv>.db(-wal) and brain/<conv>/ from the state tree at src_fd into dst_fd, by fd.
+
+    Every entry is opened without following symlinks and checked on the open fd. strict (copy-back) returns each
+    entry _agy_refusal() names as a problem; otherwise (staging from the host) such entries are skipped.
+    """
+    problems: list[str] = []
+    budget = _AgyBudget()
+    for name in AGY_PRIVATE_DIRS:
+        try:
+            src = _agy_subdir(src_fd, name)
+        except OSError as error:
+            if strict:
+                problems.append(f"{name} ({_agy_open_error(src_fd, name, error)})")
+            continue
+        if src is None:
+            continue
+        dst = _agy_subdir(dst_fd, name, create=True)
+        try:
+            if name == "conversations":
+                for suffix in AGY_DB_SUFFIXES:
+                    entry = conv + suffix
+                    _agy_copy_entry(src, entry, dst, budget, f"{name}/{entry}", problems, strict)
+                continue
+            label = f"{name}/{conv}"
+            try:
+                tree = _agy_open_dir(conv, src)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                if strict:
+                    problems.append(f"{label} ({_agy_open_error(src, conv, error)})")
+                continue
+            try:
+                os.mkdir(conv, 0o700, dir_fd=dst)
+                out = _agy_open_dir(conv, dst)
+                try:
+                    _agy_copy_tree(tree, out, label, budget, problems, strict)
+                finally:
+                    os.close(out)
+            finally:
+                os.close(tree)
+        finally:
+            os.close(src)
+            os.close(dst)
+    return problems
+
+
+def _agy_connect(path: str) -> sqlite3.Connection:
+    """A connection hardened for a hostile file: defensive mode, no trusted schema, cell size checks.
+
+    Fails closed (AgyStateError) when this Python's sqlite3 cannot turn defensive mode on (setconfig, 3.12+).
+    """
+    if not hasattr(sqlite3.Connection, "setconfig") or not hasattr(sqlite3, "SQLITE_DBCONFIG_DEFENSIVE"):
+        raise AgyStateError("this Python's sqlite3 cannot enable SQLITE_DBCONFIG_DEFENSIVE (needs Python 3.12+)")
+    con = sqlite3.connect(path, isolation_level=None)
+    try:
+        con.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+        con.execute("PRAGMA trusted_schema=OFF")
+        con.execute("PRAGMA cell_size_check=ON")
+    except BaseException:
+        con.close()
+        raise
+    return con
+
+
+def _agy_schema(con: sqlite3.Connection) -> frozenset:
+    return frozenset(tuple(row) for row in con.execute("SELECT type, name, tbl_name, sql FROM sqlite_schema"))
+
+
+def _agy_schema_problems(rows) -> list[str]:
+    """Rows of a host db that a resume must not carry into an allowlist, judged by SQLite's own columns only.
+
+    `rows` are (type, name, tbl_name, sql, rootpage). A trigger or view (by type), a virtual table (type table
+    with rootpage 0, which SQLite gives only to virtual tables), and any table or index whose SQL does not start
+    with SQLite's canonical `CREATE TABLE `, `CREATE INDEX ` or `CREATE UNIQUE INDEX ` are named; no SQL is parsed.
+    """
+    bad = []
+    for kind, name, _table, sql, rootpage in rows:
+        auto = kind == "index" and sql is None and str(name).startswith("sqlite_autoindex_")
+        plain = kind == "table" and rootpage and str(sql or "").startswith("CREATE TABLE ")
+        plain = plain or (kind == "index" and rootpage and str(sql or "").startswith(("CREATE INDEX ", "CREATE UNIQUE INDEX ")))
+        if not (auto or plain):
+            bad.append(f"{kind} {name}")
+    return bad
+
+
+def _agy_schema_refusal(rows: frozenset, allowed: frozenset, version: str | None = None) -> str | None:
+    """Why a db's schema is refused: any sqlite_schema row not byte-equal to one in `allowed`.
+
+    No SQL is classified: an unknown row may be an agy update or a hostile run, and only a human reading its SQL
+    can tell which."""
+    bad = sorted((r for r in rows if r not in allowed), key=lambda r: (str(r[0]), str(r[1])))
+    if not bad:
+        return None
+    names = ", ".join(f"{kind} {name}" for kind, name, _table, _sql in bad)[:300]
+    return (
+        f"schema not in the allowlist for agy {AGY_DB_SCHEMA_VERSION} (installed: {version or 'unknown'}): {names}. "
+        "This may be an agy update (review the SQL, then re-pin AGY_DB_SCHEMA with skills/delegate/scripts/agy_schema.py) "
+        "or a hostile run: treat the run as untrusted until it is reviewed; its work is left uncommitted"
+    )
+
+
+def _agy_check_db(path: str, allowed: frozenset = AGY_DB_SCHEMA, version: str | None = None) -> str | None:
+    """Why the SQLite file at `path` (a private copy) is refused, or None; its WAL is checkpointed into it.
+
+    The first statement on the db reads sqlite_schema, and every row must be byte-equal to one in `allowed`
+    (AGY_DB_SCHEMA, plus the rows of the host copy a resume started from): a trigger, view, virtual table, CHECK,
+    DEFAULT or expression index a run added would run inside unsandboxed host agy when the conversation is resumed.
+    Only the two connection flag pragmas of _agy_connect (trusted_schema=OFF, cell_size_check=ON), which do not read
+    the file, run before the exact schema match; no pragma that reads the db, integrity check, table read or
+    checkpoint runs before it passes, so no virtual-table module (FTS5's xConnect, xIntegrity) ever runs on a run's
+    data; schema loading itself never connects a module.
+    """
+    try:
+        con = _agy_connect(path)
+        try:
+            why = _agy_schema_refusal(_agy_schema(con), allowed, version)
+            if why:
+                return why
+            rows = con.execute("PRAGMA integrity_check").fetchall()
+            if rows != [("ok",)]:
+                return f"fails PRAGMA integrity_check: {str(rows[0][0] if rows else 'no result')[:120]}"
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            con.close()
+    except AgyStateError as error:
+        return str(error)
+    except sqlite3.Error as error:
+        return f"not a valid SQLite database: {error}"
+    for suffix in ("-wal", "-shm"):
+        side = path + suffix
+        if os.path.exists(side):
+            if suffix == "-wal" and os.path.getsize(side):
+                return "its WAL could not be checkpointed"
+            os.unlink(side)
+    return None
+
+
+def _agy_open_state(home: str | None) -> int | None:
+    """The host state dir, never through a symlink (AgyStateError); None when it does not exist."""
+    path = agy_state_dir(home)
+    try:
+        return _agy_open_dir(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise AgyStateError(f"{path} is not a plain directory ({_agy_open_error(None, path, error)})") from error
+
+
+def _agy_check_host_dirs(home: str | None) -> None:
+    """Refuse, before a run, a host state dir, conversations/ or brain/ that is a symlink or not a directory."""
+    state_fd = _agy_open_state(home)
+    if state_fd is None:
+        return
+    try:
+        for name in AGY_PRIVATE_DIRS:
+            try:
+                fd = _agy_subdir(state_fd, name)
+            except OSError as error:
+                raise AgyStateError(
+                    f"{os.path.join(agy_state_dir(home), name)} is not a plain directory "
+                    f"({_agy_open_error(state_fd, name, error)}); delegate never follows it"
+                ) from error
+            if fd is not None:
+                os.close(fd)
+    finally:
+        os.close(state_fd)
+
+
+def agy_runtime_dir(env: dict | None = None) -> str:
+    """$XDG_RUNTIME_DIR, where boxes and stages live; AgyStateError without one.
+
+    why: it is per-user (0700) and masked inside every sandbox; the temp dir is neither, so a run under /tmp
+    could read another run's box or token stage.
+    """
+    env = os.environ if env is None else env
+    runtime = env.get("XDG_RUNTIME_DIR")
+    hint = "run it from a login session, or pass --no-sandbox"
+    if not runtime or not os.path.isdir(runtime) or os.path.islink(runtime):
+        raise AgyStateError(f"a sandboxed agy run needs $XDG_RUNTIME_DIR (a private per-user directory) for its private state; {hint}")
+    st = os.lstat(runtime)
+    if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077:
+        raise AgyStateError(
+            f"$XDG_RUNTIME_DIR {runtime} must be owned by you with mode 0700 (it is "
+            f"{oct(stat.S_IMODE(st.st_mode))}, uid {st.st_uid}): other users could read a run's box and token stage; {hint}"
+        )
+    # why: sandbox_prefix masks the dir with a tmpfs only under these conditions; unmasked, a run could read the
+    # boxes and token stages of concurrent runs through the read-only /
+    if os.path.realpath(runtime) == os.sep or _is_under("/run/systemd", runtime) or _is_under("/run/systemd", runtime, resolve=False):
+        raise AgyStateError(f"$XDG_RUNTIME_DIR {runtime} covers / or /run/systemd, so the sandbox cannot mask it; {hint}")
+    return runtime
+
+
+def agy_runtime_overlaps(cwd: str, paths: list[str] | tuple = (), env: dict | None = None) -> list[str]:
+    """The cwd (as ".") and scope paths that overlap $XDG_RUNTIME_DIR: there the sandbox would not mask it."""
+    runtime = (os.environ if env is None else env).get("XDG_RUNTIME_DIR")
+    if not runtime:
+        return []
+    bad = []
+    for rel in [os.curdir, *paths]:
+        full = os.path.join(os.path.abspath(cwd), rel)
+        for resolve in (True, False):
+            if _is_under(full, runtime, resolve) or _is_under(runtime, full, resolve):
+                bad.append(rel)
+                break
+    return bad
+
+
+def agy_version(
+    agy: str,
+    env: dict | None = None,
+    timeout: float = 15,
+    bwrap: str | None = None,
+    cwd: str | None = None,
+    home: str | None = None,
+    mask_file: str | None = None,
+) -> str | None:
+    """The installed agy's version from `agy --version`, or None.
+
+    With `bwrap` it runs inside the run's own sandbox prefix (read-only, $HOME masked, the state dir rebuilt
+    without a box or stage) plus --unshare-net: the probe is meant for an unknown, newer agy. agy 1.6.1 answers
+    offline and writes nothing.
+    """
+    run_env = dict(os.environ if env is None else env)
+    run_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+    cmd = [agy, "--version"]
+    if bwrap:
+        extra = agy_state_layout(home) + ["--unshare-net"]
+        prefix = sandbox_prefix(
+            cwd or os.getcwd(), None, False, home=home, bwrap=bwrap, binary=agy, mask_file=mask_file, state_dirs=(), extra_args=extra
+        )
+        cmd = prefix + cmd
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=run_env).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"\d+\.\d+\.\d+\S*", out or "")
+    return found.group(0) if found else None
+
+
+def agy_version_drift(version: str | None) -> str | None:
+    """Why a sandboxed run must not start with this agy, or None (the version AGY_DB_SCHEMA was pinned from)."""
+    if version == AGY_DB_SCHEMA_VERSION:
+        return None
+    return (
+        f"agy {version or '(unknown version)'} is installed, but the conversation db schema that sandboxed runs "
+        f"accept (AGY_DB_SCHEMA) was pinned from agy {AGY_DB_SCHEMA_VERSION}; a newer agy may migrate it, and every "
+        "copy-back would then be refused after the model round. Re-pin it: run one agy conversation yourself, then "
+        "`python3 skills/delegate/scripts/agy_schema.py <its db>`, review the SQL of every added row, and paste the "
+        f"output into engines.py (AGY_DB_SCHEMA and AGY_DB_SCHEMA_VERSION); or install agy {AGY_DB_SCHEMA_VERSION}, "
+        "or pass --no-sandbox"
+    )
+
+
+def agy_box_open(home: str | None = None, env: dict | None = None, session: str | None = None) -> AgyBox:
+    """A private 0700 box with empty `conversations/` and `brain/`, bound into the sandbox instead of the host dirs.
+
+    Lives in $XDG_RUNTIME_DIR (agy_runtime_dir), like the stage. To resume `session`, its own files
+    (conversations/<id>.db and -wal, the regular non-executable files of brain/<id>/) are copied in from the host by
+    fd; anything else on the host stays where it is. Raises AgyStateError when the host state dir, conversations/
+    or brain/ is a symlink, or the conversation is open in another agy process or changes while it is copied;
+    the box is then removed.
+    """
+    runtime = agy_runtime_dir(env)
+    _agy_check_host_dirs(home)
+    path = tempfile.mkdtemp(prefix="delegate-agy-box-", dir=runtime)
+    box = AgyBox(path, home)
+    try:
+        os.chmod(path, 0o700)
+        for name in AGY_PRIVATE_DIRS:
+            os.mkdir(os.path.join(path, name), 0o700)
+        if session:
+            _agy_stage_conversation(box, session)
+    except BaseException:
+        agy_box_remove(path)
+        raise
+    return box
+
+
+def _agy_stage_conversation(box: AgyBox, conv: str) -> None:
+    if not AGY_CONVERSATION_ID.fullmatch(conv):
+        raise AgyStateError(f"{conv!r} is not an agy conversation id")
+    box.session = conv
+    state_fd = _agy_open_state(box.home)
+    if state_fd is None:
+        return
+    conv_fd = box_fd = None
+    try:
+        conv_fd = _agy_subdir(state_fd, "conversations")
+        if conv_fd is not None and _agy_in_use(conv_fd, conv):
+            raise AgyStateError(
+                f"conversation {conv} is open in another agy process (an interactive session or `agy server`); "
+                "close it, or start a new conversation"
+            )
+        before = _agy_host_keys(conv_fd, conv)
+        box_fd = _agy_open_dir(box.path)
+        _agy_copy_conversation(state_fd, conv, box_fd, strict=False)
+        if _agy_host_keys(conv_fd, conv) != before:
+            raise AgyStateError(f"conversation {conv} changed on the host while it was copied; try again")
+        box.host[conv] = before
+        box.schemas[conv], box.host_extra = _agy_staged_schema(box.path, conv)
+    except OSError as error:
+        raise AgyStateError(f"could not stage conversation {conv}: {error}") from error
+    finally:
+        for fd in (conv_fd, box_fd, state_fd):
+            if fd is not None:
+                os.close(fd)
+
+
+def _agy_staged_schema(box_path: str, conv: str) -> tuple[frozenset, list[str]]:
+    """The schema of the host copy just staged and its rows outside AGY_DB_SCHEMA, read from a private copy.
+
+    Read the same way as at copy-back (sqlite_schema first, nothing else). A host row outside the pinned set is
+    allowed for this resume only because it was already on the host (the user's own data), and is returned to be
+    reported; a trigger, view, virtual table or non-canonical row (_agy_schema_problems) refuses the resume.
+    """
+    src = os.path.join(box_path, "conversations", conv + ".db")
+    if not os.path.isfile(src):
+        return frozenset(), []
+    tmp = tempfile.mkdtemp(prefix="delegate-agy-schema-", dir=os.path.dirname(box_path))
+    try:
+        for suffix in ("", "-wal"):
+            if os.path.isfile(src + suffix):
+                shutil.copyfile(src + suffix, os.path.join(tmp, conv + ".db" + suffix))
+        try:
+            con = _agy_connect(os.path.join(tmp, conv + ".db"))
+            try:
+                full = list(con.execute("SELECT type, name, tbl_name, sql, rootpage FROM sqlite_schema"))
+            finally:
+                con.close()
+        except sqlite3.Error as error:
+            raise AgyStateError(f"the host copy of agy conversation {conv} is not a valid SQLite database: {error}") from None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    rows = frozenset(tuple(r[:4]) for r in full)
+    extra = [r for r in full if tuple(r[:4]) not in AGY_DB_SCHEMA]
+    bad = _agy_schema_problems(extra)
+    if bad:
+        raise AgyStateError(
+            f"the host copy of agy conversation {conv} has schema rows that run SQL or are not plain tables and "
+            f"indexes: {', '.join(bad)[:300]}; review that db before resuming it"
+        )
+    return rows, [f"{kind} {name}" for kind, name, *_ in extra]
+
+
+def _agy_chmod_dir(dir_fd: int, name: str) -> int | None:
+    """chmod 0700 the directory `name` without following a symlink; return an fd to list it, or None."""
+    try:
+        handle = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        # why: fchmod refuses an O_PATH fd; its /proc magic link names exactly that directory, never a symlink
+        os.chmod(f"/proc/self/fd/{handle}", 0o700)
+        return os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=handle)
+    except OSError:
+        return None
+    finally:
+        os.close(handle)
+
+
+def _agy_box_empty(path: str) -> None:
+    """Empty the box at `path` depth-first, with a fixed number of fds open however deep or wide the tree is.
+
+    Each directory is reached through an O_PATH fd opened from its parent's fd with O_NOFOLLOW and given owner rwx
+    back (_agy_chmod_dir) before it is listed; only the current directory's fd stays open, the chain above it is
+    kept as names and (st_dev, st_ino) keys, and the walk climbs back through "..", checked against the key.
+    """
+    parent = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        cur = _agy_chmod_dir(parent, os.path.basename(path))
+    finally:
+        os.close(parent)
+    if cur is None:
+        return
+    frames: list[tuple[str, tuple[int, int], list[str]]] = []
+    pending: list[str] | None = None
+    try:
+        while True:
+            if pending is None:
+                pending = []
+                for name in os.listdir(cur):
+                    try:
+                        st = os.lstat(name, dir_fd=cur)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        pending.append(name)
+                    else:
+                        os.unlink(name, dir_fd=cur)
+            if pending:
+                name = pending.pop()
+                child = _agy_chmod_dir(cur, name)
+                if child is None:
+                    continue
+                st = os.fstat(cur)
+                frames.append((name, (st.st_dev, st.st_ino), pending))
+                os.close(cur)
+                cur, pending = child, None
+                continue
+            if not frames:
+                return
+            name, key, pending = frames.pop()
+            up = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=cur)
+            os.close(cur)
+            cur = up
+            st = os.fstat(cur)
+            if (st.st_dev, st.st_ino) != key:
+                raise OSError(errno.ESTALE, "the box changed during its removal")
+            try:
+                os.rmdir(name, dir_fd=cur)
+            except OSError:
+                pass
+    finally:
+        os.close(cur)
+
+
+def agy_box_remove(path: str | None) -> bool:
+    """Remove a box, first giving the owner rwx back on every directory a run chmod-ed (0000, 0111, 0555) in it.
+
+    Never raises: True once the box is gone (or there was none), False when some of it stays in $XDG_RUNTIME_DIR,
+    private like a killed run's box, where nothing loads it. No symlink is followed, any depth is handled, and the
+    open fds stay fixed (_agy_box_empty). why: shutil.rmtree cannot list or empty a 0000 or 0555 directory, and a
+    walk holding one fd per level runs out of fds on a chain a run built with `mkdir -p`.
+    """
+    if not path:
+        return True
+    path = os.path.abspath(path)
+    try:
+        _agy_box_empty(path)
+    except (OSError, ValueError):
+        pass
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except Exception:  # noqa: BLE001 - why: an old recursive rmtree can hit RecursionError on a deep leftover
+        pass
+    return not os.path.lexists(path)
+
+
+def _agy_snapshot(box: AgyBox, dest: str) -> list[str]:
+    """Copy the run's own conversation from the box into `dest` and validate it; return the problems found."""
+    conv = box.session
+    if not conv:
+        return []
+    if not AGY_CONVERSATION_ID.fullmatch(conv):
+        return [f"conversation id {conv!r} (not an agy conversation id)"]
+    box_fd = _agy_open_dir(box.path)
+    dest_fd = _agy_open_dir(dest)
+    try:
+        problems = _agy_copy_conversation(box_fd, conv, dest_fd, strict=True)
+    except (AgyStateError, OSError) as error:
+        return [str(error)]
+    finally:
+        os.close(box_fd)
+        os.close(dest_fd)
+    db = os.path.join(dest, "conversations", conv + ".db")
+    if os.path.exists(db):
+        why = _agy_check_db(db, AGY_DB_SCHEMA | box.schemas.get(conv, frozenset()), box.agy_version)
+        if why:
+            problems.append(f"conversations/{conv}.db ({why})")
+    elif os.path.exists(db + "-wal"):
+        problems.append(f"conversations/{conv}.db-wal (a WAL without its database)")
+    return sorted(problems)
+
+
+def agy_box_problems(box: AgyBox | None) -> list[str]:
+    """What in the run's own conversation would be refused at copy-back (checked on a private copy)."""
+    if box is None or not box.session:
+        return []
+    dest = tempfile.mkdtemp(prefix="delegate-agy-check-", dir=os.path.dirname(box.path))
+    try:
+        return _agy_snapshot(box, dest)
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
+
+
+class _AgyInstallError(OSError):
+    """An install step failed; `label` is the brain/<id>/... or conversations/... path it was writing."""
+
+    def __init__(self, label: str, error: OSError):
+        super().__init__(error.errno, error.strerror)
+        self.label = label
+
+
+def _agy_write_temp(src_dir_fd: int, name: str, dst_dir_fd: int) -> str:
+    """Write `name` from `src_dir_fd` into `dst_dir_fd` under a fresh O_CREAT | O_EXCL name; return that name."""
+    tmp = f".{name}.delegate-{os.getpid()}-{time.time_ns()}"
+    src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=src_dir_fd)
+    try:
+        dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dst_dir_fd)
+        try:
+            with os.fdopen(src, "rb", closefd=False) as fin, os.fdopen(dst, "wb", closefd=False) as fout:
+                shutil.copyfileobj(fin, fout)
+            os.fsync(dst)
+        except BaseException:
+            os.close(dst)
+            os.unlink(tmp, dir_fd=dst_dir_fd)
+            raise
+        os.close(dst)
+    finally:
+        os.close(src)
+    return tmp
+
+
+def _agy_put(src_dir_fd: int, name: str, dst_dir_fd: int) -> None:
+    """Write `name` under an O_EXCL temp name, then rename it over `name` (a symlink there is replaced, never followed)."""
+    tmp = _agy_write_temp(src_dir_fd, name, dst_dir_fd)
+    try:
+        os.rename(tmp, name, src_dir_fd=dst_dir_fd, dst_dir_fd=dst_dir_fd)
+    except BaseException:
+        os.unlink(tmp, dir_fd=dst_dir_fd)
+        raise
+
+
+def _agy_host_dir_writable(st: os.stat_result) -> bool:
+    return st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) & 0o300 == 0o300
+
+
+def _agy_host_tree_problems(snap_fd: int, host_fd: int | None, label: str) -> list[str]:
+    """Paths of the host brain/<id>/ tree the snapshot would write through or over that are not plain, writable
+    dirs and files; an unreadable host dir is named too. Nothing is written; every fd opened here is closed."""
+    problems: list[str] = []
+    if host_fd is not None and not _agy_host_dir_writable(os.fstat(host_fd)):
+        return [f"{label} (on the host: not writable)"]
+    stack = [(os.dup(snap_fd), None if host_fd is None else os.dup(host_fd), label)]
+    try:
+        while stack:
+            sfd, hfd, where = stack.pop()
+            try:
+                for name in sorted(os.listdir(sfd)):
+                    path = f"{where}/{name}"
+                    is_dir = stat.S_ISDIR(os.lstat(name, dir_fd=sfd).st_mode)
+                    try:
+                        host = os.lstat(name, dir_fd=hfd) if hfd is not None else None
+                    except FileNotFoundError:
+                        host = None
+                    if host is not None and (
+                        stat.S_ISLNK(host.st_mode) and is_dir
+                        or (stat.S_ISDIR(host.st_mode) != is_dir and not stat.S_ISLNK(host.st_mode))
+                    ):
+                        problems.append(f"{path} (on the host: {'a symlink' if stat.S_ISLNK(host.st_mode) else 'another file type'})")
+                        continue
+                    if not is_dir:
+                        continue
+                    if host is not None and not _agy_host_dir_writable(host):
+                        problems.append(f"{path} (on the host: not writable)")
+                        continue
+                    child_s = _agy_open_dir(name, sfd)
+                    try:
+                        child_h = _agy_open_dir(name, hfd) if host is not None else None
+                    except OSError as error:
+                        os.close(child_s)
+                        problems.append(f"{path} (on the host: {_agy_open_error(hfd, name, error)})")
+                        continue
+                    stack.append((child_s, child_h, path))
+            except OSError as error:
+                problems.append(f"{where} (on the host: {error.strerror or error})")
+            finally:
+                os.close(sfd)
+                if hfd is not None:
+                    os.close(hfd)
+    finally:
+        for sfd, hfd, _where in stack:
+            os.close(sfd)
+            if hfd is not None:
+                os.close(hfd)
+    return problems
+
+
+def _agy_put_tree(src_fd: int, dst_fd: int, label: str, copied: list[str]) -> None:
+    for name in sorted(os.listdir(src_fd)):
+        path = f"{label}/{name}"
+        try:
+            if stat.S_ISDIR(os.lstat(name, dir_fd=src_fd).st_mode):
+                child = _agy_open_dir(name, src_fd)
+                try:
+                    out = _agy_dest_dir(dst_fd, [name])
+                    try:
+                        _agy_put_tree(child, out, path, copied)
+                    finally:
+                        os.close(out)
+                finally:
+                    os.close(child)
+            else:
+                _agy_put(src_fd, name, dst_fd)
+                copied.append(path)
+        except _AgyInstallError:
+            raise
+        except OSError as error:
+            raise _AgyInstallError(path, error) from error
+
+
+def _agy_install(box: AgyBox, snap: str) -> AgyCopyBack:
+    """Copy the validated snapshot of the run's conversation into the host state dir, by fd only.
+
+    Every host path the copy would write through or over is checked first (a symlink or a changed file type
+    refuses the copy-back before any write). brain/<id>/ goes first and the db last: the new db is written under
+    an O_EXCL temp name, the old -wal and -shm are removed only then, and the rename comes last, so a failure
+    never leaves the old db without its WAL. An install error after a write names what was already copied.
+    """
+    conv = box.session
+    try:
+        state_fd = _agy_open_state(box.home)
+    except AgyStateError as error:
+        return AgyCopyBack(refused=[str(error)])
+    if state_fd is None:
+        return AgyCopyBack(refused=[f"{agy_state_dir(box.home)} (missing)"])
+    copied: list[str] = []
+    fds: list[int] = [state_fd]
+    step, writing = "conversations", False
+    try:
+        snap_fd = _agy_open_dir(snap)
+        fds.append(snap_fd)
+        snap_conv = _agy_subdir(snap_fd, "conversations")
+        snap_brain = _agy_subdir(snap_fd, "brain")
+        fds += [fd for fd in (snap_conv, snap_brain) if fd is not None]
+        has_db = snap_conv is not None and os.path.exists(os.path.join(snap, "conversations", conv + ".db"))
+        has_brain = snap_brain is not None and os.path.isdir(os.path.join(snap, "brain", conv))
+        if not has_db and not has_brain:
+            return AgyCopyBack()
+        for step in AGY_PRIVATE_DIRS:
+            try:
+                fd = _agy_subdir(state_fd, step, create=True)
+            except OSError as error:
+                return AgyCopyBack(refused=[f"{step} (on the host: {_agy_open_error(state_fd, step, error)})"])
+            fds.append(fd)
+            if not _agy_host_dir_writable(os.fstat(fd)):
+                return AgyCopyBack(refused=[f"{step} (on the host: not writable)"])
+        conv_fd, brain_fd = fds[-2], fds[-1]
+        step = f"conversations/{conv}.db"
+        if _agy_in_use(conv_fd, conv):
+            return AgyCopyBack(kept=[f"conversations/{conv}.db (open in another agy process, an interactive session or `agy server`)"])
+        if _agy_host_keys(conv_fd, conv) != box.host.get(conv, dict.fromkeys(AGY_DB_SUFFIXES)):
+            return AgyCopyBack(kept=[f"conversations/{conv}.db (changed on the host during the run)"])
+        if has_db and stat.S_ISDIR((_agy_lstat_key(conv_fd, conv + ".db") or [0, 0])[1]):
+            return AgyCopyBack(refused=[f"conversations/{conv}.db (on the host: a directory)"])
+        if has_brain:
+            step = f"brain/{conv}"
+            host_tree = None
+            try:
+                host_tree = _agy_open_dir(conv, brain_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                return AgyCopyBack(refused=[f"brain/{conv} (on the host: {_agy_open_error(brain_fd, conv, error)})"])
+            src = _agy_open_dir(conv, snap_brain)
+            fds.append(src)
+            try:
+                problems = _agy_host_tree_problems(src, host_tree, f"brain/{conv}")
+            finally:
+                if host_tree is not None:
+                    os.close(host_tree)
+            if problems:
+                return AgyCopyBack(refused=problems)
+            writing = True
+            dst = _agy_dest_dir(brain_fd, [conv])
+            fds.append(dst)
+            _agy_put_tree(src, dst, f"brain/{conv}", copied)
+        if has_db:
+            step, writing = f"conversations/{conv}.db", True
+            tmp = _agy_write_temp(snap_conv, conv + ".db", conv_fd)
+            try:
+                # why: a WAL or index left beside the old db would be replayed onto the new one; removed only once
+                # the new db is safely written, so a failed write leaves the old db and its WAL as they were
+                for suffix in (".db-wal", ".db-shm"):
+                    try:
+                        os.unlink(conv + suffix, dir_fd=conv_fd)
+                    except FileNotFoundError:
+                        pass
+                os.rename(tmp, conv + ".db", src_dir_fd=conv_fd, dst_dir_fd=conv_fd)
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=conv_fd)
+                except OSError:
+                    pass
+                raise
+            copied.append(f"conversations/{conv}.db")
+    except _AgyInstallError as error:
+        return AgyCopyBack(copied=copied, failed=[f"{error.label} ({error.strerror})"])
+    except OSError as error:
+        if not writing:
+            return AgyCopyBack(refused=[f"{step} (on the host: {error.strerror or error})"])
+        return AgyCopyBack(copied=copied, failed=[f"{step} ({error.strerror or error})"])
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+    return AgyCopyBack(copied=copied)
+
+
+def agy_copy_back(box: AgyBox | None) -> AgyCopyBack:
+    """Copy the run's own conversation (box.session) from its box to the host; return an AgyCopyBack.
+
+    Only conversations/<id>.db (its WAL checkpointed into it) and the regular files of brain/<id>/ leave the box.
+    Each is first copied by fd into a private snapshot and validated: the db must pass `PRAGMA integrity_check`
+    and hold only AGY_DB_SCHEMA rows (or those of the host copy it resumed), and brain/<id>/ may hold only
+    directories and regular, non-executable files with no AGY_RW_DENY_NAMES or *.so name. Any problem refuses the
+    whole copy-back (`refused`). On the host each file is written under an O_EXCL name and renamed into place
+    through directory fds opened without following symlinks; nothing else on the host is touched, and a
+    conversation another agy process holds open or changed during the run is never overwritten: it is named in
+    `kept` and the run's copy is discarded. An install error after a write is in `failed`, with `copied` naming
+    what was already written.
+    """
+    if box is None or not box.session:
+        return AgyCopyBack()
+    snap = tempfile.mkdtemp(prefix="delegate-agy-check-", dir=os.path.dirname(box.path))
+    try:
+        problems = _agy_snapshot(box, snap)
+        if problems:
+            return AgyCopyBack(refused=problems)
+        return _agy_install(box, snap)
+    finally:
+        shutil.rmtree(snap, ignore_errors=True)
 
 
 # Delegate's own agy bookkeeping, outside every directory the sandbox can write and every one agy loads.
@@ -1110,8 +2115,8 @@ def agy_quarantine(
     Returns (the paths actually removed, moved or deleted; the quarantine dir, `target` or a fresh one, or None
     when nothing was moved into it). A path it could not reach or remove is left out, so the caller can retry
     and report it. Each entry is reached through directory fds opened without
-    following symlinks, so a parent swapped for a symlink after the scan is skipped (agy_scan_persisted's next
-    pass finds the symlink itself) and the move or delete never acts on a path outside the state dir. Each
+    following symlinks, so a parent swapped for a symlink after the scan is skipped and the move or delete never
+    acts on a path outside the state dir. Each
     destination level is created and opened by fd with O_NOFOLLOW, so a symlink in the quarantine tree (one an
     earlier pass moved there) fails the move, and a name already taken gets a `.<n>` suffix. An entry that
     can be neither moved nor copied is deleted, so it never stays where host agy loads it.
@@ -1172,68 +2177,9 @@ def agy_quarantine(
     return removed, (where if moved else target)
 
 
-AGY_SCAN_PASSES = 3
-
-
-def agy_scan_persisted(
-    home: str | None = None, baseline: dict | None = None
-) -> tuple[list[str], str | None, list[str]]:
-    """Quarantine the suspect entries a run left in the writable state dirs.
-
-    Returns (paths removed, quarantine dir or None if nothing was moved, suspect paths still in place).
-    `baseline` is agy_suspects() taken before the run: entries in it, unchanged at the same path, were there
-    before the run (host agy's own) and stay. Each pass rescans, so an entry skipped because its parent was
-    swapped for a symlink is retried at its path (restored or not) and the swapped-in symlink is caught too;
-    after AGY_SCAN_PASSES a last scan names what is still in place. Idempotent.
-    """
-    removed: list[str] = []
-    where = None
-    for _ in range(AGY_SCAN_PASSES):
-        bad = agy_find_persisted(home, baseline)
-        if not bad:
-            return sorted(removed), where, []
-        gone, target = agy_quarantine(bad, home, where)
-        where = where or target
-        removed += [path for path in gone if path not in removed]
-    return sorted(removed), where, agy_find_persisted(home, baseline)
-
-
 AGY_JOURNAL = re.compile(r"run-\d+-\d+\.json")
 AGY_JOURNAL_TMP = re.compile(r"\.run-\d+-\d+\.tmp")
 AGY_JOURNAL_TMP_AGE = 60
-
-
-def agy_journal_open(baseline: dict, home: str | None = None) -> tuple[str, int]:
-    """Record a sandboxed run and its baseline, locked while the run lives; a later run recovers it if killed.
-
-    Written and locked under a temporary name recovery never reads as a journal, then renamed, so a concurrent
-    agy_recover() never sees it unlocked or empty.
-    """
-    runs = agy_delegate_dir(home, "runs")
-    _agy_private_dirs(runs, home)
-    name = f"run-{os.getpid()}-{time.time_ns()}"
-    tmp, path = os.path.join(runs, f".{name}.tmp"), os.path.join(runs, f"{name}.json")
-    fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        os.write(fd, json.dumps({"baseline": baseline}).encode())
-        os.fsync(fd)
-        os.rename(tmp, path)
-    except BaseException:
-        os.close(fd)
-        _remove_quietly(tmp)
-        raise
-    return path, fd
-
-
-def agy_journal_close(journal: tuple[str, int] | None, keep: bool = False) -> None:
-    """Release a run journal; keep=True leaves the file (unlocked) for the next run's agy_recover()."""
-    if journal is None:
-        return
-    path, fd = journal
-    if not keep:
-        _remove_quietly(path)
-    os.close(fd)
 
 
 def _agy_stale_journal(path: str) -> int | None:
@@ -1254,6 +2200,9 @@ def _agy_stale_journal(path: str) -> int | None:
 
 def agy_recover(home: str | None = None, warn=None) -> tuple[list[str], str | None]:
     """Quarantine what killed sandboxed runs (unlocked journals) may have left; return (paths, quarantine dir).
+
+    Only delegate before #77 wrote journals, when sandboxed runs could write the host's conversations/ and brain/;
+    runs now write only their box, so this cleans up after such an old run once and finds nothing afterwards.
 
     A suspect entry absent from the killed run's baseline, or changed since, may be its plant; entries host agy
     made after that run started are moved too, never deleted. A live run's journal is locked and skipped. A stale
@@ -1422,14 +2371,33 @@ def agy_workspace_masks(cwd: str) -> list[str]:
     return args
 
 
-def agy_mask_conflicts(cwd: str, paths: list[str]) -> list[str]:
-    """The unit paths (relative to cwd) that are, or lie under, a masked workspace path: they would be empty and read-only."""
+def _agy_workspace_chain(cwd: str) -> list[str]:
+    """Every customization config path agy could load for cwd (AGY_WORKSPACE_MASKS of cwd and each ancestor),
+    whether it exists or not, on both the given and the physical cwd chain."""
+    found: list[str] = []
+    for start in dict.fromkeys((os.path.abspath(cwd), os.path.realpath(cwd))):
+        directory = start
+        while True:
+            found += [os.path.join(directory, rel) for rel, _content in AGY_WORKSPACE_MASKS]
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
+    return list(dict.fromkeys(found))
+
+
+def agy_mask_conflicts(cwd: str, paths: list[str], writes: list[str] | tuple = ()) -> list[str]:
+    """The unit paths (relative to cwd) that are, or lie under, a masked workspace path: they would be empty and
+    read-only. A write path is refused too when it is, or lies under, a customization config path that does not
+    exist yet: the masks only cover paths present at launch, so the run could otherwise create one unmasked."""
     masked = [real for real, _ in agy_workspace_mask_targets(cwd)]
+    absent = _agy_workspace_chain(cwd)
     bad = []
-    for rel in paths:
+    for rel in list(dict.fromkeys(list(paths) + list(writes))):
+        targets = masked + (absent if rel in writes else [])
         for candidate in dict.fromkeys((os.path.join(os.path.abspath(cwd), rel), os.path.join(os.path.realpath(cwd), rel))):
             full = os.path.realpath(candidate)
-            if any(full == m or full.startswith(m + os.sep) for m in masked):
+            if any(full == m or full.startswith(m + os.sep) for m in targets) or os.path.normpath(candidate) in targets:
                 bad.append(rel)
                 break
     return bad
@@ -1451,14 +2419,16 @@ def agy_command(
     mask_file: str | None = None,
     stage: str | None = None,
     schema: str | None = None,
+    box: str | None = None,
 ) -> list[str]:
     """`agy -p` argv in print mode with JSON output, wrapped in bubblewrap unless --no-sandbox.
 
     schema is the path of a JSON schema file for `--json-schema`: agy then returns the report as `structured_output`.
     Inside bubblewrap the file is bound read-only, because the skill may sit under the masked $HOME.
 
-    Inside bubblewrap the state directory is a tmpfs (agy_state_layout); a shell first copies the private
-    stage (agy_state_stage) into it, then execs agy.
+    Inside bubblewrap the state directory is a tmpfs (agy_state_layout) with conversations/ and brain/ bound from
+    the run's private box (agy_box_open); a shell first copies the private stage (agy_state_stage) into it, then
+    execs agy.
     """
     stage = stage if sandbox else None
     state = agy_state_dir(home)
@@ -1496,7 +2466,7 @@ def agy_command(
         binary=agy,
         mask_file=mask_file,
         state_dirs=(),
-        extra_args=agy_state_layout(home, stage) + (["--ro-bind", schema, schema] if schema else []),
+        extra_args=agy_state_layout(home, stage, box if sandbox else None) + (["--ro-bind", schema, schema] if schema else []),
     )
     if stage:
         # why: cp -a keeps the 0600 copies; they land as regular files on the state tmpfs, never as mounts

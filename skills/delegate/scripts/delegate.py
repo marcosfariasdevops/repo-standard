@@ -669,7 +669,7 @@ def run_check(cwd: str, command: str) -> tuple[bool, str]:
 
 
 def engine_builders(
-    a, cwd: str, unit_scope, check: str | None, explore: bool, mask_file: str | None = None, stage=None
+    a, cwd: str, unit_scope, check: str | None, explore: bool, mask_file: str | None = None, stage=None, box=None
 ):
     """Return (build_fn, build_review_fn, parse_fn) or an int exit code on missing binary."""
     write = not a.read_only
@@ -769,13 +769,27 @@ def engine_builders(
             )
             return 3
 
+        if not a.dry_run and not a.no_sandbox:
+            version = engines.agy_version(
+                agy, env=child_env(warn=lambda _text: None), bwrap=bwrap, cwd=cwd, mask_file=mask_file
+            )
+            drift = engines.agy_version_drift(version)
+            if drift:
+                print(f"{NAME}: {drift}", file=sys.stderr)
+                return 3
+            if box is not None:
+                box.agy_version = version
+
         if not a.dry_run and not a.no_sandbox and unit_scope:
-            bad = engines.agy_mask_conflicts(cwd, list(unit_scope.write) + list(unit_scope.read))
+            bad = engines.agy_mask_conflicts(
+                cwd, list(unit_scope.write) + list(unit_scope.read), writes=list(unit_scope.write)
+            )
             if bad:
                 print(
                     f"{NAME}: scope path(s) {', '.join(bad)} lie under agy workspace config that the sandbox masks "
+                    "or that agy would load from a run that creates it "
                     "(.agents, .agent, _agents, _agent: mcp_config.json, hooks.json, plugins.json, skills.json, plugins/); "
-                    "they would be empty and read-only. Edit them by hand, or pass --no-sandbox",
+                    "the sandbox keeps them empty and read-only. Edit them by hand, or pass --no-sandbox",
                     file=sys.stderr,
                 )
                 return 2
@@ -794,6 +808,7 @@ def engine_builders(
                 session=thread,
                 mask_file=mask_file,
                 stage=stage,
+                box=box.path if box is not None else None,
                 schema=EXPLORE_SCHEMA if explore else None,
             )
 
@@ -808,6 +823,7 @@ def engine_builders(
                 bwrap=bwrap or "bwrap",
                 mask_file=mask_file,
                 stage=stage,
+                box=box.path if box is not None else None,
                 schema=REVIEW_SCHEMA,
             )
 
@@ -860,13 +876,16 @@ def parse_round(engine: str, parse, out: str, err: str, structured: bool = False
     return parse(out, err, structured=structured) if engine == "agy" else parse(out)
 
 
-PERSISTED_MESSAGE = "agy left files host agy would load in its persistent state; quarantined them and failed the run: "
+STATE_MESSAGE = (
+    "agy's conversation state failed validation, so none of it was copied back to ~/.gemini/antigravity-cli "
+    "and the run failed: "
+)
 
 
 class _SigtermGuard:
     """SIGTERM and SIGINT handler for a sandboxed agy run: the first signal becomes SystemExit (SIGTERM) or
-    KeyboardInterrupt (SIGINT) so execute()'s finally scans agy's state; any later one, or one during that
-    cleanup, is held until the previous handlers are back."""
+    KeyboardInterrupt (SIGINT) so execute()'s finally copies the run's conversation back and removes the box and
+    the token stage; any later one, or one during that cleanup, is held until the previous handlers are back."""
 
     SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
@@ -906,37 +925,59 @@ class _SigtermGuard:
             signal.raise_signal(self.pending)
 
 
-def _quarantine_note(paths, where, left=()) -> str:
-    notes = []
-    if paths:
-        notes.append(", ".join(paths) + (f" (moved to {where})" if where else ""))
-    if left:
-        notes.append("not removed, still where host agy loads them (remove them by hand): " + ", ".join(left))
+def _quarantine_note(paths, where) -> str:
+    """Name the quarantined entries and, whenever one was copied there, the quarantine dir.
+
+    why: a copy whose source could not be deleted is in `where` though `paths` leaves it out"""
+    notes = [", ".join(paths)] if paths else []
+    if where:
+        notes.append(f"moved to {where}" if paths else f"copies in {where}")
     return "; ".join(notes)
 
 
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
     bwrapped = a.engine in BWRAP_ENGINES and not a.no_sandbox
     tokens = engines.agy_token_files() if a.engine == "agy" and bwrapped and not a.dry_run else []
-    stage, journal, baseline, planted, code = None, None, None, [], 1
+    stage, box, refused, code = None, None, [], 1
     if tokens:
-        # why: entries a killed run may have planted; host agy's own entries outside such a run stay
+        # why: only a run of delegate before #77 left journals; its host conversations/ and brain/ were writable
         recovered, where = engines.agy_recover()
-        if recovered:
+        if recovered or where:
             print(
-                f"{NAME}: an earlier sandboxed agy run was killed before its scan; quarantined entries host agy "
-                "could load that appeared during it (move back any your own agy session made): "
+                f"{NAME}: an earlier sandboxed agy run (delegate before #77) was killed before its scan; quarantined "
+                "entries host agy could load that appeared during it (move back any your own agy session made): "
                 + _quarantine_note(recovered, where),
                 file=sys.stderr,
             )
-        baseline = engines.agy_suspects()
     mask_file = engines.make_mask_file() if bwrapped else None
     guard = _SigtermGuard() if tokens else None
     installed = guard.install() if guard else False
     try:
         if tokens:
-            journal = engines.agy_journal_open(baseline)
-            stage = engines.agy_state_stage()
+            overlap = engines.agy_runtime_overlaps(cwd, list(unit_scope.write) + list(unit_scope.read) if unit_scope else [])
+            if overlap:
+                print(
+                    f"{NAME}: the cwd or scope path(s) {', '.join(overlap)} overlap $XDG_RUNTIME_DIR, which holds the "
+                    "private state of sandboxed agy runs; the sandbox could not mask it. Use another --cwd or scope",
+                    file=sys.stderr,
+                )
+                code = 2
+                return code
+            try:
+                box = engines.agy_box_open(session=session)
+                stage = engines.agy_state_stage()
+                if box.host_extra:
+                    print(
+                        f"{NAME}: the host copy of agy conversation {session} has schema rows agy "
+                        f"{engines.AGY_DB_SCHEMA_VERSION} does not write; they were already on the host, so this resume "
+                        "may keep them unchanged: " + ", ".join(box.host_extra) + ". A plain row can still hold a CHECK, a "
+                        "DEFAULT expression or an expression index: review that db if these rows are unexpected",
+                        file=sys.stderr,
+                    )
+            except engines.AgyStateError as error:
+                print(f"{NAME}: {error}", file=sys.stderr)
+                code = 3
+                return code
         code = _execute(
             a,
             spec,
@@ -949,40 +990,57 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             session=session,
             mask_file=mask_file,
             stage=stage,
-            baseline=baseline,
+            box=box,
         )
     finally:
         if guard is not None:
-            guard.cleaning = True  # why: a repeated SIGTERM or SIGINT must not cut the scan, removals or restore
-        # why: the journal goes only once the scan returned; an interrupted scan leaves it for agy_recover()
-        scanned = stage is None
+            guard.cleaning = True  # why: a repeated SIGTERM or SIGINT must not cut the copy-back or the removals
         try:
-            # why: the engine must be dead before the scan, or it could plant files after it
+            # why: the engine must be dead before the copy-back, or it could change the box while it is validated
             kill_engines()
-            # why: backstop for every path (--no-ledger, no repo, signals, errors); _execute() already scanned the
-            # ledger path, so a second scan finding nothing is the normal case
-            if stage is not None:
-                planted, where, left = engines.agy_scan_persisted(baseline=baseline)
-                if planted or left:
-                    print(f"{NAME}: {PERSISTED_MESSAGE}" + _quarantine_note(planted, where, left), file=sys.stderr)
-                planted = planted + left
-                scanned = not left  # why: keep the journal, so the next run's recovery retries what is left
+            if box is not None:
+                copied, refused, kept, failed = engines.agy_copy_back(box)
+                new = [p for p in refused if p not in box.reported]
+                if new:
+                    print(f"{NAME}: {STATE_MESSAGE}" + ", ".join(new), file=sys.stderr)
+                if failed:
+                    refused = failed
+                    print(
+                        f"{NAME}: copying agy conversation {box.session} back to ~/.gemini/antigravity-cli failed: "
+                        + ", ".join(failed)
+                        + ("; already replaced on the host: " + ", ".join(copied) if copied else "; nothing was replaced"),
+                        file=sys.stderr,
+                    )
+                if kept:
+                    print(
+                        f"{NAME}: kept the host copy of agy conversation {box.session} and discarded the run's, so "
+                        "--continue cannot resume this run's last round: " + ", ".join(kept),
+                        file=sys.stderr,
+                    )
         finally:
-            if stage is not None:
-                shutil.rmtree(stage, ignore_errors=True)
-            engines.agy_journal_close(journal, keep=not scanned)
-            if mask_file is not None:
-                try:
-                    os.unlink(mask_file)
-                except FileNotFoundError:
-                    pass
-            if installed:
-                guard.restore()
-    return 4 if planted and code == 0 else code
+            try:
+                if stage is not None:
+                    shutil.rmtree(stage, ignore_errors=True)
+                if box is not None and not engines.agy_box_remove(box.path):
+                    print(
+                        f"{NAME}: could not remove the agy box {box.path}; it stays private in $XDG_RUNTIME_DIR, where "
+                        "nothing loads it, until logout or reboot (chmod -R u+rwx it, then remove it)",
+                        file=sys.stderr,
+                    )
+            finally:
+                # why: the mask file and the signal handlers must be restored whatever the removals did
+                if mask_file is not None:
+                    try:
+                        os.unlink(mask_file)
+                    except FileNotFoundError:
+                        pass
+                if installed:
+                    guard.restore()
+    return 4 if refused and code == 0 else code
 
 
 def _execute(
-    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None, stage=None, baseline=None
+    a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None, mask_file=None, stage=None, box=None
 ) -> int:
     write = not a.read_only
     explore = getattr(a, "explore", False)
@@ -997,7 +1055,7 @@ def _execute(
     else:
         check_billing(spec, a.allow_paid)
 
-    built = engine_builders(a, cwd, unit_scope, check, explore, mask_file=mask_file, stage=stage)
+    built = engine_builders(a, cwd, unit_scope, check, explore, mask_file=mask_file, stage=stage, box=box)
     if isinstance(built, int):
         return built
     build, build_review, parse = built
@@ -1032,6 +1090,8 @@ def _execute(
     if ledger_root is None or a.no_ledger:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=engine_env)
         result = parse_round(a.engine, parse, proc.stdout, proc.stderr, structured=explore)
+        if box is not None:
+            box.session = result.get("session_id") or session  # why: execute() copies it back and validates it
         print(redact(result["text"], secrets))
         if result.get("failed") and not proc.returncode:
             print(f"{NAME}: {redact(result['error'] or 'engine failed', secrets)}", file=sys.stderr)
@@ -1082,20 +1142,17 @@ def _execute(
     )
     reviews: list[str] = []
 
-    def scan_persisted() -> bool:
-        """Remove what an agy round planted in its host-persistent state and mark the run failed."""
-        if stage is None:
+    def check_state() -> bool:
+        """Fail the run, before any commit, when its own agy conversation would be refused at copy-back."""
+        if box is None:
             return False
-        planted, where, left = engines.agy_scan_persisted(baseline=baseline)
-        if planted:
-            entry["persisted"] = sorted(set(entry.get("persisted", []) + planted))
-        if where:
-            entry["quarantine"] = entry.get("quarantine", []) + [where]
-        if left:
-            entry["not_removed"] = sorted(set(entry.get("not_removed", []) + left))
-        if planted or left:
+        box.session = session
+        problems = engines.agy_box_problems(box)
+        if problems:
+            entry["persisted"] = sorted(set(entry.get("persisted", []) + problems))
             entry["status"] = "persisted"
-        return bool(planted or left)
+            box.reported.update(problems)
+        return bool(problems)
 
     def review_round():
         if not wants_review:
@@ -1155,7 +1212,7 @@ def _execute(
         if entry["guard"]:
             entry["status"] = "scope_breach"
             break
-        if scan_persisted():
+        if check_state():
             break
         if timed_out:
             if session and not timed_out_once:
@@ -1220,7 +1277,7 @@ def _execute(
         message = fix_prompt(check, last_failure, attempt, max_attempts)
         cmd = build(current, message, session)
 
-    scan_persisted()  # why: review rounds run agy too
+    check_state()  # why: a fix round after the last check may have changed the conversation
     totals.update({"exit": code, "secs": round(time.monotonic() - started, 1), "session_id": session})
     entry["result"] = totals
     changed = scoping.run_changed(cwd, before)
@@ -1266,14 +1323,8 @@ def _execute(
     if entry["guard"]:
         print(f"{NAME}: changed outside the write scope: " + ", ".join(entry["guard"]), file=sys.stderr)
         return 4
-    if entry.get("persisted") or entry.get("not_removed"):
-        print(
-            f"{NAME}: {PERSISTED_MESSAGE}"
-            + _quarantine_note(
-                entry.get("persisted", []), ", ".join(entry.get("quarantine", [])), entry.get("not_removed", [])
-            ),
-            file=sys.stderr,
-        )
+    if entry.get("persisted"):
+        print(f"{NAME}: {STATE_MESSAGE}" + ", ".join(entry["persisted"]), file=sys.stderr)
         return 4
     if entry["status"] == "timeout":
         print(f"{NAME}: the engine ran past --timeout {a.timeout}s", file=sys.stderr)

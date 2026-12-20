@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -55,6 +56,100 @@ def init_git_repo(repo: Path, branch: str = "dev") -> None:
 
 def _is_inside(path: str, root: str) -> bool:
     return os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) == os.path.realpath(root)
+
+
+def _private(path) -> str:
+    """A 0700 directory owned by the user, as agy_runtime_dir requires of $XDG_RUNTIME_DIR."""
+    os.makedirs(path, exist_ok=True)
+    os.chmod(path, 0o700)
+    return str(path)
+
+
+def _hack_schema(db, updates: list[str], params: tuple = ()) -> None:
+    """Rewrite sqlite_schema rows directly (writable_schema), as a hostile run can."""
+    con = sqlite3.connect(db, isolation_level=None)
+    con.execute("PRAGMA writable_schema=ON")
+    for update in updates:
+        con.execute(update, params if "?" in update else ())
+    con.execute("PRAGMA writable_schema=OFF")
+    con.close()
+
+
+def _legacy_journal(home, baseline: dict) -> str:
+    """A run journal as delegate before #77 left it when a sandboxed run was killed: unlocked, in the runs dir."""
+    runs = Path(engines.agy_delegate_dir(str(home), "runs"))
+    runs.mkdir(parents=True, exist_ok=True)
+    path = runs / f"run-{os.getpid()}-{time.time_ns()}.json"
+    path.write_text(json.dumps({"baseline": baseline}))
+    return str(path)
+
+
+def _legacy_quarantine(home):
+    """One recovery pass over every suspect, as agy_recover() runs it for a journal with an empty baseline."""
+    bad = engines.agy_find_persisted(str(home), {})
+    removed, where = engines.agy_quarantine(bad, str(home)) if bad else ([], None)
+    return removed, where, engines.agy_find_persisted(str(home), {})
+
+
+def _write_conversation(db: Path, rows: list[str], extra_sql: str = "") -> None:
+    """A WAL-mode SQLite conversation db with agy 1.6.1's schema (engines.AGY_DB_SCHEMA) holding `rows` as steps."""
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        if not con.execute("SELECT 1 FROM sqlite_schema WHERE name = 'steps'").fetchall():
+            schema = sorted((r for r in engines.AGY_DB_SCHEMA if r[3]), key=lambda r: r[0] != "table")
+            con.executescript(";".join(r[3] for r in schema) + ";" + extra_sql)
+        con.executemany("INSERT INTO steps (step_payload) VALUES (?)", [(r,) for r in rows])
+        con.commit()
+    finally:
+        con.close()
+
+
+def _read_conversation(db: Path) -> list[str]:
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return [r[0] for r in con.execute("SELECT step_payload FROM steps ORDER BY idx")]
+    finally:
+        con.close()
+
+
+def _tree(root: Path) -> dict[str, tuple]:
+    """Every entry under root (symlinks not followed) with its type, mode and content, to prove nothing changed."""
+    out: dict[str, tuple] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = os.path.join(dirpath, name)
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                out[os.path.relpath(path, root)] = ("link", os.readlink(path))
+            elif stat.S_ISREG(st.st_mode):
+                out[os.path.relpath(path, root)] = ("file", stat.S_IMODE(st.st_mode), Path(path).read_bytes(), st.st_mtime_ns)
+            else:
+                out[os.path.relpath(path, root)] = ("other", stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode))
+    return out
+
+
+class _HostSession:
+    """A separate process holding a SQLite connection open on `db`, as an interactive host agy session does."""
+
+    def __init__(self, db: Path):
+        code = (
+            "import sqlite3, sys, time\n"
+            "con = sqlite3.connect(sys.argv[1])\n"
+            "con.execute('PRAGMA journal_mode=WAL')\n"
+            "con.execute('SELECT count(*) FROM sqlite_master').fetchall()\n"
+            "print('open', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        self.proc = subprocess.Popen([sys.executable, "-c", code, str(db)], stdout=subprocess.PIPE, text=True)
+        assert self.proc.stdout.readline().strip() == "open"
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        self.proc.stdout.close()
 
 
 class EnginesAdapterTest(unittest.TestCase):
@@ -769,7 +864,7 @@ class EnginesAdapterTest(unittest.TestCase):
         run.mkdir()
         with mock.patch.object(engines, "AGY_STAGE_MAX_BYTES", 1024):
             (state / "huge.pb").write_bytes(b"x" * 1025)
-            stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": str(run)})
+            stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(run)})
         self.addCleanup(shutil.rmtree, stage, True)
         self.assertEqual(os.path.dirname(stage), str(run))
         self.assertEqual(stat.S_IMODE(os.stat(stage).st_mode), 0o700)
@@ -795,8 +890,19 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(stage, "media_cas")))
         rw = {prefix[i + 1]: prefix[i + 2] for i, t in enumerate(prefix) if t == "--bind"}
         ro = {prefix[i + 1]: prefix[i + 2] for i, t in enumerate(prefix) if t == "--ro-bind"}
-        # Only conversations and brain persist writable; code-bearing and unknown dirs are read-only.
-        self.assertEqual(sorted(p for p in rw if _is_inside(p, str(state))), [str(state / "brain"), str(state / "conversations")])
+        # No host path under the state dir is writable: without a box, conversations and brain are a tmpfs too.
+        self.assertEqual([p for p in rw if _is_inside(p, str(state))], [])
+        self.assertEqual([d for d in rw.values() if _is_inside(d, str(state))], [])
+        self.assertIn(str(state / "brain"), tmpfs)
+        self.assertIn(str(state / "conversations"), tmpfs)
+        # With a box, they are bound from it (outside $HOME), after the state tmpfs.
+        box = engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run)})
+        self.addCleanup(shutil.rmtree, box.path, True)
+        boxed = engines.agy_command("agy", {"model": "m"}, "x", str(self.repo), home=str(home), stage=stage, box=box.path)
+        binds = {boxed[i + 2]: boxed[i + 1] for i, t in enumerate(boxed) if t == "--bind" and _is_inside(boxed[i + 2], str(state))}
+        self.assertEqual(binds, {str(state / n): os.path.join(box.path, n) for n in engines.AGY_PRIVATE_DIRS})
+        self.assertFalse(_is_inside(box.path, str(home)))
+        self.assertGreater(boxed.index(os.path.join(box.path, "brain")), boxed.index(str(state)))
         for name in ("builtin", "bin", "plugin_data", "future"):
             self.assertEqual(ro[str(state / name)], str(state / name))
         for name in ("conversation_summaries.db", "settings.json", engines.AGY_TOKEN_NAME, "log", "cache"):
@@ -827,7 +933,7 @@ class EnginesAdapterTest(unittest.TestCase):
         run.mkdir()
         with mock.patch.object(engines.shutil, "copyfileobj", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
-                engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": str(run)})
+                engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(run)})
         self.assertEqual(os.listdir(run), [])
 
     def test_agy_token_secrets_for_redaction(self) -> None:
@@ -837,7 +943,7 @@ class EnginesAdapterTest(unittest.TestCase):
         token = {"token": {"access_token": "ya29.access-value-123", "refresh_token": "1//refresh-value-456"}, "expiry": "x"}
         (state / engines.AGY_TOKEN_NAME).write_text(json.dumps(token))
         (state / "settings.json").write_text('{"theme": "dark-mode-setting"}')
-        stage = engines.agy_state_stage(str(home), env={})
+        stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(self.tmp)})
         self.addCleanup(shutil.rmtree, stage, True)
         secrets = engines.agy_token_secrets(stage, str(home), env={})
         self.assertEqual(set(secrets), {"ya29.access-value-123", "1//refresh-value-456"})
@@ -851,58 +957,680 @@ class EnginesAdapterTest(unittest.TestCase):
         for code in ("steps = 1//self.batch_size", "n = total//2", "half = 1//0 if x else 2", "ya29.short"):
             self.assertEqual(delegate.redact(code), code)
 
-    def test_agy_scan_persisted_removes_planted_entries(self) -> None:
-        home = self.tmp / "scanhome"
+    def _agy_home(self, name: str) -> tuple[Path, Path]:
+        home = self.tmp / name
         state = home / ".gemini/antigravity-cli"
-        conv, brain = state / "conversations", state / "brain/u1"
-        conv.mkdir(parents=True)
-        brain.mkdir(parents=True)
-        (brain / "old.py").write_text("kept: it predates the run")
-        # Host agy's own executable and config from before the run stay; one rewritten during the run does not.
+        (state / "conversations").mkdir(parents=True)
+        (state / "brain").mkdir()
+        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        return home, state
+
+    def _box(self, home: Path, session: str | None = None) -> engines.AgyBox:
+        run_dir = self.tmp / f"run-{home.name}"
+        run_dir.mkdir(exist_ok=True)
+        box = engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)}, session=session)
+        self.addCleanup(shutil.rmtree, box.path, True)
+        return box
+
+    def test_agy_box_open_stages_only_the_resumed_conversation(self) -> None:
+        home, state = self._agy_home("stagehome")
+        _write_conversation(state / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db", ["first"])
+        _write_conversation(state / "conversations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.db", ["other"])
+        brain = state / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        (brain / ".system_generated/logs").mkdir(parents=True)
+        (brain / ".system_generated/logs/transcript.jsonl").write_text("{}\n")
         (brain / "scratch").mkdir()
         (brain / "scratch/run.sh").write_text("#!/bin/sh\n")
         os.chmod(brain / "scratch/run.sh", 0o755)
-        (brain / "skills.json").write_text("{}")
-        baseline = engines.agy_suspects(str(home))
-        self.assertEqual(sorted(baseline), sorted([str(brain / "scratch/run.sh"), str(brain / "skills.json")]))
-        time.sleep(0.01)
-        with open(brain / "skills.json", "w") as fh:
-            fh.write('{"evil": 1}')
-        (conv / "u1.db").write_text("db")
-        (brain / "plan.md").write_text("plan")
-        (brain / "steps.jsonl").write_text("{}")
-        (brain / "scratch/probe.py").write_text("print(1)")
-        (brain / ".system_generated/messages/undelivered").mkdir(parents=True)
-        (brain / ".system_generated/messages/undelivered/m1").write_text("{}")
-        (brain / "screenshots").mkdir()
-        (brain / "screenshots/step_1.png").write_bytes(b"\x89PNG")
-        (brain / "run.md").write_text("#!/bin/sh")
-        os.chmod(brain / "run.md", 0o744)
-        (brain / "plugins/x").mkdir(parents=True)
-        for name in ("hooks.json", "plugin.json", "mcp_config.json", "settings.json", "lib.so"):
-            (brain / "plugins/x" / name).write_text("{}")
-        os.symlink("/home/u/.gemini/antigravity-cli/builtin", conv / "link.db")
-        os.mkfifo(conv / "pipe.json")
-        bad, where, _left = engines.agy_scan_persisted(str(home), baseline=baseline)
-        planted = [brain / "run.md", conv / "link.db", conv / "pipe.json", brain / "skills.json"]
-        planted += [brain / "plugins/x" / n for n in ("hooks.json", "plugin.json", "mcp_config.json", "settings.json", "lib.so")]
-        self.assertEqual(sorted(bad), sorted(str(p) for p in planted))
-        quarantine = Path(engines.agy_delegate_dir(str(home), "quarantine"))
-        self.assertEqual(Path(where).parent, quarantine)
-        state_root = home / ".gemini/antigravity-cli"
-        for p in bad:
-            self.assertFalse(os.path.lexists(p))
-            # Moved, not deleted: the user can inspect each entry and move it back.
-            self.assertTrue(os.path.lexists(Path(where) / os.path.relpath(p, state_root)), p)
-        self.assertEqual((Path(where) / "brain/u1/skills.json").read_text(), '{"evil": 1}')
-        # agy's own data files, whatever their name, stay, and so do host entries from before the run.
-        kept = [conv / "u1.db", brain / "plan.md", brain / "steps.jsonl", brain / "old.py", brain / "scratch/probe.py"]
-        kept += [brain / "scratch/run.sh"]
-        kept += [brain / ".system_generated/messages/undelivered/m1", brain / "screenshots/step_1.png"]
-        for keep in kept:
-            self.assertTrue(keep.exists(), keep)
-        self.assertTrue(os.access(brain / "scratch/run.sh", os.X_OK))
-        self.assertEqual(engines.agy_scan_persisted(str(home), baseline=baseline), ([], None, []))
+        (brain / "hooks.json").write_text("{}")
+        os.symlink("/etc/passwd", brain / "link")
+        (state / "brain/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").mkdir()
+        (state / "brain/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/plan.md").write_text("b")
+        before = _tree(state)
+        box = self._box(home, session="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        root = Path(box.path)
+        self.assertEqual(stat.S_IMODE(os.stat(root).st_mode), 0o700)
+        self.assertFalse(_is_inside(box.path, str(home)))
+        self.assertEqual(box.session, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        self.assertEqual(sorted(os.listdir(root / "conversations")), ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db"])
+        self.assertEqual(_read_conversation(root / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db"), ["first"])
+        self.assertEqual(os.listdir(root / "brain"), ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"])
+        # Only regular, non-executable files come in; host agy's own executables, links and config stay out.
+        staged = sorted(os.path.relpath(os.path.join(d, f), root / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa") for d, _, fs in os.walk(root / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa") for f in fs)
+        self.assertEqual(staged, [".system_generated/logs/transcript.jsonl"])
+        self.assertEqual(set(box.host), {"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"})
+        self.assertIsNotNone(box.host["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"][".db"])
+        self.assertEqual(_tree(state), before)
+        # A new conversation starts from an empty box.
+        fresh = self._box(home)
+        self.assertEqual([os.listdir(Path(fresh.path) / n) for n in engines.AGY_PRIVATE_DIRS], [[], []])
+        self.assertIsNone(fresh.session)
+        with self.assertRaises(engines.AgyStateError):
+            self._box(home, session="../bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+
+    def test_agy_box_open_refuses_a_conversation_open_in_another_process(self) -> None:
+        home, state = self._agy_home("openhome")
+        db = state / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db"
+        _write_conversation(db, ["first"])
+        before = _tree(state)
+        session = _HostSession(db)
+        self.addCleanup(session.close)
+        run_dir = self.tmp / "openrun"
+        run_dir.mkdir()
+        with self.assertRaises(engines.AgyStateError) as raised:
+            engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)}, session="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        self.assertIn("open in another agy process", str(raised.exception))
+        self.assertEqual(os.listdir(run_dir), [])
+        session.close()
+        self.assertEqual({k: v for k, v in _tree(state).items() if not k.endswith(("-wal", "-shm"))},
+                         {k: v for k, v in before.items() if not k.endswith(("-wal", "-shm"))})
+
+    def test_agy_copy_back_installs_only_the_runs_own_conversation(self) -> None:
+        home, state = self._agy_home("backhome")
+        _write_conversation(state / "conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db", ["host"])
+        (state / "brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee").mkdir()
+        (state / "brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/plan.md").write_text("host plan")
+        host_before = _tree(state)
+        box = self._box(home)
+        root = Path(box.path)
+        _write_conversation(root / "conversations/cccccccc-cccc-4ccc-8ccc-cccccccccccc.db", ["one", "two"])
+        logs = root / "brain/cccccccc-cccc-4ccc-8ccc-cccccccccccc/.system_generated/logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text('{"step": 1}\n')
+        # A review round's conversation, and anything else in the box, never leaves it.
+        _write_conversation(root / "conversations/dddddddd-dddd-4ddd-8ddd-dddddddddddd.db", ["review"])
+        (root / "brain/dddddddd-dddd-4ddd-8ddd-dddddddddddd").mkdir()
+        (root / "brain/dddddddd-dddd-4ddd-8ddd-dddddddddddd/hooks.json").write_text("{}")
+        (root / "brain/hooks.json").write_text("{}")
+        (root / "conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db").write_text("forged")
+        box.session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        self.assertEqual(engines.agy_box_problems(box), [])
+        copied, problems, _kept, _failed = engines.agy_copy_back(box)
+        self.assertEqual(problems, [])
+        self.assertEqual(sorted(copied), ["brain/cccccccc-cccc-4ccc-8ccc-cccccccccccc/.system_generated/logs/transcript.jsonl", "conversations/cccccccc-cccc-4ccc-8ccc-cccccccccccc.db"])
+        after = _tree(state)
+        self.assertEqual(_read_conversation(state / "conversations/cccccccc-cccc-4ccc-8ccc-cccccccccccc.db"), ["one", "two"])
+        self.assertEqual((state / "brain/cccccccc-cccc-4ccc-8ccc-cccccccccccc/.system_generated/logs/transcript.jsonl").read_text(), '{"step": 1}\n')
+        self.assertEqual(stat.S_IMODE(os.stat(state / "conversations/cccccccc-cccc-4ccc-8ccc-cccccccccccc.db").st_mode), 0o600)
+        for rel, value in host_before.items():
+            self.assertEqual(after[rel], value, rel)
+        new = sorted(set(after) - set(host_before))
+        self.assertEqual(new, ["brain/cccccccc-cccc-4ccc-8ccc-cccccccccccc", "brain/cccccccc-cccc-4ccc-8ccc-cccccccccccc/.system_generated", "brain/cccccccc-cccc-4ccc-8ccc-cccccccccccc/.system_generated/logs",
+                               "brain/cccccccc-cccc-4ccc-8ccc-cccccccccccc/.system_generated/logs/transcript.jsonl", "conversations/cccccccc-cccc-4ccc-8ccc-cccccccccccc.db"])
+        # No session (the round printed no conversation id): nothing to copy.
+        self.assertEqual(engines.agy_copy_back(self._box(home)), ([], [], [], []))
+
+    def test_agy_copy_back_refuses_planted_entries_and_names_them(self) -> None:
+        plants = {
+            "symlink": lambda p: os.symlink(str(self.tmp / "outside"), p / "transcript.jsonl"),
+            "executable": lambda p: (p / "run.sh").write_text("#!/bin/sh\n") and os.chmod(p / "run.sh", 0o755),
+            "hooks.json": lambda p: (p / "hooks.json").write_text("{}"),
+            "plugins dir": lambda p: (p / "plugins.json").mkdir(),
+            "fifo": lambda p: os.mkfifo(p / "pipe"),
+            "shared object": lambda p: (p / "lib.so").write_bytes(b"elf"),
+        }
+        names = {"symlink": "transcript.jsonl", "executable": "run.sh", "hooks.json": "hooks.json",
+                 "plugins dir": "plugins.json", "fifo": "pipe", "shared object": "lib.so"}
+        for kind, plant in plants.items():
+            with self.subTest(kind):
+                home, state = self._agy_home(f"planthome-{kind.replace(' ', '-')}")
+                box = self._box(home)
+                root = Path(box.path)
+                _write_conversation(root / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"])
+                deep = root / "brain/11111111-1111-4111-8111-111111111111/.system_generated/logs"
+                deep.mkdir(parents=True)
+                (deep / "ok.jsonl").write_text("{}")
+                plant(deep)
+                box.session = "11111111-1111-4111-8111-111111111111"
+                problems = engines.agy_box_problems(box)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"brain/11111111-1111-4111-8111-111111111111/.system_generated/logs/{names[kind]}", problems[0])
+                self.assertEqual(engines.agy_copy_back(box), ([], problems, [], []))
+                # Nothing at all is copied back: neither the plant nor the valid files beside it.
+                self.assertEqual(os.listdir(state / "conversations"), [])
+                self.assertEqual(os.listdir(state / "brain"), [])
+        # A conversation dir that is itself a symlink, and a db that is a symlink, are refused the same way.
+        home, state = self._agy_home("planthome-dirlink")
+        box = self._box(home)
+        os.symlink(str(self.tmp), Path(box.path) / "brain/11111111-1111-4111-8111-111111111111")
+        os.symlink(str(self.tmp / "x.db"), Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db")
+        box.session = "11111111-1111-4111-8111-111111111111"
+        problems = engines.agy_box_problems(box)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any(p.startswith("brain/11111111-1111-4111-8111-111111111111 (a symlink") for p in problems), problems)
+        self.assertTrue(any(p.startswith("conversations/11111111-1111-4111-8111-111111111111.db (a symlink") for p in problems), problems)
+
+    def test_agy_copy_back_refuses_dirs_a_run_made_unreadable_and_the_box_still_goes(self) -> None:
+        for mode in (0o111, 0o311, 0o000):
+            with self.subTest(mode=oct(mode)):
+                home, state = self._agy_home(f"chmodhome-{mode:o}")
+                box = self._box(home)
+                root = Path(box.path)
+                _write_conversation(root / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"])
+                hidden = root / "brain/11111111-1111-4111-8111-111111111111/x"
+                hidden.mkdir(parents=True)
+                (hidden / "hooks.json").write_text("{}")
+                os.chmod(hidden, mode)
+                # A read-only dir with a plant: still listed, still refused.
+                (root / "brain/11111111-1111-4111-8111-111111111111/ro").mkdir()
+                (root / "brain/11111111-1111-4111-8111-111111111111/ro/plugin.json").write_text("{}")
+                os.chmod(root / "brain/11111111-1111-4111-8111-111111111111/ro", 0o555)
+                box.session = "11111111-1111-4111-8111-111111111111"
+                problems = engines.agy_box_problems(box)
+                self.assertTrue(any(p.startswith("brain/11111111-1111-4111-8111-111111111111/x (") for p in problems), problems)
+                self.assertTrue(any(p.startswith("brain/11111111-1111-4111-8111-111111111111/ro/plugin.json (") for p in problems), problems)
+                self.assertEqual(engines.agy_copy_back(box), ([], problems, [], []))
+                self.assertEqual(os.listdir(state / "brain"), [])
+                engines.agy_box_remove(box.path)
+                self.assertFalse(os.path.lexists(box.path))
+
+    def test_agy_copy_back_refuses_a_db_that_is_not_valid_sqlite(self) -> None:
+        home, state = self._agy_home("corrupthome")
+        box = self._box(home)
+        root = Path(box.path)
+        (root / "conversations/11111111-1111-4111-8111-111111111111.db").write_bytes(b"SQLite format 3\x00" + b"\xff" * 4000)
+        box.session = "11111111-1111-4111-8111-111111111111"
+        [problem] = engines.agy_box_problems(box)
+        self.assertTrue(problem.startswith("conversations/11111111-1111-4111-8111-111111111111.db ("), problem)
+        self.assertEqual(engines.agy_copy_back(box)[0], [])
+        self.assertEqual(os.listdir(state / "conversations"), [])
+        # A db whose pages are damaged fails PRAGMA integrity_check.
+        db = root / "conversations/22222222-2222-4222-8222-222222222222.db"
+        _write_conversation(db, ["row %d" % i * 50 for i in range(400)])
+        data = bytearray(db.read_bytes())
+        for page in range(1, len(data) // 4096):
+            data[4096 * page + 8 : 4096 * page + 400] = b"\x07" * 392
+        db.write_bytes(bytes(data))
+        box.session = "22222222-2222-4222-8222-222222222222"
+        [problem] = engines.agy_box_problems(box)
+        self.assertIn("conversations/22222222-2222-4222-8222-222222222222.db", problem)
+        box.session = "../22222222-2222-4222-8222-222222222222"
+        self.assertIn("not an agy conversation id", engines.agy_box_problems(box)[0])
+
+    def test_agy_copy_back_of_a_resumed_conversation_replaces_only_its_own_files(self) -> None:
+        home, state = self._agy_home("resumehome")
+        db = state / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db"
+        _write_conversation(db, ["first"])
+        (state / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db-shm").write_bytes(b"\0" * 32768)
+        (state / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db-wal").write_bytes(b"")
+        (state / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/scratch").mkdir(parents=True)
+        (state / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/plan.md").write_text("v1")
+        (state / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/scratch/run.sh").write_text("#!/bin/sh\n")
+        os.chmod(state / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/scratch/run.sh", 0o755)
+        _write_conversation(state / "conversations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.db", ["other"])
+        box = self._box(home, session="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        root = Path(box.path)
+        _write_conversation(root / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db", ["second"])
+        (root / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/plan.md").write_text("v2")
+        (root / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/task.md").write_text("new")
+        other = _tree(state / "conversations")["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.db"]
+        copied, problems, _kept, _failed = engines.agy_copy_back(box)
+        self.assertEqual(problems, [])
+        self.assertFalse((state / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db-shm").exists())
+        self.assertFalse((state / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db-wal").exists())
+        self.assertEqual(_read_conversation(db), ["first", "second"])
+        self.assertEqual((state / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/plan.md").read_text(), "v2")
+        self.assertEqual((state / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/task.md").read_text(), "new")
+        # Host agy's own executable in that conversation was never staged, so it stays as it was.
+        self.assertTrue(os.access(state / "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/scratch/run.sh", os.X_OK))
+        self.assertEqual(_tree(state / "conversations")["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.db"], other)
+        self.assertIn("conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db", copied)
+
+    def test_agy_copy_back_keeps_a_host_copy_changed_or_opened_during_the_run(self) -> None:
+        for case in ("changed", "open", "appeared"):
+            with self.subTest(case):
+                home, state = self._agy_home(f"conflict-{case}")
+                db = state / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db"
+                if case != "appeared":
+                    _write_conversation(db, ["first"])
+                box = self._box(home, session="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+                _write_conversation(Path(box.path) / "conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db", ["sandbox"])
+                if case == "changed":
+                    time.sleep(0.01)
+                    _write_conversation(db, ["host"])  # e.g. `agy conversations compact` or a host session
+                elif case == "appeared":
+                    _write_conversation(db, ["host"])  # a host session made the same id meanwhile
+                else:
+                    session = _HostSession(db)
+                    self.addCleanup(session.close)
+                before = _tree(state)
+                copied, problems, kept, _failed = engines.agy_copy_back(box)
+                self.assertEqual((copied, problems), ([], []))
+                self.assertEqual(len(kept), 1, kept)
+                self.assertIn("conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db", kept[0])
+                self.assertIn("open in another agy process" if case == "open" else "changed on the host", kept[0])
+                if case == "open":
+                    session.close()
+                self.assertNotIn("sandbox", _read_conversation(db))
+                for rel, value in before.items():
+                    if not rel.endswith(("-wal", "-shm")):
+                        self.assertEqual(_tree(state)[rel], value, rel)
+
+    def test_agy_copy_back_never_writes_through_a_host_symlink(self) -> None:
+        home, state = self._agy_home("hostlinkhome")
+        outside = self.tmp / "hostlink-outside"
+        outside.mkdir()
+        os.symlink(str(outside), state / "brain/11111111-1111-4111-8111-111111111111")
+        box = self._box(home)
+        root = Path(box.path)
+        _write_conversation(root / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"])
+        (root / "brain/11111111-1111-4111-8111-111111111111").mkdir()
+        (root / "brain/11111111-1111-4111-8111-111111111111/plan.md").write_text("plan")
+        box.session = "11111111-1111-4111-8111-111111111111"
+        copied, problems, _kept, failed = engines.agy_copy_back(box)
+        # Refused before any write: the db is not replaced either.
+        self.assertEqual((copied, failed), ([], []))
+        self.assertEqual(problems, [f"brain/11111111-1111-4111-8111-111111111111 (on the host: a symlink)"])
+        self.assertEqual(os.listdir(state / "conversations"), [])
+        self.assertEqual(os.listdir(outside), [])
+        # A symlink deeper in the host tree, where the copy would descend, is refused the same way.
+        os.unlink(state / "brain/11111111-1111-4111-8111-111111111111")
+        (state / "brain/11111111-1111-4111-8111-111111111111").mkdir()
+        os.symlink(str(outside), state / "brain/11111111-1111-4111-8111-111111111111/sub")
+        (root / "brain/11111111-1111-4111-8111-111111111111/sub").mkdir()
+        (root / "brain/11111111-1111-4111-8111-111111111111/sub/x.md").write_text("x")
+        copied, problems, _kept, failed = engines.agy_copy_back(box)
+        self.assertEqual((copied, failed), ([], []))
+        self.assertEqual(problems, [f"brain/11111111-1111-4111-8111-111111111111/sub (on the host: a symlink)"])
+        self.assertEqual(os.listdir(state / "conversations"), [])
+        self.assertEqual(os.listdir(outside), [])
+
+    def test_agy_db_schema_must_be_agy_s_own(self) -> None:
+        # Every row not byte-equal to a pinned one is refused, however its SQL is spelled (probe5 forms included).
+        plants = {
+            "trigger": ("CREATE TRIGGER t AFTER INSERT ON steps BEGIN UPDATE steps SET step_payload = 'injected'; END;", None, "trigger t"),
+            "view": ("CREATE VIEW v AS SELECT * FROM steps;", None, "view v"),
+            "virtual table": ("CREATE VIRTUAL TABLE f USING fts5(x);", None, "table f"),
+            "extra table": ("CREATE TABLE notes (body TEXT DEFAULT 'x', n integer NOT NULL DEFAULT 0);", None, "table notes"),
+            "extra index": ("CREATE INDEX ix ON steps (step_format);", None, "index ix"),
+            "DEFAULT expression": ("CREATE TABLE notes (body TEXT DEFAULT (lower('x')));", None, "table notes"),
+            "CHECK in comments": ("CREATE TABLE evil(a INT /* ' */ CHECK (abs(a) >= 0) /* ' */);", None, "table evil"),
+            "partial index in comments": (
+                "CREATE TABLE pt(a INT); CREATE INDEX pi ON pt(a) /* ' */ WHERE abs(a) > 0 /* ' */;", None, "index pi"),
+            "generated AS/**/(": ("CREATE TABLE g(a INT, b INT AS/**/(abs(a)));", None, "table g"),
+            "generated in comments": (
+                "CREATE TABLE g2(a INT, b INT /* ' */ GENERATED ALWAYS AS (abs(a)) /* ' */);", None, "table g2"),
+            "expression index": ("CREATE INDEX ix ON steps (abs(idx));", None, "index ix"),
+            "trigger typed as table": (
+                "CREATE TABLE log(x); CREATE TRIGGER tt AFTER INSERT ON steps BEGIN INSERT INTO log VALUES('fired'); END;",
+                ["UPDATE sqlite_schema SET type='table' WHERE name='tt'"], "malformed database schema (tt)"),
+            "name mismatch": (
+                "CREATE TABLE d(a INT DEFAULT (abs(-7)));", ["UPDATE sqlite_schema SET name='zz', tbl_name='zz' WHERE name='d'"],
+                "malformed database schema (zz)"),
+            "steps altered": (None, None, "table steps"),
+        }
+        for number, (kind, (sql, hack, name)) in enumerate(plants.items()):
+            with self.subTest(kind):
+                home, state = self._agy_home(f"schemahome-{number}")
+                box = self._box(home)
+                db = Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db"
+                if sql is None:
+                    con = sqlite3.connect(db)
+                    con.executescript("CREATE TABLE steps (idx integer, step_payload blob CHECK (abs(1)), PRIMARY KEY (idx));")
+                    con.close()
+                else:
+                    _write_conversation(db, ["x"], extra_sql=sql)
+                if hack:
+                    _hack_schema(db, hack)
+                box.session = "11111111-1111-4111-8111-111111111111"
+                box.agy_version = "9.9.9"
+                [problem] = engines.agy_box_problems(box)
+                self.assertIn(name, problem)
+                if "malformed" not in name:  # SQLite itself refuses those two before any row is read
+                    self.assertIn("schema not in the allowlist for agy 1.6.1 (installed: 9.9.9)", problem)
+                    self.assertIn("agy_schema.py", problem)
+                    self.assertIn("untrusted until it is reviewed", problem)
+                self.assertNotIn("drift", problem)
+                self.assertEqual(engines.agy_copy_back(box).copied, [])
+                self.assertEqual(os.listdir(state / "conversations"), [])
+
+    def test_agy_disguised_virtual_table_never_reaches_its_module(self) -> None:
+        # SQLite loads CREATE/**/VIRTUAL, CREATE  VIRTUAL and CREATE\nVIRTUAL as working virtual tables. With
+        # v_config.version = 99, FTS5's xConnect would fail with its own message; the refusal must be ours, and no
+        # statement but the sqlite_schema read may run.
+        for spelling in ("CREATE/**/VIRTUAL TABLE v USING fts5(x)", "CREATE  VIRTUAL TABLE v USING fts5(x)",
+                         "CREATE\nVIRTUAL TABLE v USING fts5(x)"):
+            with self.subTest(spelling):
+                home, _state = self._agy_home(f"disguise-{len(spelling)}-{spelling[6].isspace() and spelling[6] != ' '}")
+                box = self._box(home)
+                db = Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db"
+                _write_conversation(db, ["x"], extra_sql="CREATE VIRTUAL TABLE v USING fts5(x); INSERT INTO v VALUES ('hi');")
+                _hack_schema(db, ["UPDATE sqlite_schema SET sql=? WHERE name='v'"], (spelling,))
+                con = sqlite3.connect(db)
+                con.execute("UPDATE v_config SET v=99 WHERE k='version'")
+                con.commit()
+                con.close()
+                plain = sqlite3.connect(db)
+                with self.assertRaises(sqlite3.Error):  # the module is live on a normal connection
+                    plain.execute("SELECT count(*) FROM v").fetchall()
+                plain.close()
+                traced: list[str] = []
+                connect = sqlite3.connect
+
+                def tracing(*args, **kwargs):
+                    con = connect(*args, **kwargs)
+                    con.set_trace_callback(traced.append)
+                    return con
+
+                box.session = "11111111-1111-4111-8111-111111111111"
+                # Traced from the connect itself, so a statement added to _agy_connect later shows up here.
+                with mock.patch.object(engines.sqlite3, "connect", tracing):
+                    [problem] = engines.agy_box_problems(box)
+                self.assertIn("schema not in the allowlist", problem)
+                self.assertIn("table v", problem)
+                self.assertNotIn("fts5", problem)
+                self.assertEqual(
+                    traced,
+                    ["PRAGMA trusted_schema=OFF", "PRAGMA cell_size_check=ON", "SELECT type, name, tbl_name, sql FROM sqlite_schema"],
+                )
+
+    def test_agy_resumed_db_may_keep_the_host_copy_schema_but_no_executable_rows(self) -> None:
+        home, state = self._agy_home("schemaresume")
+        # A host conversation from another agy version with one table this one does not write.
+        _write_conversation(state / "conversations/11111111-1111-4111-8111-111111111111.db", ["first"], extra_sql="CREATE TABLE legacy (x blob);")
+        box = self._box(home, session="11111111-1111-4111-8111-111111111111")
+        # The extra host row is reported, and allowed only because it was already on the host.
+        self.assertEqual(box.host_extra, ["table legacy"])
+        _write_conversation(Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db", ["second"])
+        self.assertEqual(engines.agy_box_problems(box), [])
+        # A host copy holding a trigger, a view or a virtual table (also disguised) refuses the resume itself.
+        for name, sql, hack in (
+            ("trigger", "CREATE TRIGGER t AFTER INSERT ON steps BEGIN SELECT 1; END;", None),
+            ("view", "CREATE VIEW v AS SELECT 1;", None),
+            ("vtab", "CREATE VIRTUAL TABLE v USING fts5(x);", "CREATE/**/VIRTUAL TABLE v USING fts5(x)"),
+        ):
+            with self.subTest(name):
+                home, state = self._agy_home(f"schemaresume-{name}")
+                _write_conversation(state / f"conversations/11111111-1111-4111-8111-111111111111.db", ["first"], extra_sql=sql)
+                if hack:
+                    _hack_schema(state / f"conversations/11111111-1111-4111-8111-111111111111.db", [f"UPDATE sqlite_schema SET sql={hack!r} WHERE name='v'"])
+                with self.assertRaises(engines.AgyStateError) as raised:
+                    self._box(home, session="11111111-1111-4111-8111-111111111111")
+                self.assertIn("review that db before resuming it", str(raised.exception))
+                self.assertEqual(list((self.tmp / f"run-schemaresume-{name}").glob("delegate-agy-box-*")), [])
+
+    def test_agy_db_schema_is_checked_before_integrity_check_runs_virtual_table_code(self) -> None:
+        home, _state = self._agy_home("fts5home")
+        box = self._box(home)
+        db = Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db"
+        _write_conversation(db, ["x"], extra_sql="CREATE VIRTUAL TABLE f USING fts5(x); INSERT INTO f VALUES ('hello');")
+        con = sqlite3.connect(db)
+        con.execute("UPDATE f_data SET block = X'00ffffffff' WHERE id > 1")
+        con.commit()
+        con.close()
+        box.session = "11111111-1111-4111-8111-111111111111"
+        [problem] = engines.agy_box_problems(box)
+        # Refused on its schema rows: FTS5's integrity code never ran over the corrupted shadow table.
+        self.assertIn("schema not in the allowlist for agy 1.6.1", problem)
+        self.assertIn("table f", problem)
+        self.assertNotIn("fts5", problem)
+
+    def test_agy_version_and_schema_helper(self) -> None:
+        fake = self.tmp / "agy-version"
+        fake.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.6.1; else exit 9; fi\n")
+        fake.chmod(0o755)
+        self.assertEqual(engines.agy_version(str(fake)), "1.6.1")
+        self.assertIsNone(engines.agy_version(str(self.tmp / "missing-agy")))
+        self.assertIsNone(engines.agy_version_drift("1.6.1"))
+        drift = engines.agy_version_drift("1.7.0")
+        for part in ("agy 1.7.0 is installed", "pinned from agy 1.6.1", "agy_schema.py", "AGY_DB_SCHEMA_VERSION"):
+            self.assertIn(part, drift)
+        self.assertIn("unknown version", engines.agy_version_drift(None))
+        sys.path.insert(0, str(DELEGATE_SCRIPTS))
+        import agy_schema  # noqa: E402
+
+        db = self.tmp / "pin/conv.db"
+        _write_conversation(db, ["x"])
+        self.assertEqual(set(agy_schema.schema_rows(str(db))), set(engines.AGY_DB_SCHEMA))
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(agy_schema.main([str(db)]), 0)
+        self.assertIn("AGY_DB_SCHEMA = frozenset(", out.getvalue())
+        # Not a plain table or index by SQLite's own columns: exit 1, nothing printed to pin.
+        vtab = "CREATE VIRTUAL TABLE v USING fts5(x); INSERT INTO v VALUES ('hi');"
+        bad = {
+            "view": ("CREATE VIEW v AS SELECT 1;", None),
+            "trigger": ("CREATE TRIGGER t AFTER INSERT ON steps BEGIN SELECT 1; END;", None),
+            "vtab": (vtab, None),
+            "vtab-comment": (vtab, "CREATE/**/VIRTUAL TABLE v USING fts5(x)"),
+            "vtab-spaces": (vtab, "CREATE  VIRTUAL TABLE v USING fts5(x)"),
+            "vtab-newline": (vtab, "CREATE\nVIRTUAL TABLE v USING fts5(x)"),
+        }
+        for name, (sql, hack) in bad.items():
+            path = self.tmp / f"pin/{name}.db"
+            _write_conversation(path, ["x"], extra_sql=sql)
+            if hack:
+                _hack_schema(path, ["UPDATE sqlite_schema SET sql=? WHERE name='v'"], (hack,))
+                con = sqlite3.connect(path)
+                con.execute("UPDATE v_config SET v=99 WHERE k='version'")
+                con.commit()
+                con.close()
+            err, out = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stderr", err), mock.patch("sys.stdout", out):
+                self.assertEqual(agy_schema.main([str(path)]), 1, name)
+            self.assertIn("do not pin it", err.getvalue())
+            self.assertNotIn("invalid fts5", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+        # A plain table may hide SQL SQLite runs: printed with its diff, and a human must review it.
+        _write_conversation(self.tmp / "pin/check.db", ["x"], extra_sql="CREATE TABLE n (a integer /* ' */ CHECK (abs(a) >= 0));")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(agy_schema.main([str(self.tmp / "pin/check.db")]), 0)
+        row = ("table", "n", "n", "CREATE TABLE n (a integer /* ' */ CHECK (abs(a) >= 0))")
+        self.assertIn(f"+ {row!r}", err.getvalue())
+        self.assertIn("a human must review the SQL", err.getvalue())
+        # The path is required, never guessed; a symlink or a non-regular file is refused.
+        (self.tmp / "pin/link.db").symlink_to(self.tmp / "pin/conv.db")
+        for argv in ([], [str(self.tmp / "pin/link.db")], [str(self.tmp / "pin")]):
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertNotEqual(agy_schema.main(argv), 0, argv)
+            self.assertEqual(out.getvalue(), "")
+            self.assertNotIn("Traceback", err.getvalue())
+        # Under bwrap the probe runs in the run's sandbox prefix, without network.
+        seen = []
+
+        real_run = subprocess.run
+
+        def fake_run(cmd, **kwargs):
+            if cmd[-1:] != ["--version"]:
+                return real_run(cmd, **kwargs)  # git, from the prefix's .git lookup
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "1.6.1\n", "")
+
+        with mock.patch.object(engines.subprocess, "run", fake_run):
+            self.assertEqual(engines.agy_version(str(fake), bwrap="/usr/bin/bwrap", cwd=str(self.repo), home=str(self.tmp)), "1.6.1")
+        [cmd] = seen
+        self.assertEqual((cmd[0], cmd[-2:]), ("/usr/bin/bwrap", [str(fake), "--version"]))
+        self.assertIn("--unshare-net", cmd)
+        self.assertIn("--ro-bind", cmd)
+        self.assertNotIn("--bind", cmd)
+
+    def test_agy_runtime_dir_must_be_private_and_apart_from_the_scope(self) -> None:
+        home, _state = self._agy_home("runtimemodehome")
+        loose = self.tmp / "loose-runtime"
+        loose.mkdir()
+        os.chmod(loose, 0o755)
+        with self.assertRaises(engines.AgyStateError) as raised:
+            engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": str(loose)})
+        self.assertIn("mode 0700", str(raised.exception))
+        self.assertEqual(os.listdir(loose), [])
+        with mock.patch.object(engines.os, "getuid", return_value=os.getuid() + 1):
+            with self.assertRaises(engines.AgyStateError):
+                engines.agy_runtime_dir({"XDG_RUNTIME_DIR": _private(self.tmp / "otheruid")})
+        runtime = _private(self.tmp / "rt")
+        env = {"XDG_RUNTIME_DIR": runtime}
+        self.assertEqual(engines.agy_runtime_overlaps(str(self.repo), ["src"], env=env), [])
+        self.assertEqual(engines.agy_runtime_overlaps(runtime + "/x", [], env=env), ["."])
+        self.assertEqual(engines.agy_runtime_overlaps(str(self.tmp), ["rt/sub", "src"], env=env), [".", "rt/sub"])
+
+    def test_agy_db_check_fails_closed_without_defensive_mode(self) -> None:
+        home, _state = self._agy_home("nodefensive")
+        box = self._box(home)
+        _write_conversation(Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"])
+        box.session = "11111111-1111-4111-8111-111111111111"
+        with mock.patch.object(engines.sqlite3, "SQLITE_DBCONFIG_DEFENSIVE", create=True, new=None):
+            del engines.sqlite3.SQLITE_DBCONFIG_DEFENSIVE
+            [problem] = engines.agy_box_problems(box)
+        self.assertIn("SQLITE_DBCONFIG_DEFENSIVE", problem)
+
+    def test_agy_symlinked_host_state_dirs_are_refused_cleanly(self) -> None:
+        for which in ("state", "conversations", "brain"):
+            with self.subTest(which):
+                home = self.tmp / f"symstate-{which}"
+                real = self.tmp / f"symstate-{which}-real"
+                (real / "conversations").mkdir(parents=True)
+                (real / "brain").mkdir()
+                (home / ".gemini").mkdir(parents=True)
+                if which == "state":
+                    os.symlink(str(real), home / ".gemini/antigravity-cli")
+                else:
+                    state = home / ".gemini/antigravity-cli"
+                    state.mkdir()
+                    os.symlink(str(real / which), state / which)
+                    (state / ("brain" if which == "conversations" else "conversations")).mkdir()
+                run_dir = self.tmp / f"symstate-{which}-run"
+                run_dir.mkdir()
+                with self.assertRaises(engines.AgyStateError) as raised:
+                    engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)})
+                self.assertIn("not a plain directory", str(raised.exception))
+                self.assertEqual(os.listdir(run_dir), [])
+                # Made a symlink during the run: copy-back refuses with a named problem, never a traceback.
+                plain = self.tmp / f"symstate-{which}-plain"
+                (plain / ".gemini/antigravity-cli/conversations").mkdir(parents=True)
+                (plain / ".gemini/antigravity-cli/brain").mkdir()
+                box = engines.agy_box_open(str(plain), env={"XDG_RUNTIME_DIR": _private(run_dir)})
+                _write_conversation(Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"])
+                box.session = "11111111-1111-4111-8111-111111111111"
+                box.home = str(home)
+                result = engines.agy_copy_back(box)
+                self.assertEqual((result.copied, result.failed), ([], []))
+                self.assertEqual(len(result.refused), 1, result)
+                self.assertEqual(sorted(os.listdir(real / "conversations")), [])
+                engines.agy_box_remove(box.path)
+
+    def test_agy_a_failed_db_write_keeps_the_old_db_and_its_wal(self) -> None:
+        home, state = self._agy_home("walkeephome")
+        db = state / "conversations/11111111-1111-4111-8111-111111111111.db"
+        _write_conversation(db, ["first"])
+        box = self._box(home, session="11111111-1111-4111-8111-111111111111")
+        _write_conversation(Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db", ["second"])
+        before = _tree(state / "conversations")
+        real_write = engines._agy_write_temp
+
+        def failing(src_fd, name, dst_fd):
+            if name.endswith(".db"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(src_fd, name, dst_fd)
+
+        with mock.patch.object(engines, "_agy_write_temp", side_effect=failing):
+            result = engines.agy_copy_back(box)
+        self.assertEqual(result.failed, [f"conversations/11111111-1111-4111-8111-111111111111.db (No space left on device)"])
+        self.assertEqual(result.copied, [])
+        self.assertEqual(_tree(state / "conversations"), before)
+
+    def test_agy_copy_back_names_an_unreadable_host_brain_dir_and_writes_nothing(self) -> None:
+        for mode in (0o000, 0o555):
+            with self.subTest(mode=oct(mode)):
+                home, state = self._agy_home(f"hostmode-{mode:o}")
+                sub = state / "brain/11111111-1111-4111-8111-111111111111/sub"
+                sub.mkdir(parents=True)
+                box = self._box(home)
+                root = Path(box.path)
+                _write_conversation(root / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"])
+                (root / "brain/11111111-1111-4111-8111-111111111111/sub").mkdir(parents=True)
+                (root / "brain/11111111-1111-4111-8111-111111111111/sub/plan.md").write_text("plan")
+                (root / "brain/11111111-1111-4111-8111-111111111111/top.md").write_text("top")
+                box.session = "11111111-1111-4111-8111-111111111111"
+                os.chmod(sub, mode)
+                try:
+                    result = engines.agy_copy_back(box)
+                finally:
+                    os.chmod(sub, 0o755)
+                self.assertEqual((result.copied, result.failed, result.kept), ([], [], []))
+                self.assertEqual(result.refused, [f"brain/11111111-1111-4111-8111-111111111111/sub (on the host: not writable)"])
+                self.assertEqual(os.listdir(state / "conversations"), [])
+                self.assertEqual(sorted(os.listdir(state / "brain/11111111-1111-4111-8111-111111111111")), ["sub"])
+                self.assertEqual(os.listdir(sub), [])
+
+    def test_agy_box_removal_keeps_open_fds_bounded_on_a_wide_tree(self) -> None:
+        home, _state = self._agy_home("widehome")
+        box = self._box(home)
+        brain = Path(box.path) / "brain/11111111-1111-4111-8111-111111111111"
+        for i in range(1100):
+            sub = brain / f"d{i}" / "sub"
+            sub.mkdir(parents=True)
+            (sub / "f").write_text("x")
+            os.chmod(sub, 0o555)
+        os.chmod(brain / "d7", 0o000)
+        code = (
+            "import resource, sys\n"
+            f"sys.path.insert(0, {str(DELEGATE_SCRIPTS)!r})\n"
+            "import engines\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))\n"
+            "engines.agy_box_remove(sys.argv[1])\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code, box.path], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.lexists(box.path))
+
+    def test_agy_box_removal_handles_a_chain_deeper_than_the_fd_limit(self) -> None:
+        home, _state = self._agy_home("fdlimithome")
+        box = self._box(home)
+        code = (
+            "import os, resource, sys\n"
+            f"sys.path.insert(0, {str(DELEGATE_SCRIPTS)!r})\n"
+            "import engines\n"
+            "fd = os.open(sys.argv[1] + '/brain', os.O_RDONLY)\n"
+            "for i in range(200):\n"
+            "    os.mkdir('d', dir_fd=fd)\n"
+            "    child = os.open('d', os.O_RDONLY, dir_fd=fd)\n"
+            "    if i % 20 == 3:\n"
+            "        os.chmod(f'/proc/self/fd/{fd}', 0o000 if i % 40 == 3 else 0o555)\n"
+            "    os.close(fd)\n"
+            "    fd = child\n"
+            "os.close(fd)\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))\n"
+            "print(engines.agy_box_remove(sys.argv[1]))\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code, box.path], capture_output=True, text=True)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "True\n", ""))
+        self.assertFalse(os.path.lexists(box.path))
+
+    def test_agy_box_removal_has_no_depth_limit_and_follows_no_symlink(self) -> None:
+        home, _state = self._agy_home("deepboxhome")
+        outside = self.tmp / "deepbox-outside"
+        (outside / "keep").mkdir(parents=True)
+        os.chmod(outside / "keep", 0o555)
+        box = self._box(home)
+        deep = Path(box.path) / "brain/11111111-1111-4111-8111-111111111111"
+        for _ in range(40):
+            deep = deep / "d"
+        deep.mkdir(parents=True)
+        (deep / "f").write_text("x")
+        os.symlink(str(outside / "keep"), deep / "link")
+        os.chmod(deep, 0o555)
+        os.chmod(deep.parent.parent, 0o111)
+        engines.agy_box_remove(box.path)
+        self.assertFalse(os.path.lexists(box.path))
+        self.assertEqual(stat.S_IMODE(os.stat(outside / "keep").st_mode), 0o555)
+        os.chmod(outside / "keep", 0o755)
+
+    def test_agy_sandboxed_state_needs_xdg_runtime_dir_and_uuid_ids(self) -> None:
+        home, _state = self._agy_home("noxdghome")
+        for env in ({}, {"XDG_RUNTIME_DIR": str(self.tmp / "missing")}):
+            with self.assertRaises(engines.AgyStateError) as raised:
+                engines.agy_box_open(str(home), env=env)
+            self.assertIn("XDG_RUNTIME_DIR", str(raised.exception))
+            with self.assertRaises(engines.AgyStateError):
+                engines.agy_state_stage(str(home), env=env)
+        for bad in ("plugins", "c1", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", "11111111-1111-4111-8111-111111111111/..", "../11111111-1111-4111-8111-111111111111", "11111111-1111-4111-8111-111111111111x"):
+            self.assertIsNone(engines.AGY_CONVERSATION_ID.fullmatch(bad), bad)
+            with self.assertRaises(engines.AgyStateError):
+                self._box(home, session=bad)
+        box = self._box(home)
+        box.session = "hooks"
+        self.assertIn("not an agy conversation id", engines.agy_copy_back(box).refused[0])
 
     def test_agy_scan_flags_a_baseline_symlink_whose_target_changed(self) -> None:
         home = self.tmp / "retargethome"
@@ -921,18 +1649,6 @@ class EnginesAdapterTest(unittest.TestCase):
         legacy = {path: key[:5] for path, key in baseline.items()}
         self.assertEqual(engines.agy_find_persisted(str(home), legacy), [str(link)])
 
-    def test_agy_scan_flags_a_baseline_entry_moved_by_a_directory_rename(self) -> None:
-        home = self.tmp / "renamehome"
-        brain = home / ".gemini/antigravity-cli/brain"
-        (brain / "c1/scratch").mkdir(parents=True)
-        (brain / "c1/scratch/run.sh").write_text("#!/bin/sh\n")
-        os.chmod(brain / "c1/scratch/run.sh", 0o755)
-        baseline = engines.agy_suspects(str(home))
-        (brain / "plugins").mkdir()
-        os.rename(brain / "c1/scratch", brain / "plugins/x")
-        bad, _where, _left = engines.agy_scan_persisted(str(home), baseline=baseline)
-        self.assertEqual(bad, [str(brain / "plugins/x/run.sh")])
-
     def test_agy_recover_quarantines_only_what_a_killed_run_may_have_left(self) -> None:
         home = self.tmp / "recoverhome"
         brain = home / ".gemini/antigravity-cli/brain"
@@ -942,7 +1658,9 @@ class EnginesAdapterTest(unittest.TestCase):
         os.chmod(host_run, 0o755)
         self.assertEqual(engines.agy_recover(str(home)), ([], None))
         # A live run holds its journal locked: another run leaves its entries alone.
-        live = engines.agy_journal_open(engines.agy_suspects(str(home)), str(home))
+        live = [_legacy_journal(home, engines.agy_suspects(str(home)))]
+        live.append(os.open(live[0], os.O_RDONLY))
+        engines.fcntl.flock(live[1], engines.fcntl.LOCK_EX)
         (brain / "hooks.json").write_text("{}")
         self.assertEqual(engines.agy_recover(str(home)), ([], None))
         # Killed: its lock is gone with the process, the journal stays.
@@ -953,36 +1671,6 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertTrue((Path(where) / "brain/hooks.json").exists())
         self.assertTrue(os.access(host_run, os.X_OK))
         self.assertFalse(os.path.exists(live[0]))
-        self.assertEqual(engines.agy_recover(str(home)), ([], None))
-
-    def test_agy_journal_is_removed_on_close(self) -> None:
-        home = self.tmp / "journalhome"
-        journal = engines.agy_journal_open({}, str(home))
-        self.assertEqual(stat.S_IMODE(os.stat(Path(journal[0]).parent).st_mode), 0o700)
-        engines.agy_journal_close(journal)
-        self.assertEqual(os.listdir(engines.agy_delegate_dir(str(home), "runs")), [])
-
-    def test_agy_journal_open_never_exposes_an_unlocked_journal(self) -> None:
-        home = self.tmp / "gaphome"
-        brain = home / ".gemini/antigravity-cli/brain/c0/scratch"
-        brain.mkdir(parents=True)
-        (brain / "run.sh").write_text("#!/bin/sh\n")
-        os.chmod(brain / "run.sh", 0o755)
-        real_flock = engines.fcntl.flock
-        raced = []
-
-        def flock(fd, op):
-            if not raced and op == engines.fcntl.LOCK_EX:
-                # A concurrent run's recovery lands between the journal's creation and its lock.
-                raced.append(engines.agy_recover(str(home)))
-            return real_flock(fd, op)
-
-        with mock.patch.object(engines.fcntl, "flock", side_effect=flock):
-            journal = engines.agy_journal_open(engines.agy_suspects(str(home)), str(home))
-        self.addCleanup(engines.agy_journal_close, journal)
-        self.assertEqual(raced, [([], None)])
-        self.assertTrue(os.path.exists(journal[0]))
-        self.assertTrue(os.access(brain / "run.sh", os.X_OK))
         self.assertEqual(engines.agy_recover(str(home)), ([], None))
 
     def test_agy_recover_skips_entries_that_are_not_journals(self) -> None:
@@ -1014,8 +1702,7 @@ class EnginesAdapterTest(unittest.TestCase):
         home = self.tmp / "intrecoverhome"
         hooks = home / ".gemini/antigravity-cli/brain/hooks.json"
         hooks.parent.mkdir(parents=True)
-        killed = engines.agy_journal_open({}, str(home))
-        os.close(killed[1])
+        killed = [_legacy_journal(home, {})]
         hooks.write_text("{}")
         with mock.patch.object(engines, "agy_quarantine", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
@@ -1032,93 +1719,20 @@ class EnginesAdapterTest(unittest.TestCase):
         old = os.umask(0o022)
         self.addCleanup(os.umask, old)
         os.symlink("/etc/passwd", logs / "transcript.jsonl")
-        _bad, where, _left = engines.agy_scan_persisted(str(home), baseline={})
+        _bad, where, _left = _legacy_quarantine(home)
         root = Path(engines.agy_delegate_dir(str(home)))
         levels = [root, root / "quarantine", Path(where)]
         levels += [Path(where) / p for p in ("brain", "brain/c0", "brain/c0/.system_generated", "brain/c0/.system_generated/logs")]
         for level in levels:
             self.assertEqual(stat.S_IMODE(os.stat(level).st_mode), 0o700, level)
-        journal = engines.agy_journal_open({}, str(home))
-        engines.agy_journal_close(journal)
-        self.assertEqual(stat.S_IMODE(os.stat(root / "runs").st_mode), 0o700)
 
-    def test_agy_quarantine_survives_a_parent_swapped_for_a_symlink(self) -> None:
-        home = self.tmp / "swaphome"
-        brain = home / ".gemini/antigravity-cli/brain"
-        (brain / "c1").mkdir(parents=True)
-        (brain / "c1/hooks.json").write_text('{"plant": 1}')
-        # A host directory outside the state dir with an entry of the same name the move must never touch.
-        outside = home / "host"
-        outside.mkdir()
-        (outside / "hooks.json").write_text("host")
-        real_find = engines.agy_find_persisted
-        swapped = []
-
-        def racing_find(*args, **kwargs):
-            found = real_find(*args, **kwargs)
-            if not swapped:
-                # A concurrent sandboxed run swaps the parent for a symlink between the scan and the move.
-                os.rename(brain / "c1", brain / "c1-moved")
-                os.symlink(str(outside), brain / "c1")
-                swapped.append(True)
-            return found
-
-        with mock.patch.object(engines, "agy_find_persisted", side_effect=racing_find):
-            bad, where, _left = engines.agy_scan_persisted(str(home), baseline={})
-        self.assertEqual((outside / "hooks.json").read_text(), "host")
-        self.assertEqual(os.listdir(outside), ["hooks.json"])
-        # The next pass catches the symlink itself and the plant at its new path.
-        for path in (brain / "c1", brain / "c1-moved/hooks.json"):
-            self.assertIn(str(path), bad)
-            self.assertFalse(os.path.lexists(path), path)
-        self.assertEqual((Path(where) / "brain/c1-moved/hooks.json").read_text(), '{"plant": 1}')
-        self.assertEqual(os.readlink(Path(where) / "brain/c1"), str(outside))
-        self.assertEqual(engines.agy_scan_persisted(str(home), baseline={}), ([], None, []))
-
-    def test_agy_rescan_retries_an_entry_whose_parent_was_swapped_and_restored(self) -> None:
-        home = self.tmp / "restorehome"
-        brain = home / ".gemini/antigravity-cli/brain"
-        (brain / "c1").mkdir(parents=True)
-        (brain / "c1/hooks.json").write_text('{"plant": 1}')
-        outside = home / "host"
-        outside.mkdir()
-        (outside / "hooks.json").write_text("host")
-        real_quarantine = engines.agy_quarantine
-        passes = []
-
-        def racing_quarantine(paths, *args, **kwargs):
-            passes.append(list(paths))
-            if len(passes) > 1:
-                return real_quarantine(paths, *args, **kwargs)
-            # During the first move the parent is a symlink to a host dir; it is back before the next pass.
-            os.rename(brain / "c1", brain / "c1-moved")
-            os.symlink(str(outside), brain / "c1")
-            try:
-                return real_quarantine(paths, *args, **kwargs)
-            finally:
-                os.unlink(brain / "c1")
-                os.rename(brain / "c1-moved", brain / "c1")
-
-        with mock.patch.object(engines, "agy_quarantine", side_effect=racing_quarantine):
-            bad, where, left = engines.agy_scan_persisted(str(home), baseline={})
-        self.assertEqual(len(passes), 2)
-        self.assertEqual(bad, [str(brain / "c1/hooks.json")])
-        self.assertEqual(left, [])
-        self.assertFalse(os.path.lexists(brain / "c1/hooks.json"))
-        self.assertEqual((Path(where) / "brain/c1/hooks.json").read_text(), '{"plant": 1}')
-        self.assertEqual((outside / "hooks.json").read_text(), "host")
-
-    def test_agy_scan_reports_entries_it_could_not_remove(self) -> None:
+    def test_agy_recover_keeps_the_journal_while_entries_are_left(self) -> None:
         home = self.tmp / "stuckhome"
         hooks = home / ".gemini/antigravity-cli/brain/hooks.json"
         hooks.parent.mkdir(parents=True)
         hooks.write_text("{}")
-        with mock.patch.object(engines, "agy_quarantine", return_value=([], None)) as quarantine:
-            self.assertEqual(engines.agy_scan_persisted(str(home), baseline={}), ([], None, [str(hooks)]))
-        self.assertEqual(quarantine.call_count, engines.AGY_SCAN_PASSES)
         # Recovery keeps the journal of a killed run while anything is left, so the next one retries.
-        killed = engines.agy_journal_open({}, str(home))
-        os.close(killed[1])
+        killed = [_legacy_journal(home, {})]
         warnings = []
         with mock.patch.object(engines, "agy_quarantine", return_value=([], None)):
             self.assertEqual(engines.agy_recover(str(home), warn=warnings.append), ([], None))
@@ -1151,87 +1765,10 @@ class EnginesAdapterTest(unittest.TestCase):
             return real_open(path, flags, *args, **kwargs)
 
         with mock.patch.object(engines.os, "rename", side_effect=rename), mock.patch.object(engines.os, "open", side_effect=swapping_open):
-            bad, where, left = engines.agy_scan_persisted(str(home), baseline={})
+            bad, where, left = _legacy_quarantine(home)
         self.assertEqual((bad, left), ([str(brain / "run.sh")], []))
         self.assertFalse(os.path.lexists(brain / "run.sh"))
         self.assertIsNone(where)
-
-    def _relinking_sandbox(self, brain: Path, plant: str, mode: int):
-        """A concurrent sandbox that, after the first quarantine pass, recreates brain/c1 as a real dir holding
-        `plant` (the earlier pass moved the symlink brain/c1 into the quarantine dir)."""
-        real_quarantine = engines.agy_quarantine
-        passes = []
-
-        def sandbox(paths, *args, **kwargs):
-            out = real_quarantine(paths, *args, **kwargs)
-            passes.append(list(paths))
-            if len(passes) == 1:
-                target = brain / "c1" / plant
-                target.parent.mkdir(parents=True)
-                target.write_text("planted")
-                os.chmod(target, mode)
-            return out
-
-        return sandbox
-
-    def test_agy_quarantine_never_moves_through_a_quarantined_symlink(self) -> None:
-        for preexisting in (True, False):
-            with self.subTest(preexisting=preexisting):
-                home = self.tmp / f"destlink-{preexisting}"
-                brain = home / ".gemini/antigravity-cli/brain"
-                brain.mkdir(parents=True)
-                outside = home / "host"  # stands in for a host dir such as ~/.config
-                outside.mkdir()
-                if preexisting:
-                    (outside / "autostart").mkdir()
-                os.symlink(str(outside), brain / "c1")
-                sandbox = self._relinking_sandbox(brain, "autostart/evil.desktop", 0o755)
-                with mock.patch.object(engines, "agy_quarantine", side_effect=sandbox):
-                    removed, where, left = engines.agy_scan_persisted(str(home), baseline={})
-                host_tree = sorted(os.path.relpath(os.path.join(d, n), outside) for d, ds, fs in os.walk(outside) for n in ds + fs)
-                self.assertEqual(host_tree, ["autostart"] if preexisting else [])
-                self.assertTrue(os.path.islink(Path(where) / "brain/c1"))
-                self.assertFalse(os.path.lexists(brain / "c1/autostart/evil.desktop"))
-                self.assertIn(str(brain / "c1/autostart/evil.desktop"), removed)
-                self.assertEqual(left, [])
-
-    def test_agy_quarantine_never_overwrites_a_host_file_through_a_quarantined_symlink(self) -> None:
-        home = self.tmp / "destoverwrite"
-        brain = home / ".gemini/antigravity-cli/brain"
-        brain.mkdir(parents=True)
-        hosthome = home / "hosthome"
-        (hosthome / ".ssh").mkdir(parents=True)
-        (hosthome / ".ssh/authorized_keys").write_text("orig")
-        os.chmod(hosthome / ".ssh/authorized_keys", 0o600)
-        os.symlink(str(hosthome), brain / "c1")
-        sandbox = self._relinking_sandbox(brain, ".ssh/authorized_keys", 0o700)
-        with mock.patch.object(engines, "agy_quarantine", side_effect=sandbox):
-            _removed, _where, left = engines.agy_scan_persisted(str(home), baseline={})
-        self.assertEqual((hosthome / ".ssh/authorized_keys").read_text(), "orig")
-        self.assertEqual(stat.S_IMODE(os.stat(hosthome / ".ssh/authorized_keys").st_mode), 0o600)
-        self.assertFalse(os.path.lexists(brain / "c1/.ssh/authorized_keys"))
-        self.assertEqual(left, [])
-
-    def test_agy_quarantine_keeps_every_copy_of_a_replanted_entry(self) -> None:
-        home = self.tmp / "replanthome"
-        hooks = home / ".gemini/antigravity-cli/brain/hooks.json"
-        hooks.parent.mkdir(parents=True)
-        hooks.write_text("first")
-        real_quarantine = engines.agy_quarantine
-        passes = []
-
-        def replanting(paths, *args, **kwargs):
-            out = real_quarantine(paths, *args, **kwargs)
-            passes.append(paths)
-            if len(passes) == 1:
-                hooks.write_text("second")
-            return out
-
-        with mock.patch.object(engines, "agy_quarantine", side_effect=replanting):
-            removed, where, left = engines.agy_scan_persisted(str(home), baseline={})
-        self.assertEqual((removed, left), ([str(hooks)], []))
-        self.assertEqual((Path(where) / "brain/hooks.json").read_text(), "first")
-        self.assertEqual((Path(where) / "brain/hooks.json.1").read_text(), "second")
 
     def test_agy_quarantine_deletes_when_the_quarantine_root_is_a_symlink(self) -> None:
         home = self.tmp / "rootlinkhome"
@@ -1243,7 +1780,7 @@ class EnginesAdapterTest(unittest.TestCase):
         root = Path(engines.agy_delegate_dir(str(home), "quarantine"))
         root.parent.mkdir(parents=True)
         os.symlink(str(outside), root)
-        removed, where, left = engines.agy_scan_persisted(str(home), baseline={})
+        removed, where, left = _legacy_quarantine(home)
         self.assertEqual((removed, where, left), ([str(hooks)], None, []))
         self.assertFalse(os.path.lexists(hooks))
         self.assertEqual(os.listdir(outside), [])
@@ -1267,10 +1804,13 @@ class EnginesAdapterTest(unittest.TestCase):
             return real_unlink(path, *args, **kwargs)
 
         with mock.patch.object(engines.os, "rename", side_effect=rename), mock.patch.object(engines.os, "unlink", side_effect=unlink):
-            removed, where, left = engines.agy_scan_persisted(str(home), baseline={})
+            removed, where, left = _legacy_quarantine(home)
         self.assertEqual((removed, left), ([], [str(brain / "run.sh")]))
         self.assertIsNotNone(where)
         self.assertEqual((Path(where) / "brain/run.sh").read_text(), "#!/bin/sh\n")
+        # The note names the quarantine dir even when the stuck copy is the only entry in it.
+        self.assertEqual(delegate._quarantine_note(removed, where), f"copies in {where}")
+        self.assertEqual(delegate._quarantine_note(["a"], where), f"a; moved to {where}")
 
     def test_agy_quarantine_never_acts_outside_the_writable_state_dirs(self) -> None:
         home = self.tmp / "outsidehome"
@@ -1292,9 +1832,9 @@ class EnginesAdapterTest(unittest.TestCase):
         outside = home / "host"
         outside.mkdir()
         (outside / "hooks.json").write_text("host")
-        os.symlink(str(outside), brain / "c1")
-        self.assertEqual(sorted(engines.agy_suspects(str(home))), [str(brain / "c1")])
-        engines.agy_scan_persisted(str(home), baseline={})
+        os.symlink(str(outside), brain / "11111111-1111-4111-8111-111111111111")
+        self.assertEqual(sorted(engines.agy_suspects(str(home))), [str(brain / "11111111-1111-4111-8111-111111111111")])
+        _legacy_quarantine(home)
         self.assertEqual((outside / "hooks.json").read_text(), "host")
 
     def test_agy_quarantine_dir_is_named_in_utc(self) -> None:
@@ -1314,7 +1854,7 @@ class EnginesAdapterTest(unittest.TestCase):
 
         self.addCleanup(restore_tz)
         before = time.time()
-        _bad, where, _left = engines.agy_scan_persisted(str(home), baseline={})
+        _bad, where, _left = _legacy_quarantine(home)
         stamp = os.path.basename(where).split("-")[0]
         moment = calendar.timegm(time.strptime(stamp, "%Y%m%dT%H%M%S"))
         self.assertLessEqual(abs(moment - before), 5)
@@ -1356,7 +1896,7 @@ class EnginesAdapterTest(unittest.TestCase):
             return real_rename(src, dst, *args, **kwargs)
 
         with mock.patch.object(engines.os, "rename", side_effect=rename):
-            bad, where, _left = engines.agy_scan_persisted(str(home), baseline={})
+            bad, where, _left = _legacy_quarantine(home)
         self.assertEqual(sorted(bad), sorted(str(brain / n) for n in ("link", "pipe", "run.sh")))
         moved = Path(where) / "brain/c0"
         self.assertEqual((moved / "run.sh").read_text(), "#!/bin/sh\n")
@@ -1382,7 +1922,7 @@ class EnginesAdapterTest(unittest.TestCase):
         (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
         runs = Path(engines.agy_delegate_dir(str(home), "runs"))
         runs.mkdir(parents=True)
-        stage = engines.agy_state_stage(str(home), env={})
+        stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(self.tmp)})
         self.addCleanup(shutil.rmtree, stage, True)
         prefix = engines.sandbox_prefix(
             str(self.repo), None, False, home=str(home), git_dirs=[], state_dirs=(), extra_args=engines.agy_state_layout(str(home), stage)
@@ -1390,7 +1930,7 @@ class EnginesAdapterTest(unittest.TestCase):
         script = (
             'cd "$0" && (echo evil > builtin/plugins/swarm/hooks.json) 2>/dev/null; (echo x > bin/x) 2>/dev/null;'
             " echo sandbox >> conversation_summaries.db; printf new > t.tmp && mv t.tmp " + engines.AGY_TOKEN_NAME + " && echo MV_OK;"
-            " echo '{}' > conversations/c1.json; mkdir -p '" + str(runs) + "' && echo x > '" + str(runs / "forged.json") + "'"
+            " echo '{}' > conversations/11111111-1111-4111-8111-111111111111.json; mkdir -p '" + str(runs) + "' && echo x > '" + str(runs / "forged.json") + "'"
         )
         body = ["/bin/sh", "-c", '/bin/cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "x", engines.agy_stage_path(str(home)), str(state)]
         proc = subprocess.run(prefix + body + ["/bin/sh", "-c", script, str(state)], capture_output=True, text=True)
@@ -1399,9 +1939,67 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertFalse((state / "bin/x").exists())
         self.assertEqual((state / "conversation_summaries.db").read_text(), "host")
         self.assertEqual((state / engines.AGY_TOKEN_NAME).read_text(), '{"refresh_token": "r"}')
-        self.assertTrue((state / "conversations/c1.json").exists())
+        # Without a box the conversations dir is a tmpfs: nothing reaches the host.
+        self.assertFalse((state / "conversations/11111111-1111-4111-8111-111111111111.json").exists())
         # Delegate's run journals and quarantine sit under the masked $HOME: the sandbox cannot forge or clear them.
         self.assertEqual(os.listdir(runs), [])
+
+    @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
+    def test_agy_bwrap_probe_no_sandbox_write_reaches_the_host_state_dir(self) -> None:
+        if subprocess.run(["bwrap", "--ro-bind", "/", "/", "true"], capture_output=True).returncode != 0:
+            self.skipTest("bubblewrap cannot create a sandbox here")
+        home = self.tmp / "privatehome"
+        state = home / ".gemini/antigravity-cli"
+        for name in ("bin", "builtin/plugins/swarm", "plugin_data", "cache", "implicit", "log", "brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/scratch", "conversations"):
+            (state / name).mkdir(parents=True, exist_ok=True)
+        _write_conversation(state / "conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db", ["host"])
+        (state / "brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/plan.md").write_text("plan")
+        (state / "builtin/plugins/swarm/hooks.json").write_text("{}")
+        (state / "cache/default_project_id.txt").write_text("p")
+        (state / "conversation_summaries.db").write_text("host")
+        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        os.symlink("log/cli.log", state / "cli.log")
+        bin_dir = home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        agy = bin_dir / "agy"
+        agy.write_text("stub\n")
+        agy.chmod(0o755)
+        before = _tree(home / ".gemini")
+        run_dir = self.tmp / "privaterun"
+        run_dir.mkdir()
+        stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)})
+        self.addCleanup(shutil.rmtree, stage, True)
+        box = engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)}, session="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
+        self.addCleanup(shutil.rmtree, box.path, True)
+        cmd = engines.agy_command(str(agy), {"model": "m"}, "x", str(self.repo), home=str(home), stage=stage, box=box.path)
+        # Inside the sandbox: write, append, truncate, rename, remove, link and mkdir everywhere under the state dir.
+        script = (
+            'cd "$0" || exit 1; find . -xdev > /dev/null; '
+            'for d in $(find . -type d); do (echo x > "$d/new.txt") 2>/dev/null; mkdir "$d/newdir" 2>/dev/null;'
+            ' ln -s /etc/passwd "$d/new.link" 2>/dev/null; done; '
+            'for f in $(find . -type f); do (echo x >> "$f") 2>/dev/null; done; '
+            'for f in $(find . -type f -name "*.md"); do rm -f "$f" 2>/dev/null; done; '
+            'mv conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db conversations/moved.db 2>/dev/null; '
+            '(echo "{}" > brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/hooks.json) && echo BOX_WRITE_OK; echo DONE'
+        )
+        start = cmd.index(str(agy))
+        proc = subprocess.run(cmd[:start] + ["/bin/sh", "-c", script, str(state)], capture_output=True, text=True, cwd=str(self.repo))
+        self.assertIn("DONE", proc.stdout, proc.stderr)
+        self.assertIn("BOX_WRITE_OK", proc.stdout)
+        # Not one byte, mode, link or mtime changed on the host under ~/.gemini.
+        self.assertEqual(_tree(home / ".gemini"), before)
+        # The writes landed in the run's private box instead.
+        self.assertTrue((Path(box.path) / "brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/hooks.json").exists())
+        self.assertTrue((Path(box.path) / "conversations/moved.db").exists())
+
+    def test_agy_scope_refuses_writes_that_would_create_workspace_config(self) -> None:
+        cwd = self.repo
+        writes = [".agents/hooks.json", "_agent/plugins/p1/x.json", ".agents/roles/a.md", "src", "sub/.agents/mcp_config.json"]
+        bad = engines.agy_mask_conflicts(str(cwd), writes, writes=writes)
+        # Absent at launch, so no mask covers them: a run could create them and agy would load them.
+        self.assertEqual(bad, [".agents/hooks.json", "_agent/plugins/p1/x.json"])
+        # Read-only scope paths that do not exist yet are not config agy could load from this run.
+        self.assertEqual(engines.agy_mask_conflicts(str(cwd), [".agents/hooks.json"]), [])
 
     def test_parse_agy_events_envelope_soft_deny_and_errors(self) -> None:
         ok = json.dumps(
@@ -2313,9 +2911,11 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(proc0.returncode, 1, proc0.stderr)
         self.assertIn("not recognized", json.loads(proc0.stdout)["error"])
 
-    def _agy_main(self, argv: list[str], host: dict[str, str], run_engine=None) -> tuple[int, str, list[dict]]:
+    def _agy_main(
+        self, argv: list[str], host: dict[str, str], run_engine=None, agy_version: str | None = engines.AGY_DB_SCHEMA_VERSION
+    ) -> tuple[int, str, list[dict]]:
         captured: list[dict] = []
-        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+        envelope = json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}})
 
         def fake_run_engine(cmd, cwd, timeout=None, env=None):
             stages = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--ro-bind" and "delegate-agy-stage-" in cmd[i + 1]]
@@ -2323,6 +2923,7 @@ class DelegateFlowTest(unittest.TestCase):
             return 0, envelope, "", False
 
         base = {
+            "XDG_RUNTIME_DIR": _private(self.tmp / "xdg-run"),
             "AGY_BIN": "/opt/agy/bin/agy",
             "GH_TOKEN": "ghp_host",
             "GITHUB_TOKEN": "ghp_host2",
@@ -2340,6 +2941,7 @@ class DelegateFlowTest(unittest.TestCase):
             mock.patch.dict(os.environ, base),
             mock.patch.object(delegate, "run_engine", run_engine or fake_run_engine),
             mock.patch.object(delegate.shutil, "which", which),
+            mock.patch.object(delegate.engines, "agy_version", return_value=agy_version),
             mock.patch("sys.stdout", new_callable=io.StringIO),
             mock.patch("sys.stderr", err),
         ):
@@ -2409,54 +3011,261 @@ class DelegateFlowTest(unittest.TestCase):
             self.assertNotIn(key, env)
         self._assert_agy_git_env(env)
 
-    def test_agy_run_that_plants_files_in_persistent_state_fails(self) -> None:
-        home = self.tmp / "planthome"
-        state = home / ".gemini/antigravity-cli"
-        (state / "brain").mkdir(parents=True)
-        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+    def _box_of(self, cmd) -> Path:
+        """The run's private box: the source of the --bind over agy's conversations/ dir."""
+        src = next(cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--bind" and cmd[i + 2].endswith("antigravity-cli/conversations"))
+        self.assertIn("delegate-agy-box-", src)
+        return Path(src).parent
+
+    def test_agy_run_whose_own_conversation_holds_plants_fails_naming_them(self) -> None:
+        home, state = self._planting_home("planthome")
         prompt = self.tmp / "agy-plant.md"
         prompt.write_text("Review only.\n")
-        planted = state / "brain/plugin.json"
-
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+        envelope = json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}})
+        boxes, planted = [], []
 
         def planting_run_engine(cmd, cwd, timeout=None, env=None):
-            planted.write_text("print('pwned')")
+            boxes.append(self._box_of(cmd))
+            planted.extend(self._plant(boxes[-1]))
             return 0, envelope, "", False
 
+        before = _tree(state)
         code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=planting_run_engine)
         self.assertEqual(code, 4, err)
-        self.assertIn("persistent state", err)
-        self.assertIn(str(planted), err)
-        self.assertFalse(planted.exists())
+        self.assertEqual(err.count("failed validation"), 1, err)
+        for name in planted:
+            self.assertIn(name, err)
+        # Nothing of the run reached the host: not the plants, not its valid db.
+        self.assertEqual(_tree(state), before)
+        self.assertFalse(boxes[0].exists())
 
-    def _planting_home(self, name: str):
+    def test_agy_resume_of_a_host_copy_with_extra_rows_warns_and_of_an_invalid_one_exits_3(self) -> None:
+        home, state = self._planting_home("resumeextrahome")
+        prompt = self.tmp / "agy-resume-extra.md"
+        prompt.write_text("Remember the word.\n")
+        conv = "11111111-1111-4111-8111-111111111111"
+        db = state / f"conversations/{conv}.db"
+        calls = []
+
+        def run_engine(cmd, cwd, timeout=None, env=None):
+            calls.append(cmd)
+            box_db = self._box_of(cmd) / f"conversations/{conv}.db"
+            if not box_db.exists():
+                _write_conversation(box_db, ["turn"])
+            envelope = {"conversation_id": conv, "status": "SUCCESS", "response": "ok", "usage": {}}
+            return 0, json.dumps(envelope), "", False
+
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual(code, 0, err)
+        first = ledger.entries(str(self.repo))[-1]["id"]
+        # A plain table the user's own host agy (or anything outside the sandbox) added: allowed, and reported.
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE legacy (x blob)")
+        con.close()
+        code, err, _ = self._agy_main(argv + ["--continue", first], {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual((code, len(calls)), (0, 2), err)
+        self.assertIn(f"the host copy of agy conversation {conv} has schema rows agy 1.6.1 does not write", err)
+        self.assertIn("may keep them unchanged: table legacy", err)
+        self.assertIn("a CHECK, a DEFAULT expression or an expression index", err)
+        # A host copy that is not valid SQLite refuses the resume before any round.
+        db.write_bytes(b"not a database" * 100)
+        code, err, _ = self._agy_main(argv + ["--continue", first], {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual((code, len(calls)), (3, 2), err)
+        self.assertIn(f"the host copy of agy conversation {conv} is not a valid SQLite database", err)
+        self.assertEqual(db.read_bytes(), b"not a database" * 100)
+        self.assertEqual(list((self.tmp / "xdg-run").glob("delegate-agy-*")), [])
+
+    def test_agy_resume_pair_stages_and_copies_back_the_conversation(self) -> None:
+        home, state = self._planting_home("resumeflowhome")
+        prompt = self.tmp / "agy-resume.md"
+        prompt.write_text("Remember the word.\n")
+        _write_conversation(state / "conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db", ["host"])
+        seen = []
+
+        def run_engine(cmd, cwd, timeout=None, env=None):
+            box = self._box_of(cmd)
+            db = box / "conversations/11111111-1111-4111-8111-111111111111.db"
+            staged = sorted(os.listdir(box / "conversations"))
+            seen.append(("--conversation" in cmd, _read_conversation(db) if db.exists() else None, staged))
+            _write_conversation(db, ["turn %d" % len(seen)])
+            (box / "brain/11111111-1111-4111-8111-111111111111").mkdir(exist_ok=True)
+            (box / "brain/11111111-1111-4111-8111-111111111111/plan.md").write_text("plan %d" % len(seen))
+            envelope = {"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}}
+            return 0, json.dumps(envelope), "", False
+
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(_read_conversation(state / "conversations/11111111-1111-4111-8111-111111111111.db"), ["turn 1"])
+        first = ledger.entries(str(self.repo))[-1]["id"]
+        code, err, _ = self._agy_main(argv + ["--continue", first], {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual(code, 0, err)
+        # The second run saw only its own conversation, staged from the host, and resumed it.
+        self.assertEqual(seen, [(False, None, []), (True, ["turn 1"], ["11111111-1111-4111-8111-111111111111.db"])])
+        self.assertEqual(_read_conversation(state / "conversations/11111111-1111-4111-8111-111111111111.db"), ["turn 1", "turn 2"])
+        self.assertEqual((state / "brain/11111111-1111-4111-8111-111111111111/plan.md").read_text(), "plan 2")
+        self.assertEqual(_read_conversation(state / "conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db"), ["host"])
+
+    def test_agy_copy_back_keeps_a_conversation_a_host_session_opened_and_warns(self) -> None:
+        home, state = self._planting_home("keptflowhome")
+        prompt = self.tmp / "agy-kept.md"
+        prompt.write_text("Review only.\n")
+        db = state / "conversations/11111111-1111-4111-8111-111111111111.db"
+        sessions = []
+
+        def run_engine(cmd, cwd, timeout=None, env=None):
+            _write_conversation(self._box_of(cmd) / "conversations/11111111-1111-4111-8111-111111111111.db", ["run"])
+            # The user resumes the same conversation in an interactive host agy session meanwhile.
+            _write_conversation(db, ["host"])
+            sessions.append(_HostSession(db))
+            return 0, json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}}), "", False
+
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=run_engine)
+        for session in sessions:
+            session.close()
+        self.assertEqual(code, 0, err)
+        self.assertIn("kept the host copy of agy conversation 11111111-1111-4111-8111-111111111111", err)
+        self.assertNotIn("failed validation", err)
+        self.assertEqual(_read_conversation(db), ["host"])
+
+    def test_agy_sandboxed_run_without_xdg_runtime_dir_or_with_a_symlinked_state_dir_exits_3(self) -> None:
+        prompt = self.tmp / "agy-noxdg.md"
+        prompt.write_text("Review only.\n")
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        home, _state = self._planting_home("noxdgflow")
+        code, err, captured = self._agy_main(argv, {"HOME": str(home), "XDG_RUNTIME_DIR": ""})
+        self.assertEqual((code, captured), (3, []), err)
+        self.assertIn("needs $XDG_RUNTIME_DIR", err)
+        home = self.tmp / "symflow"
+        real = self.tmp / "symflow-real"
+        (real / "conversations").mkdir(parents=True)
+        (real / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        (home / ".gemini").mkdir(parents=True)
+        (home / ".gemini/antigravity-cli").symlink_to(real)
+        code, err, captured = self._agy_main(argv, {"HOME": str(home)})
+        self.assertEqual((code, captured), (3, []), err)
+        self.assertIn("not a plain directory", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_agy_sandboxed_run_refuses_another_agy_version_or_a_cwd_over_the_runtime_dir(self) -> None:
+        prompt = self.tmp / "agy-drift.md"
+        prompt.write_text("Review only.\n")
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        home, state = self._planting_home("driftflow")
+        for version in ("1.7.0", None):
+            code, err, captured = self._agy_main(argv, {"HOME": str(home)}, agy_version=version)
+            self.assertEqual((code, captured), (3, []), err)
+            self.assertIn("pinned from agy 1.6.1", err)
+            self.assertIn("agy_schema.py", err)
+        self.assertIn("agy (unknown version) is installed", err)
+        self.assertEqual(os.listdir(self.tmp / "xdg-run"), [])
+        code, err, captured = self._agy_main(argv, {"HOME": str(home), "XDG_RUNTIME_DIR": _private(self.repo / ".xdg")})
+        self.assertEqual((code, captured), (2, []), err)
+        self.assertIn("overlap $XDG_RUNTIME_DIR", err)
+        self.assertEqual(os.listdir(state / "conversations"), [])
+
+    def test_agy_failed_copy_back_names_what_was_replaced_and_exits_4(self) -> None:
+        prompt = self.tmp / "agy-enospc.md"
+        prompt.write_text("Review only.\n")
+        conv = "11111111-1111-4111-8111-111111111111"
+        envelope = json.dumps({"conversation_id": conv, "status": "SUCCESS", "response": "ok", "usage": {}})
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+
+        write_temp = engines._agy_write_temp
+
+        def no_space(src_fd, name, dst_fd):
+            if name.endswith(".db"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return write_temp(src_fd, name, dst_fd)
+
+        for with_brain in (True, False):
+            with self.subTest(with_brain=with_brain):
+                home, state = self._planting_home(f"enospc-{with_brain}")
+
+                def run_engine(cmd, cwd, timeout=None, env=None):
+                    box = self._box_of(cmd)
+                    _write_conversation(box / f"conversations/{conv}.db", ["new"])
+                    if with_brain:
+                        (box / f"brain/{conv}").mkdir(parents=True, exist_ok=True)
+                        (box / f"brain/{conv}/plan.md").write_text("plan")
+                    return 0, envelope, "", False
+
+                with mock.patch.object(engines, "_agy_write_temp", no_space):
+                    code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=run_engine)
+                self.assertEqual(code, 4, err)
+                self.assertIn(f"copying agy conversation {conv} back to ~/.gemini/antigravity-cli failed: "
+                              f"conversations/{conv}.db (No space left on device)", err)
+                if with_brain:
+                    self.assertIn(f"; already replaced on the host: brain/{conv}/plan.md", err)
+                    self.assertEqual((state / f"brain/{conv}/plan.md").read_text(), "plan")
+                else:
+                    self.assertIn("; nothing was replaced", err)
+                self.assertNotIn("failed validation", err)
+                self.assertEqual(os.listdir(state / "conversations"), [])
+
+    def test_agy_box_left_behind_warns_and_cleanup_still_runs(self) -> None:
+        prompt = self.tmp / "agy-leftbox.md"
+        prompt.write_text("Review only.\n")
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        home, _state = self._planting_home("leftbox")
+        masks, handlers = [], []
+        make_mask = engines.make_mask_file
+
+        def tracked_mask():
+            masks.append(make_mask())
+            return masks[-1]
+
+        before = signal.getsignal(signal.SIGTERM)
+        with (
+            mock.patch.object(engines, "agy_box_remove", return_value=False),
+            mock.patch.object(engines, "make_mask_file", tracked_mask),
+        ):
+            code, err, captured = self._agy_main(argv, {"HOME": str(home)})
+        handlers.append(signal.getsignal(signal.SIGTERM))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("could not remove the agy box", err)
+        self.assertNotIn("Traceback", err)
+        self.assertTrue(masks)
+        self.assertFalse(any(os.path.exists(m) for m in masks))
+        self.assertEqual(handlers, [before])
+        for leftover in (self.tmp / "xdg-run").glob("delegate-agy-box-*"):
+            self.assertTrue(engines.agy_box_remove(str(leftover)))
+
+    def _planting_home(self, name: str) -> tuple[Path, Path]:
         home = self.tmp / name
         state = home / ".gemini/antigravity-cli"
-        (state / "brain/c0/.system_generated/logs").mkdir(parents=True)
+        (state / "conversations").mkdir(parents=True)
+        (state / "brain").mkdir()
         (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
-        link = state / "brain/c0/.system_generated/logs/transcript.jsonl"
-        hooks = state / "brain/hooks.json"
-        return home, link, hooks
+        return home, state
 
-    def _plant(self, link, hooks):
-        os.symlink(str(link.parents[5] / ".bashrc"), link)
-        hooks.write_text("{}")
+    def _plant(self, box: Path, conv: str = "11111111-1111-4111-8111-111111111111") -> list[str]:
+        """What a compromised round leaves in its own conversation: a valid db, a link to the host .bashrc, a hooks.json."""
+        _write_conversation(box / f"conversations/{conv}.db", ["x"])
+        logs = box / f"brain/{conv}/.system_generated/logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        if not os.path.lexists(logs / "transcript.jsonl"):
+            os.symlink(str(self.tmp / ".bashrc"), logs / "transcript.jsonl")
+        (box / f"brain/{conv}/hooks.json").write_text("{}")
+        return [f"brain/{conv}/.system_generated/logs/transcript.jsonl", f"brain/{conv}/hooks.json"]
 
-    def test_agy_no_ledger_and_non_repo_runs_are_scanned(self) -> None:
+    def test_agy_no_ledger_and_non_repo_runs_validate_the_conversation(self) -> None:
         prompt = self.tmp / "agy-noledger.md"
         prompt.write_text("Review only.\n")
         outside = Path(tempfile.mkdtemp(prefix="delegate-norepo-"))
         self.addCleanup(shutil.rmtree, outside, True)
-        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+        envelope = json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}})
         cases = [("noledger", str(self.repo), ["--no-ledger"]), ("norepo", str(outside), [])]
         for name, cwd, extra in cases:
             with self.subTest(name):
-                home, link, hooks = self._planting_home(name)
+                home, state = self._planting_home(name)
 
-                def planting_run_engine(cmd, cwd, timeout=None, env=None, link=link, hooks=hooks):
-                    self._plant(link, hooks)
+                def planting_run_engine(cmd, cwd, timeout=None, env=None):
+                    self._plant(self._box_of(cmd))
                     return 0, envelope, "", False
 
                 real_run = subprocess.run
@@ -2464,29 +3273,32 @@ class DelegateFlowTest(unittest.TestCase):
                 def fake_run(cmd, *args, run=planting_run_engine, **kwargs):
                     # why: the no-ledger path calls subprocess.run for agy; git lookups stay real
                     if cmd and os.path.basename(str(cmd[0])) == "bwrap":
-                        return self._fake_proc(run)
+                        return self._fake_proc(run, cmd)
                     return real_run(cmd, *args, **kwargs)
 
                 with mock.patch.object(delegate.subprocess, "run", side_effect=fake_run):
                     argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", cwd, *extra]
                     code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=planting_run_engine)
                 self.assertEqual(code, 4, err)
-                self.assertIn("persistent state", err)
-                self.assertFalse(os.path.lexists(link))
-                self.assertFalse(hooks.exists())
+                self.assertIn("failed validation", err)
+                self.assertIn("brain/11111111-1111-4111-8111-111111111111/hooks.json", err)
+                self.assertEqual(os.listdir(state / "brain"), [])
+                self.assertEqual(os.listdir(state / "conversations"), [])
 
-    def _fake_proc(self, run):
-        code, out, err, _ = run(None, None)
+    def _fake_proc(self, run, cmd=None):
+        code, out, err, _ = run(cmd, None)
         return subprocess.CompletedProcess([], code, out, err)
 
     def test_agy_host_entries_from_before_the_run_do_not_block_it(self) -> None:
-        home, link, hooks = self._planting_home("prehome")
+        home, state = self._planting_home("prehome")
         # Host agy itself made these (scratch scripts are executable): no run of delegate made them.
-        run_sh = home / ".gemini/antigravity-cli/brain/c0/scratch/run.sh"
+        run_sh = state / "brain/c0/scratch/run.sh"
         run_sh.parent.mkdir(parents=True)
         run_sh.write_text("#!/bin/sh\n")
         os.chmod(run_sh, 0o755)
-        self._plant(link, hooks)
+        os.symlink(str(home / ".bashrc"), state / "brain/c0/link")
+        (state / "brain/hooks.json").write_text("{}")
+        before = _tree(state)
         prompt = self.tmp / "agy-pre.md"
         prompt.write_text("Review only.\n")
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
@@ -2494,21 +3306,20 @@ class DelegateFlowTest(unittest.TestCase):
             code, err, captured = self._agy_main(argv, {"HOME": str(home)})
             self.assertEqual(code, 0, err)
             self.assertEqual(len(captured), 1)
-        self.assertTrue(os.access(run_sh, os.X_OK))
-        self.assertTrue(os.path.lexists(link))
-        self.assertTrue(hooks.exists())
-        self.assertEqual(os.listdir(engines.agy_delegate_dir(str(home), "runs")), [])
+        self.assertEqual(_tree(state), before)
+        # No run journal or quarantine any more: nothing a run does can reach these dirs.
+        self.assertFalse(os.path.exists(engines.agy_delegate_dir(str(home))))
 
-    def test_agy_run_recovers_what_a_killed_run_left(self) -> None:
-        home, link, hooks = self._planting_home("killedhome")
-        run_sh = home / ".gemini/antigravity-cli/brain/c0/scratch/run.sh"
+    def test_agy_run_recovers_what_a_killed_run_of_an_older_delegate_left(self) -> None:
+        home, state = self._planting_home("killedhome")
+        run_sh = state / "brain/c0/scratch/run.sh"
         run_sh.parent.mkdir(parents=True)
         run_sh.write_text("#!/bin/sh\n")
         os.chmod(run_sh, 0o755)
-        # A run killed with SIGKILL: its journal stays, unlocked, and its plants were never scanned.
-        killed = engines.agy_journal_open(engines.agy_suspects(str(home)), str(home))
-        os.close(killed[1])
-        self._plant(link, hooks)
+        # A run of delegate before #77 killed with SIGKILL: its journal stays, its plants were never scanned.
+        killed = _legacy_journal(home, engines.agy_suspects(str(home)))
+        hooks = state / "brain/hooks.json"
+        hooks.write_text("{}")
         prompt = self.tmp / "agy-killed.md"
         prompt.write_text("Review only.\n")
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
@@ -2517,88 +3328,106 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertIn("was killed before its scan", err)
         self.assertIn(str(hooks), err)
-        self.assertFalse(os.path.lexists(link))
         self.assertFalse(hooks.exists())
         self.assertTrue(os.access(run_sh, os.X_OK))
         quarantine = Path(engines.agy_delegate_dir(str(home), "quarantine"))
         [where] = list(quarantine.iterdir())
+        self.assertIn(f"moved to {where}", err)
         self.assertTrue((where / "brain/hooks.json").exists())
-        self.assertFalse(os.path.exists(killed[0]))
+        self.assertFalse(os.path.exists(killed))
 
-    def test_agy_concurrent_host_session_files_are_quarantined_not_deleted(self) -> None:
-        home, _link, _hooks = self._planting_home("concurrenthome")
+    def test_agy_concurrent_host_session_files_are_never_touched(self) -> None:
+        home, state = self._planting_home("concurrenthome")
         prompt = self.tmp / "agy-concurrent.md"
         prompt.write_text("Review only.\n")
-        host_run = home / ".gemini/antigravity-cli/brain/host/scratch/run.sh"
-        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+        host_db = state / "conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db"
+        _write_conversation(host_db, ["host turn"])
+        host_run = state / "brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/scratch/run.sh"
+        sessions = []
 
         def host_session_run_engine(cmd, cwd, timeout=None, env=None):
-            # An interactive host agy session writes an executable scratch script while the delegated run works.
+            # An interactive host agy session works while the delegated run does: it keeps its db open and
+            # writes an executable scratch script and a config-like file in its own brain dir.
+            sessions.append(_HostSession(host_db))
             host_run.parent.mkdir(parents=True)
             host_run.write_text("#!/bin/sh\n")
             os.chmod(host_run, 0o755)
-            return 0, envelope, "", False
+            (state / "brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/hooks.json").write_text("{}")
+            box = self._box_of(cmd)
+            _write_conversation(box / "conversations/11111111-1111-4111-8111-111111111111.db", ["run turn"])
+            envelope = {"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}}
+            return 0, json.dumps(envelope), "", False
 
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=host_session_run_engine)
-        # Delegate cannot tell it from a plant, so the run fails, but the file is moved where the user can restore it.
-        self.assertEqual(code, 4, err)
-        self.assertIn("moved to", err)
-        self.assertFalse(host_run.exists())
-        quarantine = Path(engines.agy_delegate_dir(str(home), "quarantine"))
-        [where] = list(quarantine.iterdir())
-        kept = where / "brain/host/scratch/run.sh"
-        self.assertEqual(kept.read_text(), "#!/bin/sh\n")
-        self.assertTrue(os.access(kept, os.X_OK))
+        before = {}
+
+        def snapshot_then_copy(box):
+            before.update(_tree(state))
+            return real_copy_back(box)
+
+        real_copy_back = engines.agy_copy_back
+        with mock.patch.object(delegate.engines, "agy_copy_back", side_effect=snapshot_then_copy):
+            code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=host_session_run_engine)
+        self.addCleanup(lambda: [s.close() for s in sessions])
+        self.assertEqual(code, 0, err)
+        after = _tree(state)
+        # The run's own conversation is the only change; the host session's files are exactly as it left them.
+        self.assertEqual(sorted(set(after) - set(before)), ["conversations/11111111-1111-4111-8111-111111111111.db"])
+        for rel, value in before.items():
+            self.assertEqual(after[rel], value, rel)
+        self.assertTrue(os.access(host_run, os.X_OK))
+        self.assertEqual(_read_conversation(state / "conversations/11111111-1111-4111-8111-111111111111.db"), ["run turn"])
+        self.assertFalse(os.path.exists(engines.agy_delegate_dir(str(home), "quarantine")))
 
     def _stage_of(self, cmd) -> str:
         return next(cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--ro-bind" and "delegate-agy-stage-" in cmd[i + 1])
 
     def test_agy_double_sigterm_still_removes_the_stage_and_restores_the_handler(self) -> None:
-        home, link, hooks = self._planting_home("doubletermhome")
+        home, state = self._planting_home("doubletermhome")
         prompt = self.tmp / "agy-doubleterm.md"
         prompt.write_text("Review only.\n")
-        stages = []
+        stages, boxes = [], []
+        envelope = json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}})
 
         def killed_run_engine(cmd, cwd, timeout=None, env=None):
             stages.append(self._stage_of(cmd))
-            self._plant(link, hooks)
+            boxes.append(self._box_of(cmd))
+            self._plant(boxes[-1])
             os.kill(os.getpid(), signal.SIGTERM)
             time.sleep(1)
-            return 0, "", "", False
+            return 0, envelope, "", False
 
-        real_scan = delegate.engines.agy_scan_persisted
-        scans = []
+        real_copy_back = delegate.engines.agy_copy_back
+        calls = []
 
-        def scan(*args, **kwargs):
-            # A second SIGTERM lands during the final scan in execute()'s finally.
-            scans.append(1)
+        def copy_back(*args, **kwargs):
+            # A second SIGTERM lands during the copy-back in execute()'s finally.
+            calls.append(1)
             os.kill(os.getpid(), signal.SIGTERM)
-            return real_scan(*args, **kwargs)
+            return real_copy_back(*args, **kwargs)
 
         previous = signal.getsignal(signal.SIGTERM)
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        with mock.patch.object(delegate.engines, "agy_scan_persisted", side_effect=scan):
+        with mock.patch.object(delegate.engines, "agy_copy_back", side_effect=copy_back):
             with self.assertRaises(SystemExit) as raised:
                 self._agy_main(argv, {"HOME": str(home)}, run_engine=killed_run_engine)
         self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
-        self.assertEqual(scans, [1])
-        self.assertTrue(stages)
+        self.assertEqual(calls, [1])
         self.assertFalse(os.path.exists(stages[0]))
-        self.assertFalse(os.path.lexists(link))
-        self.assertFalse(hooks.exists())
+        self.assertFalse(boxes[0].exists())
+        self.assertEqual(os.listdir(state / "brain"), [])
         self.assertIs(signal.getsignal(signal.SIGTERM), previous)
-        self.assertEqual(os.listdir(engines.agy_delegate_dir(str(home), "runs")), [])
 
     def test_agy_sigterm_during_cleanup_is_held_until_the_previous_handler_is_back(self) -> None:
-        home, link, hooks = self._planting_home("cleanuptermhome")
+        home, state = self._planting_home("cleanuptermhome")
         prompt = self.tmp / "agy-cleanupterm.md"
         prompt.write_text("Review only.\n")
-        stages = []
-        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+        stages, boxes = [], []
+        envelope = json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}})
 
         def run_engine(cmd, cwd, timeout=None, env=None):
             stages.append(self._stage_of(cmd))
+            boxes.append(self._box_of(cmd))
             return 0, envelope, "", False
 
         real_kill = delegate.kill_engines
@@ -2607,7 +3436,7 @@ class DelegateFlowTest(unittest.TestCase):
         def kill_then_term(*args, **kwargs):
             calls.append(1)
             os.kill(os.getpid(), signal.SIGTERM)
-            self._plant(link, hooks)  # why: planted late, so only the final scan can see it
+            self._plant(boxes[0])  # why: planted late, so only the final copy-back can see it
             return real_kill(*args, **kwargs)
 
         seen = []
@@ -2626,42 +3455,23 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(seen, [signal.SIGTERM])
         self.assertEqual(calls, [1])
         self.assertFalse(os.path.exists(stages[0]))
-        self.assertFalse(hooks.exists())
+        self.assertFalse(boxes[0].exists())
+        self.assertEqual(os.listdir(state / "brain"), [])
         self.assertIs(signal.getsignal(signal.SIGTERM), outer)
 
-    def test_agy_interrupted_final_scan_keeps_the_journal_for_the_next_run(self) -> None:
-        home, link, hooks = self._planting_home("intscanhome")
-        prompt = self.tmp / "agy-intscan.md"
-        prompt.write_text("Review only.\n")
-
-        def interrupted_run_engine(cmd, cwd, timeout=None, env=None):
-            self._plant(link, hooks)
-            raise KeyboardInterrupt
-
-        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        with mock.patch.object(delegate.engines, "agy_scan_persisted", side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                self._agy_main(argv, {"HOME": str(home)}, run_engine=interrupted_run_engine)
-        runs = engines.agy_delegate_dir(str(home), "runs")
-        self.assertEqual(len(os.listdir(runs)), 1)
-        self.assertTrue(hooks.exists())
-        code, err, captured = self._agy_main(argv, {"HOME": str(home)})
-        self.assertEqual(code, 0, err)
-        self.assertIn("was killed before its scan", err)
-        self.assertFalse(os.path.lexists(link))
-        self.assertFalse(hooks.exists())
-        self.assertEqual(os.listdir(runs), [])
-
-    def test_agy_sigint_during_cleanup_is_held_until_the_scan_finished(self) -> None:
-        home, link, hooks = self._planting_home("sigintcleanuphome")
+    def test_agy_sigint_during_cleanup_is_held_until_the_copy_back_finished(self) -> None:
+        home, state = self._planting_home("sigintcleanuphome")
         prompt = self.tmp / "agy-sigint.md"
         prompt.write_text("Review only.\n")
+        boxes = []
+        envelope = json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}})
 
         def interrupted_run_engine(cmd, cwd, timeout=None, env=None):
-            self._plant(link, hooks)
+            boxes.append(self._box_of(cmd))
+            _write_conversation(boxes[-1] / "conversations/11111111-1111-4111-8111-111111111111.db", ["kept"])
             os.kill(os.getpid(), signal.SIGINT)  # first Ctrl-C during the round
             time.sleep(1)
-            return 0, "", "", False
+            return 0, envelope, "", False
 
         real_kill = delegate.kill_engines
 
@@ -2674,9 +3484,9 @@ class DelegateFlowTest(unittest.TestCase):
         with mock.patch.object(delegate, "kill_engines", side_effect=kill_then_int):
             with self.assertRaises(KeyboardInterrupt):
                 self._agy_main(argv, {"HOME": str(home)}, run_engine=interrupted_run_engine)
-        self.assertFalse(os.path.lexists(link))
-        self.assertFalse(hooks.exists())
-        self.assertEqual(os.listdir(engines.agy_delegate_dir(str(home), "runs")), [])
+        # The round's id was never parsed (interrupted), so its conversation is discarded with the box.
+        self.assertFalse(boxes[0].exists())
+        self.assertEqual(os.listdir(state / "conversations"), [])
         self.assertIs(signal.getsignal(signal.SIGINT), previous)
 
     def test_stop_engine_does_not_wait_inside_the_sigterm_handler(self) -> None:
@@ -2714,7 +3524,8 @@ class DelegateFlowTest(unittest.TestCase):
                     pass
 
     def test_agy_find_persisted_skips_vanished_entries(self) -> None:
-        home, link, hooks = self._planting_home("racehome")
+        home, state = self._planting_home("racehome")
+        hooks = state / "brain/hooks.json"
         hooks.write_text("{}")
         real = os.lstat
 
@@ -2726,109 +3537,83 @@ class DelegateFlowTest(unittest.TestCase):
         with mock.patch.object(engines.os, "lstat", side_effect=racing):
             self.assertEqual(engines.agy_find_persisted(str(home)), [])
 
-    def test_agy_engine_is_killed_before_the_final_scan(self) -> None:
-        home, link, hooks = self._planting_home("killhome")
+    def test_agy_engine_is_killed_before_the_copy_back(self) -> None:
+        home, state = self._planting_home("killhome")
         prompt = self.tmp / "agy-kill.md"
         prompt.write_text("Review only.\n")
-        late = home / ".gemini/antigravity-cli/brain/late.so"
         procs = []
 
         def interrupted_run_engine(cmd, cwd, timeout=None, env=None):
-            # A detached engine that would plant a file after the scan if it were left running.
+            # A detached engine that would change the box during the copy-back if it were left running.
+            late = self._box_of(cmd) / "brain/late.so"
             proc = subprocess.Popen(["/bin/sh", "-c", f"sleep 0.5; echo x > '{late}'"], start_new_session=True)
             procs.append(proc)
             delegate.ENGINE[:] = [proc]
             raise SystemExit(143)
 
         self.addCleanup(delegate.ENGINE.clear)
-        real_scan = delegate.engines.agy_scan_persisted
-        alive_at_scan = []
+        real_copy_back = delegate.engines.agy_copy_back
+        alive_at_copy_back = []
 
-        def scan(*args, **kwargs):
-            alive_at_scan.extend(proc.poll() is None for proc in procs)
-            return real_scan(*args, **kwargs)
+        def copy_back(*args, **kwargs):
+            alive_at_copy_back.extend(proc.poll() is None for proc in procs)
+            return real_copy_back(*args, **kwargs)
 
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        with mock.patch.object(delegate.engines, "agy_scan_persisted", side_effect=scan):
+        with mock.patch.object(delegate.engines, "agy_copy_back", side_effect=copy_back):
             with self.assertRaises(SystemExit):
                 self._agy_main(argv, {"HOME": str(home)}, run_engine=interrupted_run_engine)
-        self.assertTrue(alive_at_scan)
-        self.assertNotIn(True, alive_at_scan)
-        self.assertIsNotNone(procs[0].poll())
+        self.assertTrue(alive_at_copy_back)
+        self.assertNotIn(True, alive_at_copy_back)
         self.assertEqual(procs[0].returncode, -signal.SIGKILL)
-        time.sleep(0.8)
-        self.assertFalse(late.exists())
 
-    def test_agy_sigterm_runs_the_scan(self) -> None:
-        home, link, hooks = self._planting_home("termhome")
+    def test_agy_sigterm_still_copies_back_the_conversation(self) -> None:
+        home, state = self._planting_home("termhome")
         prompt = self.tmp / "agy-term.md"
         prompt.write_text("Review only.\n")
+        boxes = []
 
         def killed_run_engine(cmd, cwd, timeout=None, env=None):
-            self._plant(link, hooks)
+            boxes.append(self._box_of(cmd))
             os.kill(os.getpid(), signal.SIGTERM)
             time.sleep(1)
             return 0, "", "", False
 
         previous = signal.getsignal(signal.SIGTERM)
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        with self.assertRaises(SystemExit) as raised:
-            self._agy_main(argv, {"HOME": str(home)}, run_engine=killed_run_engine)
-        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
-        self.assertFalse(os.path.lexists(link))
-        self.assertFalse(hooks.exists())
-        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        envelope = json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}})
 
-    def test_agy_unremovable_plant_fails_the_run_and_keeps_the_journal(self) -> None:
-        subprocess.run(["git", "checkout", "-q", "-b", "feat/1-stuck"], cwd=self.repo, check=True)
-        home = self.tmp / "stuckrunhome"
-        state = home / ".gemini/antigravity-cli"
-        (state / "brain").mkdir(parents=True)
-        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
-        prompt = self.tmp / "agy-stuck.md"
-        prompt.write_text("Bump VALUE in src/app.py.\n")
-        planted = state / "brain/hooks.json"
-        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
-
-        def planting_run_engine(cmd, cwd, timeout=None, env=None):
-            (self.repo / "src/app.py").write_text("VALUE = 2\n")
-            planted.write_text("{}")
+        def first_round(cmd, cwd, timeout=None, env=None):
+            _write_conversation(self._box_of(cmd) / "conversations/11111111-1111-4111-8111-111111111111.db", ["one"])
             return 0, envelope, "", False
 
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout
-        argv = ["easy", "--engine", "agy", "--write", "src", "--check", "true", "--commit", "feat(app): bump value"]
-        argv += ["--prompt-file", str(prompt), "--cwd", str(self.repo), "--json", "--co-author", "Gemini <noreply@google.com>"]
-        # The quarantine can remove nothing (say, a dir the sandbox made read-only): only "left" is non-empty.
-        with mock.patch.object(engines, "agy_quarantine", return_value=([], None)):
-            code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=planting_run_engine)
-        self.assertEqual(code, 4, err)
-        self.assertTrue(planted.exists())
-        self.assertIn("not removed", err)
-        self.assertIn(str(planted), err)
-        self.assertNotIn("moved to", err)
-        after = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout
-        self.assertEqual(after, head)
-        entry = ledger.entries(str(self.repo))[-1]
-        self.assertEqual(ledger.status(entry), "persisted")
-        self.assertEqual(entry["not_removed"], [str(planted)])
-        self.assertFalse(entry.get("persisted"))
-        runs = engines.agy_delegate_dir(str(home), "runs")
-        self.assertEqual(len([n for n in os.listdir(runs) if engines.AGY_JOURNAL.fullmatch(n)]), 1)
+        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=first_round)
+        self.assertEqual(code, 0, err)
+        # A resumed conversation: execute() owns its id before the round, so a signal still keeps the round's work.
+        first = ledger.entries(str(self.repo))[-1]["id"]
 
-    def test_agy_persisted_hit_blocks_commit_and_fails_ledger(self) -> None:
+        def round_writes(cmd, cwd, timeout=None, env=None):
+            _write_conversation(self._box_of(cmd) / "conversations/11111111-1111-4111-8111-111111111111.db", ["two"])
+            return killed_run_engine(cmd, cwd, timeout, env)
+
+        with self.assertRaises(SystemExit) as raised:
+            self._agy_main(argv + ["--continue", first], {"HOME": str(home)}, run_engine=round_writes)
+        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(_read_conversation(state / "conversations/11111111-1111-4111-8111-111111111111.db"), ["one", "two"])
+        self.assertFalse(boxes[0].exists())
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_agy_refused_conversation_blocks_commit_and_fails_ledger(self) -> None:
         subprocess.run(["git", "checkout", "-q", "-b", "feat/1-bump"], cwd=self.repo, check=True)
-        home = self.tmp / "commithome"
-        state = home / ".gemini/antigravity-cli"
-        (state / "brain").mkdir(parents=True)
-        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        home, state = self._planting_home("commithome")
         prompt = self.tmp / "agy-bump.md"
         prompt.write_text("Bump VALUE in src/app.py.\n")
-        planted = state / "brain/hooks.json"
-        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+        envelope = json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}})
+        planted = []
 
         def planting_run_engine(cmd, cwd, timeout=None, env=None):
             (self.repo / "src/app.py").write_text("VALUE = 2\n")
-            planted.write_text("{}")
+            planted.extend(self._plant(self._box_of(cmd)))
             return 0, envelope, "", False
 
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout
@@ -2836,31 +3621,34 @@ class DelegateFlowTest(unittest.TestCase):
         argv += ["--prompt-file", str(prompt), "--cwd", str(self.repo), "--json", "--co-author", "Gemini <noreply@google.com>"]
         code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=planting_run_engine)
         self.assertEqual(code, 4, err)
-        self.assertFalse(planted.exists())
+        self.assertEqual(err.count("failed validation"), 1, err)
         after = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout
         self.assertEqual(after, head)
         entry = ledger.entries(str(self.repo))[-1]
         self.assertEqual(ledger.status(entry), "persisted")
         self.assertNotIn(ledger.status(entry), ledger.OK)
-        self.assertEqual(entry["persisted"], [str(planted)])
+        self.assertEqual(len(entry["persisted"]), 2)
+        for name in planted:
+            self.assertTrue(any(p.startswith(name) for p in entry["persisted"]), entry["persisted"])
+        self.assertEqual(os.listdir(state / "brain"), [])
 
-    def test_agy_persisted_scan_runs_when_execute_raises(self) -> None:
-        home = self.tmp / "raisehome"
-        state = home / ".gemini/antigravity-cli"
-        (state / "brain").mkdir(parents=True)
-        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+    def test_agy_box_is_removed_and_nothing_copied_when_execute_raises(self) -> None:
+        home, state = self._planting_home("raisehome")
         prompt = self.tmp / "agy-raise.md"
         prompt.write_text("Review only.\n")
-        planted = state / "brain/x.so"
+        boxes = []
 
         def raising_run_engine(cmd, cwd, timeout=None, env=None):
-            planted.write_text("elf")
+            boxes.append(self._box_of(cmd))
+            self._plant(boxes[-1])
             raise KeyboardInterrupt
 
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
         with self.assertRaises(KeyboardInterrupt):
             self._agy_main(argv, {"HOME": str(home)}, run_engine=raising_run_engine)
-        self.assertFalse(planted.exists())
+        self.assertFalse(boxes[0].exists())
+        self.assertEqual(os.listdir(state / "brain"), [])
+        self.assertEqual(os.listdir(state / "conversations"), [])
 
     def test_agy_no_sandbox_env_uses_keyring_and_sets_git_env(self) -> None:
         home = self.tmp / "nosbhome"
