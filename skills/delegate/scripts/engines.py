@@ -7,6 +7,7 @@ and parse JSON event output into a normalized summary dict.
 from __future__ import annotations
 
 import atexit
+import fcntl
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scope as scoping  # noqa: E402
@@ -877,26 +879,40 @@ def agy_token_secrets(stage: str | None, home: str | None = None, env: dict | No
     return tuple(sorted(found))
 
 
-def agy_scan_persisted(home: str | None = None, since: float = 0.0) -> list[str]:
-    """Remove what a run left in the writable state dirs that agy itself never writes; return those paths.
+# Delegate's own agy bookkeeping, outside every directory the sandbox can write and every one agy loads.
+AGY_DELEGATE_STATE = ".local/state/delegate-agy"
 
-    Checks entries created or changed since `since`: symlinks, device files, FIFOs and sockets, files with any
-    exec bit, and files named like config or code host agy loads (AGY_RW_DENY_NAMES, *.so). Regular data files
-    of any other name (scratch files, messages, screenshots) are agy's own and stay. Idempotent.
+
+def agy_delegate_dir(home: str | None = None, name: str = "") -> str:
+    return os.path.join(os.path.abspath(home or os.path.expanduser("~")), AGY_DELEGATE_STATE, name)
+
+
+def _agy_suspect(entry: str, st: os.stat_result) -> bool:
+    mode = st.st_mode
+    if stat.S_ISDIR(mode):
+        return False
+    return bool(
+        stat.S_ISLNK(mode)
+        or not stat.S_ISREG(mode)
+        or mode & 0o111
+        or entry in AGY_RW_DENY_NAMES
+        or entry.endswith(AGY_RW_DENY_SUFFIXES)
+    )
+
+
+def _agy_key(st: os.stat_result) -> list[int]:
+    # why: ctime cannot be set from user space, so a rewrite in place never keeps the key of the original
+    return [st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def agy_suspects(home: str | None = None) -> dict[str, list[int]]:
+    """Every entry in the writable state dirs that host agy could load or follow, mapped to its identity key.
+
+    Suspect: symlinks, device files, FIFOs and sockets, files with any exec bit, and files named like config or
+    code host agy loads (AGY_RW_DENY_NAMES, *.so). Regular data files of any other name are agy's own.
     """
-    bad = agy_find_persisted(home, since)
-    for path in bad:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-    return bad
-
-
-def agy_find_persisted(home: str | None = None, since: float = 0.0) -> list[str]:
-    """The entries agy_scan_persisted() would remove, without removing them; since=0 checks everything."""
     state = agy_state_dir(home)
-    bad: list[str] = []
+    found: dict[str, list[int]] = {}
     for name in AGY_RW_DIRS:
         root = os.path.join(state, name)
         if os.path.islink(root) or not os.path.isdir(root):
@@ -908,21 +924,111 @@ def agy_find_persisted(home: str | None = None, since: float = 0.0) -> list[str]
                     st = os.lstat(path)
                 except OSError:
                     continue  # why: host agy renames and removes files here while the run is scanned
-                if max(st.st_ctime, st.st_mtime) < since:
-                    continue
-                mode = st.st_mode
-                if stat.S_ISDIR(mode):
-                    continue
-                if (
-                    stat.S_ISLNK(mode)
-                    or not stat.S_ISREG(mode)
-                    or mode & 0o111
-                    or entry in AGY_RW_DENY_NAMES
-                    or entry.endswith(AGY_RW_DENY_SUFFIXES)
-                ):
-                    bad.append(path)
+                if _agy_suspect(entry, st):
+                    found[path] = _agy_key(st)
             dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
-    return bad
+    return found
+
+
+def agy_find_persisted(home: str | None = None, baseline: dict | None = None) -> list[str]:
+    """Suspect entries that are not in `baseline` unchanged at the same path; with no baseline, every suspect."""
+    baseline = baseline or {}
+    return sorted(path for path, key in agy_suspects(home).items() if baseline.get(path) != key)
+
+
+def agy_quarantine(paths: list[str], home: str | None = None) -> str:
+    """Move `paths` out of agy's state into a fresh 0700 quarantine dir, which nothing loads; return that dir.
+
+    An entry that cannot be moved is deleted, so it never stays where host agy loads it.
+    """
+    state = agy_state_dir(home)
+    stamp = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}-{time.monotonic_ns() % 1000000}"
+    target = agy_delegate_dir(home, os.path.join("quarantine", stamp))
+    for path in paths:
+        dest = os.path.join(target, os.path.relpath(path, state))
+        try:
+            os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+            os.rename(path, dest)
+        except OSError:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    return target
+
+
+def agy_scan_persisted(home: str | None = None, baseline: dict | None = None) -> tuple[list[str], str | None]:
+    """Quarantine the suspect entries a run left in the writable state dirs; return (paths, quarantine dir).
+
+    `baseline` is agy_suspects() taken before the run: entries in it, unchanged at the same path, were there
+    before the run (host agy's own) and stay. Idempotent.
+    """
+    bad = agy_find_persisted(home, baseline)
+    return bad, (agy_quarantine(bad, home) if bad else None)
+
+
+def agy_journal_open(baseline: dict, home: str | None = None) -> tuple[str, int]:
+    """Record a sandboxed run and its baseline, locked while the run lives; a later run recovers it if killed."""
+    runs = agy_delegate_dir(home, "runs")
+    os.makedirs(runs, mode=0o700, exist_ok=True)
+    path = os.path.join(runs, f"run-{os.getpid()}-{time.time_ns()}.json")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, json.dumps({"baseline": baseline}).encode())
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        _remove_quietly(path)
+        raise
+    return path, fd
+
+
+def agy_journal_close(journal: tuple[str, int] | None) -> None:
+    if journal is None:
+        return
+    path, fd = journal
+    _remove_quietly(path)
+    os.close(fd)
+
+
+def agy_recover(home: str | None = None) -> tuple[list[str], str | None]:
+    """Quarantine what killed sandboxed runs (unlocked journals) may have left; return (paths, quarantine dir).
+
+    A suspect entry absent from the killed run's baseline, or changed since, may be its plant; entries host agy
+    made after that run started are moved too, never deleted. A live run's journal is locked and skipped.
+    """
+    runs = agy_delegate_dir(home, "runs")
+    stale: list[tuple[str, int, dict]] = []
+    for name in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
+        path = os.path.join(runs, name)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        try:
+            with open(path, "rb") as fh:
+                baseline = json.loads(fh.read() or b"{}").get("baseline") or {}
+        except (OSError, ValueError, AttributeError):
+            baseline = {}  # why: a run killed before its baseline was written: every suspect is quarantined
+        stale.append((path, fd, baseline if isinstance(baseline, dict) else {}))
+    try:
+        if not stale:
+            return [], None
+        bad: set[str] = set()
+        for _path, _fd, baseline in stale:
+            bad.update(agy_find_persisted(home, baseline))
+        paths = sorted(bad)
+        return paths, (agy_quarantine(paths, home) if paths else None)
+    finally:
+        for path, fd, _baseline in stale:
+            _remove_quietly(path)
+            os.close(fd)
 
 
 def agy_rules(check: str | None, write: bool = True) -> str:
