@@ -201,7 +201,19 @@ class EnginesAdapterTest(unittest.TestCase):
             binds = [dock_cmd[i + 1 : i + 3] for i, tok in enumerate(dock_cmd) if tok == "--ro-bind"]
             masked_socks = [dest for src, dest in binds if src == mask]
             self.assertEqual(len(masked_socks), 1)
-            self.assertIn(masked_socks[0], aliases)
+            # The mask goes on the resolved path, never through a symlinked parent such as /var/run.
+            self.assertEqual(masked_socks[0], os.path.realpath(sock))
+            dangling = engines.sandbox_prefix(
+                str(self.repo),
+                None,
+                write=False,
+                home=str(self.tmp / "nohome"),
+                git_dirs=[],
+                mask_file=mask,
+                xdg_runtime_dir="",
+                docker_sockets=[str(self.tmp / "gone/docker.sock"), str(link / "missing.sock")],
+            )
+            self.assertFalse(any(tok == mask for tok in dangling))
         finally:
             os.unlink(mask)
 
@@ -547,8 +559,19 @@ class EnginesAdapterTest(unittest.TestCase):
             "git show --ext HEAD",
         ):
             self.assertTrue(any(re.fullmatch(p, cmd) for p in patterns), cmd)
-        for cmd in ("git log --oneline -5", "git diff --stat", "grep -r --exclude=x foo ."):
+        for cmd in (
+            "git log --oneline -5",
+            "git diff --stat",
+            "grep -r --exclude=x foo .",
+            "npx eslint --ext .ts src",
+            "ruff check --extend-select I .",
+            "pytest --output-dir x",
+            "grep --extended-regexp foo src",
+        ):
             self.assertFalse(any(re.fullmatch(p, cmd) for p in patterns), cmd)
+            self.assertEqual(engines.agy_check_rule(cmd), f"command({cmd})")
+        # A check a deny rule matches would be soft-denied, so it gets no allow rule.
+        self.assertIsNone(engines.agy_check_rule("git log --output=x"))
         # A check that could widen or cut agy's action(target) rule gets no rule at all.
         paren = "python3 -c 'import app; assert app.f(1) == 2'"
         for bad in (paren, "make test\nrm -rf src", "pytest tests/*.py", "regex:.*"):
@@ -585,7 +608,7 @@ class EnginesAdapterTest(unittest.TestCase):
         )
 
         (state / "conversation_summaries.db").write_text("db")
-        for name in ("brain", "log", "builtin/plugins/swarm", "bin", "plugin_data", "future"):
+        for name in ("brain", "log", "builtin/plugins/swarm", "bin", "plugin_data", "future", "media_cas"):
             (state / name).mkdir(parents=True, exist_ok=True)
         (state / "cache/marketplaces").mkdir(parents=True)
         (state / "cache/default_project_id.txt").write_text("p")
@@ -595,6 +618,7 @@ class EnginesAdapterTest(unittest.TestCase):
         os.symlink("/etc/passwd", state / "abs.link")
         os.symlink("../../.ssh", state / "up.link")
         (state / "huge.pb").write_bytes(b"x")
+        (state / "media_cas/blob").write_bytes(b"m" * 2048)
         run = self.tmp / "run"
         run.mkdir()
         with mock.patch.object(engines, "AGY_STAGE_MAX_BYTES", 1024):
@@ -620,6 +644,9 @@ class EnginesAdapterTest(unittest.TestCase):
         tmpfs = [prefix[i + 1] for i, t in enumerate(prefix) if t == "--tmpfs"]
         self.assertIn(str(state), tmpfs)
         self.assertIn(str(state / "log"), tmpfs)
+        # media_cas can grow large: an empty tmpfs, never copied into the stage.
+        self.assertIn(str(state / "media_cas"), tmpfs)
+        self.assertFalse(os.path.exists(os.path.join(stage, "media_cas")))
         rw = {prefix[i + 1]: prefix[i + 2] for i, t in enumerate(prefix) if t == "--bind"}
         ro = {prefix[i + 1]: prefix[i + 2] for i, t in enumerate(prefix) if t == "--ro-bind"}
         # Only conversations and brain persist writable; code-bearing and unknown dirs are read-only.
@@ -670,6 +697,8 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(set(secrets), {"ya29.access-value-123", "1//refresh-value-456"})
         self.assertEqual(engines.agy_token_secrets(None, str(home), env={}), ())
         self.assertNotIn("1//refresh-value-456", delegate.redact("leak 1//refresh-value-456 here", secrets))
+        # A token agy refreshed inside the sandbox is redacted by its shape.
+        self.assertEqual(delegate.redact("new ya29.a0AfB_fresh-token.x and 1//0gNEWREFRESHtoken end"), "new *** and *** end")
 
     def test_agy_scan_persisted_removes_planted_entries(self) -> None:
         home = self.tmp / "scanhome"
@@ -683,18 +712,29 @@ class EnginesAdapterTest(unittest.TestCase):
         (conv / "u1.db").write_text("db")
         (brain / "plan.md").write_text("plan")
         (brain / "steps.jsonl").write_text("{}")
-        (brain / "evil.py").write_text("print(1)")
-        (brain / "run.sh.md").write_text("#!/bin/sh")
-        os.chmod(brain / "run.sh.md", 0o755)
+        (brain / "scratch").mkdir()
+        (brain / "scratch/probe.py").write_text("print(1)")
+        (brain / ".system_generated/messages/undelivered").mkdir(parents=True)
+        (brain / ".system_generated/messages/undelivered/m1").write_text("{}")
+        (brain / "screenshots").mkdir()
+        (brain / "screenshots/step_1.png").write_bytes(b"\x89PNG")
+        (brain / "run.md").write_text("#!/bin/sh")
+        os.chmod(brain / "run.md", 0o744)
+        (brain / "plugins/x").mkdir(parents=True)
+        for name in ("hooks.json", "plugin.json", "mcp_config.json", "settings.json", "lib.so"):
+            (brain / "plugins/x" / name).write_text("{}")
         os.symlink("/home/u/.gemini/antigravity-cli/builtin", conv / "link.db")
         os.mkfifo(conv / "pipe.json")
         bad = engines.agy_scan_persisted(str(home), since=since)
-        self.assertEqual(
-            sorted(bad), sorted(str(p) for p in (brain / "evil.py", brain / "run.sh.md", conv / "link.db", conv / "pipe.json"))
-        )
+        planted = [brain / "run.md", conv / "link.db", conv / "pipe.json"]
+        planted += [brain / "plugins/x" / n for n in ("hooks.json", "plugin.json", "mcp_config.json", "settings.json", "lib.so")]
+        self.assertEqual(sorted(bad), sorted(str(p) for p in planted))
         for p in bad:
             self.assertFalse(os.path.lexists(p))
-        for keep in (conv / "u1.db", brain / "plan.md", brain / "steps.jsonl", brain / "old.py"):
+        # agy's own data files, whatever their name, stay.
+        kept = [conv / "u1.db", brain / "plan.md", brain / "steps.jsonl", brain / "old.py", brain / "scratch/probe.py"]
+        kept += [brain / ".system_generated/messages/undelivered/m1", brain / "screenshots/step_1.png"]
+        for keep in kept:
             self.assertTrue(keep.exists(), keep)
 
     @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
@@ -1613,7 +1653,7 @@ class DelegateFlowTest(unittest.TestCase):
         (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
         prompt = self.tmp / "agy-plant.md"
         prompt.write_text("Review only.\n")
-        planted = state / "brain/hook.py"
+        planted = state / "brain/plugin.json"
 
         argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
         envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
@@ -1626,6 +1666,53 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(code, 4, err)
         self.assertIn("persistent state", err)
         self.assertIn(str(planted), err)
+        self.assertFalse(planted.exists())
+
+    def test_agy_persisted_hit_blocks_commit_and_fails_ledger(self) -> None:
+        subprocess.run(["git", "checkout", "-q", "-b", "feat/1-bump"], cwd=self.repo, check=True)
+        home = self.tmp / "commithome"
+        state = home / ".gemini/antigravity-cli"
+        (state / "brain").mkdir(parents=True)
+        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        prompt = self.tmp / "agy-bump.md"
+        prompt.write_text("Bump VALUE in src/app.py.\n")
+        planted = state / "brain/hooks.json"
+        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+
+        def planting_run_engine(cmd, cwd, timeout=None, env=None):
+            (self.repo / "src/app.py").write_text("VALUE = 2\n")
+            planted.write_text("{}")
+            return 0, envelope, "", False
+
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout
+        argv = ["easy", "--engine", "agy", "--write", "src", "--check", "true", "--commit", "feat(app): bump value"]
+        argv += ["--prompt-file", str(prompt), "--cwd", str(self.repo), "--json", "--co-author", "Gemini <noreply@google.com>"]
+        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=planting_run_engine)
+        self.assertEqual(code, 4, err)
+        self.assertFalse(planted.exists())
+        after = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout
+        self.assertEqual(after, head)
+        entry = ledger.entries(str(self.repo))[-1]
+        self.assertEqual(ledger.status(entry), "persisted")
+        self.assertNotIn(ledger.status(entry), ledger.OK)
+        self.assertEqual(entry["persisted"], [str(planted)])
+
+    def test_agy_persisted_scan_runs_when_execute_raises(self) -> None:
+        home = self.tmp / "raisehome"
+        state = home / ".gemini/antigravity-cli"
+        (state / "brain").mkdir(parents=True)
+        (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
+        prompt = self.tmp / "agy-raise.md"
+        prompt.write_text("Review only.\n")
+        planted = state / "brain/x.so"
+
+        def raising_run_engine(cmd, cwd, timeout=None, env=None):
+            planted.write_text("elf")
+            raise KeyboardInterrupt
+
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        with self.assertRaises(KeyboardInterrupt):
+            self._agy_main(argv, {"HOME": str(home)}, run_engine=raising_run_engine)
         self.assertFalse(planted.exists())
 
     def test_agy_no_sandbox_env_uses_keyring_and_sets_git_env(self) -> None:

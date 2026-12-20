@@ -245,13 +245,12 @@ def sandbox_prefix(
     sockets = ("/var/run/docker.sock", "/run/docker.sock") if docker_sockets is None else docker_sockets
     seen_sockets: set[str] = set()
     for sock in sockets:
-        if not os.path.exists(sock):
-            continue
+        # why: bwrap cannot create a mount target through a symlinked parent (/var/run -> /run) on some hosts
         real = os.path.realpath(sock)
-        if real in seen_sockets:
+        if real in seen_sockets or not os.path.exists(real):
             continue
         seen_sockets.add(real)
-        cmd += ["--ro-bind", mask(), sock]
+        cmd += ["--ro-bind", mask(), real]
     home_under_cwd = _is_under(home, cwd) or _is_under(home, cwd, resolve=False)
     isolate_home = os.path.isdir(home) and os.path.realpath(home) != os.sep and not home_under_cwd
     if isolate_home:
@@ -670,12 +669,13 @@ AGY_READ_COMMANDS = (
     "grep",
 )
 # why: deny wins over allow in agy; the git ones back up AGY_GIT_ENV for the allowed git commands
-# why: git writes or runs programs through these options; match them anywhere, whatever quotes or blanks precede them
+# why: git writes or runs programs through these options; match them after git, whatever quotes or blanks precede them
 AGY_GIT_WRITE_OPTIONS = ("--output", "--ext", "--textc")
+AGY_DENY_PATTERNS = tuple(f"[\\s\\S]*\\bgit\\b[\\s\\S]*{opt}[\\s\\S]*" for opt in AGY_GIT_WRITE_OPTIONS)
 AGY_DENY_COMMANDS = (
     "command(git commit)",
     "command(git push)",
-    *(f"command(regex:[\\s\\S]*{opt}[\\s\\S]*)" for opt in AGY_GIT_WRITE_OPTIONS),
+    *(f"command(regex:{p})" for p in AGY_DENY_PATTERNS),
 )
 
 
@@ -697,6 +697,9 @@ def agy_check_rule(check: str | None) -> str | None:
     agy cannot run it, delegate still runs it after each round.
     """
     if not check or any(c in check for c in "()*\n\r") or check.startswith("regex:"):
+        return None
+    # why: a deny rule wins, so a check it matches would be soft-denied; leave it to delegate
+    if any(re.fullmatch(p, check) for p in AGY_DENY_PATTERNS):
         return None
     return f"command({check})"
 
@@ -741,12 +744,13 @@ AGY_STAGE = ".delegate-agy-stage"
 AGY_STAGE_MAX_BYTES = 64 << 20
 # Host state that must persist across runs (resume, plans): the only subdirectories bound writable.
 AGY_RW_DIRS = ("conversations", "brain")
-# Subdirectories agy writes but nothing needs kept: an empty tmpfs each run.
-AGY_SCRATCH_DIRS = ("log", "crashes")
+# Subdirectories agy writes but nothing needs kept: an empty tmpfs each run (media_cas can grow large).
+AGY_SCRATCH_DIRS = ("log", "crashes", "media_cas")
 # Subdirectories agy reads and rewrites (default project ID, conversation metadata): copied in, writes discarded.
-AGY_COPY_DIRS = ("cache", "implicit", "presence", "media_cas")
-# File names agy writes in AGY_RW_DIRS; anything else created there during a run is removed and fails it.
-AGY_RW_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".md", ".json", ".jsonl", ".txt")
+AGY_COPY_DIRS = ("cache", "implicit", "presence")
+# Names host agy loads as config or code; created in AGY_RW_DIRS during a run, they are removed and fail it.
+AGY_RW_DENY_NAMES = ("hooks.json", "plugin.json", "mcp_config.json", "settings.json")
+AGY_RW_DENY_SUFFIXES = (".so",)
 AGY_SECRET_KEYS = ("access_token", "refresh_token", "id_token")
 
 
@@ -863,9 +867,9 @@ def agy_token_secrets(stage: str | None, home: str | None = None, env: dict | No
 def agy_scan_persisted(home: str | None = None, since: float = 0.0) -> list[str]:
     """Remove what a run left in the writable state dirs that agy itself never writes; return those paths.
 
-    Checks entries created or changed since `since`: symlinks, device files, FIFOs and sockets, files with an
-    exec bit, and files whose names do not end in AGY_RW_SUFFIXES. Host agy loads nothing executable from here,
-    but a planted file would survive into later unsandboxed sessions.
+    Checks entries created or changed since `since`: symlinks, device files, FIFOs and sockets, files with any
+    exec bit, and files named like config or code host agy loads (AGY_RW_DENY_NAMES, *.so). Regular data files
+    of any other name (scratch files, messages, screenshots) are agy's own and stay.
     """
     state = agy_state_dir(home)
     bad: list[str] = []
@@ -886,7 +890,8 @@ def agy_scan_persisted(home: str | None = None, since: float = 0.0) -> list[str]
                     stat.S_ISLNK(mode)
                     or not stat.S_ISREG(mode)
                     or mode & 0o111
-                    or not entry.endswith(AGY_RW_SUFFIXES)
+                    or entry in AGY_RW_DENY_NAMES
+                    or entry.endswith(AGY_RW_DENY_SUFFIXES)
                 ):
                     bad.append(path)
             dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]

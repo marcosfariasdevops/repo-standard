@@ -543,12 +543,16 @@ def child_env(env=None, *, allow_gh: bool = False, sandboxed: bool = True, warn=
     return base
 
 
+# Google OAuth access and refresh tokens: agy can refresh its token inside the sandbox, where delegate never sees it.
+TOKEN_PATTERN = re.compile(r"ya29\.[\w.-]+|1//[\w.-]{8,}")
+
+
 def redact(text: str, secrets=()) -> str:
-    """Replace known secret values with `***` before saving or printing engine output."""
+    """Replace known secret values and Google OAuth token shapes with `***` before saving or printing engine output."""
     for secret in secrets:
         if secret:
             text = text.replace(secret, "***")
-    return text
+    return TOKEN_PATTERN.sub("***", text)
 
 
 def current_depth(env=None) -> int:
@@ -828,15 +832,25 @@ def parse_round(engine: str, parse, out: str, err: str) -> dict:
     return parse(out, err) if engine == "agy" else parse(out)
 
 
+PERSISTED_MESSAGE = "agy left files host agy would load in its persistent state; removed them and failed the run: "
+
+
+def stage_started(stage: str) -> float:
+    """When the run began: the stage is made just before it."""
+    try:
+        return os.stat(stage).st_mtime - 1
+    except OSError:
+        return 0.0
+
+
 def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None, session=None) -> int:
     bwrapped = a.engine in BWRAP_ENGINES and not a.no_sandbox
     mask_file = engines.make_mask_file() if bwrapped else None
     tokens = engines.agy_token_files() if a.engine == "agy" and bwrapped and not a.dry_run else []
     stage = None
-    started = time.time()
     try:
         stage = engines.agy_state_stage() if tokens else None
-        code = _execute(
+        return _execute(
             a,
             spec,
             prompt,
@@ -849,16 +863,12 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
             mask_file=mask_file,
             stage=stage,
         )
+    except BaseException:
         if stage is not None:
-            planted = engines.agy_scan_persisted(since=started)
+            planted = engines.agy_scan_persisted(since=stage_started(stage))
             if planted:
-                print(
-                    f"{NAME}: agy left files it never writes in its persistent state, removed them and failed the run: "
-                    + ", ".join(planted),
-                    file=sys.stderr,
-                )
-                return code or 4
-        return code
+                print(f"{NAME}: {PERSISTED_MESSAGE}" + ", ".join(planted), file=sys.stderr)
+        raise
     finally:
         if stage is not None:
             shutil.rmtree(stage, ignore_errors=True)
@@ -969,6 +979,17 @@ def _execute(
         or (getattr(a, "review", "auto") == "auto" and a.tier == "hard")
     )
     reviews: list[str] = []
+    scan_since = time.time() - 1
+
+    def scan_persisted() -> bool:
+        """Remove what an agy round planted in its host-persistent state and mark the run failed."""
+        if stage is None:
+            return False
+        planted = engines.agy_scan_persisted(since=scan_since)
+        if planted:
+            entry["persisted"] = sorted(set(entry.get("persisted", []) + planted))
+            entry["status"] = "persisted"
+        return bool(planted)
 
     def review_round():
         if not wants_review:
@@ -1027,6 +1048,8 @@ def _execute(
         entry["guard"] = scoping.guard(cwd, unit_scope, before) if unit_scope else []
         if entry["guard"]:
             entry["status"] = "scope_breach"
+            break
+        if scan_persisted():
             break
         if timed_out:
             if session and not timed_out_once:
@@ -1091,6 +1114,7 @@ def _execute(
         message = fix_prompt(check, last_failure, attempt, max_attempts)
         cmd = build(current, message, session)
 
+    scan_persisted()  # why: review rounds run agy too
     totals.update({"exit": code, "secs": round(time.monotonic() - started, 1), "session_id": session})
     entry["result"] = totals
     changed = scoping.run_changed(cwd, before)
@@ -1134,6 +1158,9 @@ def _execute(
     print(f"{NAME}: ledger entry {rid} in {os.path.relpath(path, ledger_root)}", file=sys.stderr)
     if entry["guard"]:
         print(f"{NAME}: changed outside the write scope: " + ", ".join(entry["guard"]), file=sys.stderr)
+        return 4
+    if entry.get("persisted"):
+        print(f"{NAME}: {PERSISTED_MESSAGE}" + ", ".join(entry["persisted"]), file=sys.stderr)
         return 4
     if entry["status"] == "timeout":
         print(f"{NAME}: the engine ran past --timeout {a.timeout}s", file=sys.stderr)
