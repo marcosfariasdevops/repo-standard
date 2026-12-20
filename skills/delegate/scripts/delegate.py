@@ -769,6 +769,15 @@ def engine_builders(
             )
             return 3
 
+        if not a.dry_run and not a.no_sandbox:
+            version = engines.agy_version(agy)
+            drift = engines.agy_version_drift(version)
+            if drift:
+                print(f"{NAME}: {drift}", file=sys.stderr)
+                return 3
+            if box is not None:
+                box.agy_version = version
+
         if not a.dry_run and not a.no_sandbox and unit_scope:
             bad = engines.agy_mask_conflicts(
                 cwd, list(unit_scope.write) + list(unit_scope.read), writes=list(unit_scope.write)
@@ -943,6 +952,15 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
     installed = guard.install() if guard else False
     try:
         if tokens:
+            overlap = engines.agy_runtime_overlaps(cwd, list(unit_scope.write) + list(unit_scope.read) if unit_scope else [])
+            if overlap:
+                print(
+                    f"{NAME}: the cwd or scope path(s) {', '.join(overlap)} overlap $XDG_RUNTIME_DIR, which holds the "
+                    "private state of sandboxed agy runs; the sandbox could not mask it. Use another --cwd or scope",
+                    file=sys.stderr,
+                )
+                code = 2
+                return code
             try:
                 box = engines.agy_box_open(session=session)
                 stage = engines.agy_state_stage()

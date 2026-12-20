@@ -58,6 +58,13 @@ def _is_inside(path: str, root: str) -> bool:
     return os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) == os.path.realpath(root)
 
 
+def _private(path) -> str:
+    """A 0700 directory owned by the user, as agy_runtime_dir requires of $XDG_RUNTIME_DIR."""
+    os.makedirs(path, exist_ok=True)
+    os.chmod(path, 0o700)
+    return str(path)
+
+
 def _legacy_journal(home, baseline: dict) -> str:
     """A run journal as delegate before #77 left it when a sandboxed run was killed: unlocked, in the runs dir."""
     runs = Path(engines.agy_delegate_dir(str(home), "runs"))
@@ -847,7 +854,7 @@ class EnginesAdapterTest(unittest.TestCase):
         run.mkdir()
         with mock.patch.object(engines, "AGY_STAGE_MAX_BYTES", 1024):
             (state / "huge.pb").write_bytes(b"x" * 1025)
-            stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": str(run)})
+            stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(run)})
         self.addCleanup(shutil.rmtree, stage, True)
         self.assertEqual(os.path.dirname(stage), str(run))
         self.assertEqual(stat.S_IMODE(os.stat(stage).st_mode), 0o700)
@@ -879,7 +886,7 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertIn(str(state / "brain"), tmpfs)
         self.assertIn(str(state / "conversations"), tmpfs)
         # With a box, they are bound from it (outside $HOME), after the state tmpfs.
-        box = engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": str(run)})
+        box = engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run)})
         self.addCleanup(shutil.rmtree, box.path, True)
         boxed = engines.agy_command("agy", {"model": "m"}, "x", str(self.repo), home=str(home), stage=stage, box=box.path)
         binds = {boxed[i + 2]: boxed[i + 1] for i, t in enumerate(boxed) if t == "--bind" and _is_inside(boxed[i + 2], str(state))}
@@ -916,7 +923,7 @@ class EnginesAdapterTest(unittest.TestCase):
         run.mkdir()
         with mock.patch.object(engines.shutil, "copyfileobj", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
-                engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": str(run)})
+                engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(run)})
         self.assertEqual(os.listdir(run), [])
 
     def test_agy_token_secrets_for_redaction(self) -> None:
@@ -926,7 +933,7 @@ class EnginesAdapterTest(unittest.TestCase):
         token = {"token": {"access_token": "ya29.access-value-123", "refresh_token": "1//refresh-value-456"}, "expiry": "x"}
         (state / engines.AGY_TOKEN_NAME).write_text(json.dumps(token))
         (state / "settings.json").write_text('{"theme": "dark-mode-setting"}')
-        stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": str(self.tmp)})
+        stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(self.tmp)})
         self.addCleanup(shutil.rmtree, stage, True)
         secrets = engines.agy_token_secrets(stage, str(home), env={})
         self.assertEqual(set(secrets), {"ya29.access-value-123", "1//refresh-value-456"})
@@ -951,7 +958,7 @@ class EnginesAdapterTest(unittest.TestCase):
     def _box(self, home: Path, session: str | None = None) -> engines.AgyBox:
         run_dir = self.tmp / f"run-{home.name}"
         run_dir.mkdir(exist_ok=True)
-        box = engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": str(run_dir)}, session=session)
+        box = engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)}, session=session)
         self.addCleanup(shutil.rmtree, box.path, True)
         return box
 
@@ -1001,7 +1008,7 @@ class EnginesAdapterTest(unittest.TestCase):
         run_dir = self.tmp / "openrun"
         run_dir.mkdir()
         with self.assertRaises(engines.AgyStateError) as raised:
-            engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": str(run_dir)}, session="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+            engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)}, session="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
         self.assertIn("open in another agy process", str(raised.exception))
         self.assertEqual(os.listdir(run_dir), [])
         session.close()
@@ -1234,9 +1241,17 @@ class EnginesAdapterTest(unittest.TestCase):
                 box = self._box(home)
                 _write_conversation(Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"], extra_sql=sql)
                 box.session = "11111111-1111-4111-8111-111111111111"
+                box.agy_version = "9.9.9"
                 [problem] = engines.agy_box_problems(box)
-                self.assertIn("schema not written by agy 1.6.1", problem)
                 self.assertIn(names[kind], problem)
+                if kind in ("trigger", "view", "virtual table"):
+                    self.assertIn("schema not written by agy 1.6.1, with executable SQL", problem)
+                    self.assertNotIn("drift", problem)
+                else:
+                    # Unknown tables and indexes alone read as drift from another agy, with the remedy.
+                    self.assertIn("schema drift", problem)
+                    self.assertIn("the installed agy is 9.9.9", problem)
+                    self.assertIn("agy_schema.py", problem)
                 self.assertEqual(engines.agy_copy_back(box).copied, [])
                 self.assertEqual(os.listdir(state / "conversations"), [])
         # A changed CREATE TABLE text (a DEFAULT or CHECK added to agy's own table) is unknown too.
@@ -1262,6 +1277,64 @@ class EnginesAdapterTest(unittest.TestCase):
         _write_conversation(state / "conversations/11111111-1111-4111-8111-111111111111.db", ["first"], extra_sql=trigger)
         box = self._box(home, session="11111111-1111-4111-8111-111111111111")
         self.assertIn("trigger t", engines.agy_box_problems(box)[0])
+
+    def test_agy_db_schema_is_checked_before_integrity_check_runs_virtual_table_code(self) -> None:
+        home, _state = self._agy_home("fts5home")
+        box = self._box(home)
+        db = Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db"
+        _write_conversation(db, ["x"], extra_sql="CREATE VIRTUAL TABLE f USING fts5(x); INSERT INTO f VALUES ('hello');")
+        con = sqlite3.connect(db)
+        con.execute("UPDATE f_data SET block = X'00ffffffff' WHERE id > 1")
+        con.commit()
+        con.close()
+        box.session = "11111111-1111-4111-8111-111111111111"
+        [problem] = engines.agy_box_problems(box)
+        # Refused on its schema rows: FTS5's integrity code never ran over the corrupted shadow table.
+        self.assertIn("with executable SQL: table f", problem)
+        self.assertNotIn("fts5", problem)
+
+    def test_agy_version_and_schema_helper(self) -> None:
+        fake = self.tmp / "agy-version"
+        fake.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.6.1; else exit 9; fi\n")
+        fake.chmod(0o755)
+        self.assertEqual(engines.agy_version(str(fake)), "1.6.1")
+        self.assertIsNone(engines.agy_version(str(self.tmp / "missing-agy")))
+        self.assertIsNone(engines.agy_version_drift("1.6.1"))
+        drift = engines.agy_version_drift("1.7.0")
+        for part in ("agy 1.7.0 is installed", "pinned from agy 1.6.1", "agy_schema.py", "AGY_DB_SCHEMA_VERSION"):
+            self.assertIn(part, drift)
+        self.assertIn("unknown version", engines.agy_version_drift(None))
+        sys.path.insert(0, str(DELEGATE_SCRIPTS))
+        import agy_schema  # noqa: E402
+
+        db = self.tmp / "pin/conv.db"
+        _write_conversation(db, ["x"])
+        self.assertEqual(set(agy_schema.schema_rows(str(db))), set(engines.AGY_DB_SCHEMA))
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(agy_schema.main([str(db)]), 0)
+        self.assertIn("AGY_DB_SCHEMA = frozenset(", out.getvalue())
+        _write_conversation(self.tmp / "pin/bad.db", ["x"], extra_sql="CREATE VIEW v AS SELECT 1;")
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(agy_schema.main([str(self.tmp / "pin/bad.db")]), 1)
+
+    def test_agy_runtime_dir_must_be_private_and_apart_from_the_scope(self) -> None:
+        home, _state = self._agy_home("runtimemodehome")
+        loose = self.tmp / "loose-runtime"
+        loose.mkdir()
+        os.chmod(loose, 0o755)
+        with self.assertRaises(engines.AgyStateError) as raised:
+            engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": str(loose)})
+        self.assertIn("mode 0700", str(raised.exception))
+        self.assertEqual(os.listdir(loose), [])
+        with mock.patch.object(engines.os, "getuid", return_value=os.getuid() + 1):
+            with self.assertRaises(engines.AgyStateError):
+                engines.agy_runtime_dir({"XDG_RUNTIME_DIR": _private(self.tmp / "otheruid")})
+        runtime = _private(self.tmp / "rt")
+        env = {"XDG_RUNTIME_DIR": runtime}
+        self.assertEqual(engines.agy_runtime_overlaps(str(self.repo), ["src"], env=env), [])
+        self.assertEqual(engines.agy_runtime_overlaps(runtime + "/x", [], env=env), ["."])
+        self.assertEqual(engines.agy_runtime_overlaps(str(self.tmp), ["rt/sub", "src"], env=env), [".", "rt/sub"])
 
     def test_agy_db_check_fails_closed_without_defensive_mode(self) -> None:
         home, _state = self._agy_home("nodefensive")
@@ -1291,14 +1364,14 @@ class EnginesAdapterTest(unittest.TestCase):
                 run_dir = self.tmp / f"symstate-{which}-run"
                 run_dir.mkdir()
                 with self.assertRaises(engines.AgyStateError) as raised:
-                    engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": str(run_dir)})
+                    engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)})
                 self.assertIn("not a plain directory", str(raised.exception))
                 self.assertEqual(os.listdir(run_dir), [])
                 # Made a symlink during the run: copy-back refuses with a named problem, never a traceback.
                 plain = self.tmp / f"symstate-{which}-plain"
                 (plain / ".gemini/antigravity-cli/conversations").mkdir(parents=True)
                 (plain / ".gemini/antigravity-cli/brain").mkdir()
-                box = engines.agy_box_open(str(plain), env={"XDG_RUNTIME_DIR": str(run_dir)})
+                box = engines.agy_box_open(str(plain), env={"XDG_RUNTIME_DIR": _private(run_dir)})
                 _write_conversation(Path(box.path) / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"])
                 box.session = "11111111-1111-4111-8111-111111111111"
                 box.home = str(home)
@@ -1327,6 +1400,51 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(result.failed, [f"conversations/11111111-1111-4111-8111-111111111111.db (No space left on device)"])
         self.assertEqual(result.copied, [])
         self.assertEqual(_tree(state / "conversations"), before)
+
+    def test_agy_copy_back_names_an_unreadable_host_brain_dir_and_writes_nothing(self) -> None:
+        for mode in (0o000, 0o555):
+            with self.subTest(mode=oct(mode)):
+                home, state = self._agy_home(f"hostmode-{mode:o}")
+                sub = state / "brain/11111111-1111-4111-8111-111111111111/sub"
+                sub.mkdir(parents=True)
+                box = self._box(home)
+                root = Path(box.path)
+                _write_conversation(root / "conversations/11111111-1111-4111-8111-111111111111.db", ["x"])
+                (root / "brain/11111111-1111-4111-8111-111111111111/sub").mkdir(parents=True)
+                (root / "brain/11111111-1111-4111-8111-111111111111/sub/plan.md").write_text("plan")
+                (root / "brain/11111111-1111-4111-8111-111111111111/top.md").write_text("top")
+                box.session = "11111111-1111-4111-8111-111111111111"
+                os.chmod(sub, mode)
+                try:
+                    result = engines.agy_copy_back(box)
+                finally:
+                    os.chmod(sub, 0o755)
+                self.assertEqual((result.copied, result.failed, result.kept), ([], [], []))
+                self.assertEqual(result.refused, [f"brain/11111111-1111-4111-8111-111111111111/sub (on the host: not writable)"])
+                self.assertEqual(os.listdir(state / "conversations"), [])
+                self.assertEqual(sorted(os.listdir(state / "brain/11111111-1111-4111-8111-111111111111")), ["sub"])
+                self.assertEqual(os.listdir(sub), [])
+
+    def test_agy_box_removal_keeps_open_fds_bounded_on_a_wide_tree(self) -> None:
+        home, _state = self._agy_home("widehome")
+        box = self._box(home)
+        brain = Path(box.path) / "brain/11111111-1111-4111-8111-111111111111"
+        for i in range(1100):
+            sub = brain / f"d{i}" / "sub"
+            sub.mkdir(parents=True)
+            (sub / "f").write_text("x")
+            os.chmod(sub, 0o555)
+        os.chmod(brain / "d7", 0o000)
+        code = (
+            "import resource, sys\n"
+            f"sys.path.insert(0, {str(DELEGATE_SCRIPTS)!r})\n"
+            "import engines\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))\n"
+            "engines.agy_box_remove(sys.argv[1])\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code, box.path], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.lexists(box.path))
 
     def test_agy_box_removal_has_no_depth_limit_and_follows_no_symlink(self) -> None:
         home, _state = self._agy_home("deepboxhome")
@@ -1653,7 +1771,7 @@ class EnginesAdapterTest(unittest.TestCase):
         (state / engines.AGY_TOKEN_NAME).write_text('{"refresh_token": "r"}')
         runs = Path(engines.agy_delegate_dir(str(home), "runs"))
         runs.mkdir(parents=True)
-        stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": str(self.tmp)})
+        stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(self.tmp)})
         self.addCleanup(shutil.rmtree, stage, True)
         prefix = engines.sandbox_prefix(
             str(self.repo), None, False, home=str(home), git_dirs=[], state_dirs=(), extra_args=engines.agy_state_layout(str(home), stage)
@@ -1698,9 +1816,9 @@ class EnginesAdapterTest(unittest.TestCase):
         before = _tree(home / ".gemini")
         run_dir = self.tmp / "privaterun"
         run_dir.mkdir()
-        stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": str(run_dir)})
+        stage = engines.agy_state_stage(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)})
         self.addCleanup(shutil.rmtree, stage, True)
-        box = engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": str(run_dir)}, session="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
+        box = engines.agy_box_open(str(home), env={"XDG_RUNTIME_DIR": _private(run_dir)}, session="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
         self.addCleanup(shutil.rmtree, box.path, True)
         cmd = engines.agy_command(str(agy), {"model": "m"}, "x", str(self.repo), home=str(home), stage=stage, box=box.path)
         # Inside the sandbox: write, append, truncate, rename, remove, link and mkdir everywhere under the state dir.
@@ -2642,7 +2760,9 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(proc0.returncode, 1, proc0.stderr)
         self.assertIn("not recognized", json.loads(proc0.stdout)["error"])
 
-    def _agy_main(self, argv: list[str], host: dict[str, str], run_engine=None) -> tuple[int, str, list[dict]]:
+    def _agy_main(
+        self, argv: list[str], host: dict[str, str], run_engine=None, agy_version: str | None = engines.AGY_DB_SCHEMA_VERSION
+    ) -> tuple[int, str, list[dict]]:
         captured: list[dict] = []
         envelope = json.dumps({"conversation_id": "11111111-1111-4111-8111-111111111111", "status": "SUCCESS", "response": "ok", "usage": {}})
 
@@ -2652,6 +2772,7 @@ class DelegateFlowTest(unittest.TestCase):
             return 0, envelope, "", False
 
         base = {
+            "XDG_RUNTIME_DIR": _private(self.tmp / "xdg-run"),
             "AGY_BIN": "/opt/agy/bin/agy",
             "GH_TOKEN": "ghp_host",
             "GITHUB_TOKEN": "ghp_host2",
@@ -2669,6 +2790,7 @@ class DelegateFlowTest(unittest.TestCase):
             mock.patch.dict(os.environ, base),
             mock.patch.object(delegate, "run_engine", run_engine or fake_run_engine),
             mock.patch.object(delegate.shutil, "which", which),
+            mock.patch.object(delegate.engines, "agy_version", return_value=agy_version),
             mock.patch("sys.stdout", new_callable=io.StringIO),
             mock.patch("sys.stderr", err),
         ):
@@ -2839,6 +2961,62 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual((code, captured), (3, []), err)
         self.assertIn("not a plain directory", err)
         self.assertNotIn("Traceback", err)
+
+    def test_agy_sandboxed_run_refuses_another_agy_version_or_a_cwd_over_the_runtime_dir(self) -> None:
+        prompt = self.tmp / "agy-drift.md"
+        prompt.write_text("Review only.\n")
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        home, state = self._planting_home("driftflow")
+        for version in ("1.7.0", None):
+            code, err, captured = self._agy_main(argv, {"HOME": str(home)}, agy_version=version)
+            self.assertEqual((code, captured), (3, []), err)
+            self.assertIn("pinned from agy 1.6.1", err)
+            self.assertIn("agy_schema.py", err)
+        self.assertIn("agy (unknown version) is installed", err)
+        self.assertEqual(os.listdir(self.tmp / "xdg-run"), [])
+        code, err, captured = self._agy_main(argv, {"HOME": str(home), "XDG_RUNTIME_DIR": _private(self.repo / ".xdg")})
+        self.assertEqual((code, captured), (2, []), err)
+        self.assertIn("overlap $XDG_RUNTIME_DIR", err)
+        self.assertEqual(os.listdir(state / "conversations"), [])
+
+    def test_agy_failed_copy_back_names_what_was_replaced_and_exits_4(self) -> None:
+        prompt = self.tmp / "agy-enospc.md"
+        prompt.write_text("Review only.\n")
+        conv = "11111111-1111-4111-8111-111111111111"
+        envelope = json.dumps({"conversation_id": conv, "status": "SUCCESS", "response": "ok", "usage": {}})
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+
+        write_temp = engines._agy_write_temp
+
+        def no_space(src_fd, name, dst_fd):
+            if name.endswith(".db"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return write_temp(src_fd, name, dst_fd)
+
+        for with_brain in (True, False):
+            with self.subTest(with_brain=with_brain):
+                home, state = self._planting_home(f"enospc-{with_brain}")
+
+                def run_engine(cmd, cwd, timeout=None, env=None):
+                    box = self._box_of(cmd)
+                    _write_conversation(box / f"conversations/{conv}.db", ["new"])
+                    if with_brain:
+                        (box / f"brain/{conv}").mkdir(parents=True, exist_ok=True)
+                        (box / f"brain/{conv}/plan.md").write_text("plan")
+                    return 0, envelope, "", False
+
+                with mock.patch.object(engines, "_agy_write_temp", no_space):
+                    code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=run_engine)
+                self.assertEqual(code, 4, err)
+                self.assertIn(f"copying agy conversation {conv} back to ~/.gemini/antigravity-cli failed: "
+                              f"conversations/{conv}.db (No space left on device)", err)
+                if with_brain:
+                    self.assertIn(f"; already replaced on the host: brain/{conv}/plan.md", err)
+                    self.assertEqual((state / f"brain/{conv}/plan.md").read_text(), "plan")
+                else:
+                    self.assertIn("; nothing was replaced", err)
+                self.assertNotIn("failed validation", err)
+                self.assertEqual(os.listdir(state / "conversations"), [])
 
     def _planting_home(self, name: str) -> tuple[Path, Path]:
         home = self.tmp / name
