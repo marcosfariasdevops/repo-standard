@@ -195,10 +195,12 @@ def sandbox_prefix(
     xdg_runtime_dir: str | None = None,
     docker_sockets: tuple[str, ...] | list[str] | None = None,
     state_dirs: tuple[str, ...] | list[str] = OPENCODE_STATE_DIRS,
+    ro_paths: tuple[str, ...] | list[str] = (),
 ) -> list[str]:
     """Bubblewrap argv holding an engine to its scope while isolating $HOME and keeping .git read-only.
 
-    state_dirs are the engine's own auth and state directories under $HOME, bound writable when present.
+    state_dirs are the engine's own auth and state directories under $HOME, bound writable when present;
+    ro_paths are bound read-only last, over any writable bind (an engine's token inside its state dir).
     """
     home = os.path.abspath(home or os.path.expanduser("~"))
     cmd = [
@@ -281,6 +283,9 @@ def sandbox_prefix(
             cmd += ["--tmpfs", path]
         elif os.path.exists(path):
             cmd += ["--ro-bind", mask(), path]
+    for path in ro_paths:
+        if os.path.exists(path):
+            cmd += ["--ro-bind", path, path]
     return cmd
 
 
@@ -629,7 +634,8 @@ def parse_claude_events(stdout: str) -> dict:
 
 AGY_EFFORT_SUFFIX = re.compile(r"-(none|low|medium|high|xhigh|max)$")
 AGY_DENIAL = re.compile(r"headless mode cannot prompt for|auto-denied", re.IGNORECASE)
-AGY_AUTH = re.compile(r"authentication (required|failed)|not signed in|sign in to", re.IGNORECASE)
+# why: shared with delegate.FAILURE_KINDS so a sign-in failure is recognised the same way everywhere
+AUTH_FAILURE = re.compile(r"authentication (required|failed)|not signed in|sign in to", re.IGNORECASE)
 AGY_LOGIN_HINT = (
     "the sandboxed run reads a file token from ~/.gemini/antigravity-cli, not the desktop keyring: "
     "run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login` once"
@@ -637,6 +643,35 @@ AGY_LOGIN_HINT = (
 # why: environment for every agy run; the sandboxed run cannot reach the keyring over D-Bus
 AGY_ENV = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
 AGY_SANDBOX_ENV = {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
+# why: agy does not document the token file's name, so find it by content; DELEGATE_AGY_TOKEN_FILE overrides
+AGY_TOKEN_MARKERS = (b"refresh_token", b"refreshToken")
+AGY_TOKEN_MAX_BYTES = 65536
+AGY_TOKEN_SKIP = {"settings.json", "conversation_summaries.db", "installation_id"}
+# Read-only commands an agy run may use inside bubblewrap, matched by agy as token prefixes.
+AGY_READ_COMMANDS = (
+    "git status",
+    "git diff",
+    "git log",
+    "git show",
+    "git ls-files",
+    "git grep",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "find",
+    "grep",
+    "rg",
+)
+# why: these allowed commands can run other programs or write files; deny wins over allow in agy
+AGY_DENY_COMMANDS = (
+    "command(git commit)",
+    "command(git push)",
+    "command(regex:find( .*)? -(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)( .*)?)",
+    "command(regex:rg( .*)? --pre(=.*)?( .*)?)",
+    "command(regex:git( .*)? --(output|ext-diff|textconv)(=.*)?( .*)?)",
+)
 
 
 def agy_model(spec: dict) -> tuple[str, str | None]:
@@ -649,12 +684,59 @@ def agy_model(spec: dict) -> tuple[str, str | None]:
     return model, effort
 
 
-def agy_rules(check: str | None) -> str:
+def agy_check_rule(check: str | None) -> str | None:
+    """`command(<check>)` allow rule, or None when agy's `action(target)` syntax cannot hold the check safely.
+
+    A ')' or '(' inside the target could end the rule early and allow a shorter prefix than the check, and a
+    newline could split it, so such a check gets no rule: agy cannot run it, delegate still runs it after each round.
+    """
+    if not check or any(c in check for c in "()\n\r"):
+        return None
+    return f"command({check})"
+
+
+def agy_token_files(home: str | None = None, env=None) -> list[str]:
+    """The agy file token(s) in ~/.gemini/antigravity-cli, written by `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login`."""
+    env = os.environ if env is None else env
+    state = os.path.join(os.path.abspath(home or os.path.expanduser("~")), AGY_STATE_DIRS[0])
+    explicit = env.get("DELEGATE_AGY_TOKEN_FILE")
+    if explicit:
+        path = explicit if os.path.isabs(explicit) else os.path.join(state, explicit)
+        return [path] if os.path.isfile(path) else []
+    if not os.path.isdir(state):
+        return []
+    found = []
+    for name in sorted(os.listdir(state)):
+        path = os.path.join(state, name)
+        if name in AGY_TOKEN_SKIP or name.endswith((".db", ".log")) or os.path.islink(path):
+            continue
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) > AGY_TOKEN_MAX_BYTES:
+                continue
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if any(marker in data for marker in AGY_TOKEN_MARKERS):
+            found.append(path)
+    return found
+
+
+def agy_rules(check: str | None, write: bool = True) -> str:
     """Note appended to every agy prompt: headless agy soft-denies any command it has no allow rule for."""
-    allowed = f"the check `{check}`" if check else "none"
+    commands = ", ".join(f"`{c}`" for c in AGY_READ_COMMANDS)
+    if agy_check_rule(check):
+        commands += f", and the check `{check}`"
+    elif check:
+        commands += f" (not the check `{check}`: delegate runs it after your round)"
+    tools = (
+        "Read, search and edit files with your file tools."
+        if write
+        else "Read and search files with your file tools; change no file."
+    )
     return (
         "\n\n---\nThis is a headless run: every shell command except the ones allowed here is denied, and a denied "
-        f"command fails the run. Allowed commands: {allowed}. Read, search and edit files with your file tools.\n"
+        f"command fails the run. Allowed read-only commands: {commands}. {tools}\n"
     )
 
 
@@ -673,23 +755,21 @@ def agy_settings(
     write: bool = True,
     check: str | None = None,
     git_dirs: tuple[str, ...] | list[str] | None = None,
+    token_files: tuple[str, ...] | list[str] = (),
 ) -> dict:
-    """Session-only `--settings` for agy: writes only to the unit's paths plus the check, no MCP, no web, no commit.
+    """Session-only `--settings` for agy: writes only to the unit's paths, read-only commands plus the check,
+    no MCP, no web, no commit.
 
     Workspace edits are auto-approved in accept-edits mode whatever the rules say, so bubblewrap (and the
     post-run scope guard) hold writes to the unit; these rules add what bubblewrap cannot express.
     """
-    allow: list[str] = []
-    deny = [
-        "mcp(*)",
-        "read_url(*)",
-        "execute_url(*)",
-        "download_url(*)",
-        "command(git commit)",
-        "command(git push)",
-    ]
+    allow = [f"command({c})" for c in AGY_READ_COMMANDS]
+    deny = ["mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", *AGY_DENY_COMMANDS]
     for gpath in resolve_git_dirs(cwd, git_dirs):
         deny += [f"write_file({p})" for p in _agy_paths(gpath)]
+    # why: agy reads its token itself; its file tools never need to
+    for token in token_files:
+        deny += [f"read_file({p})" for p in _agy_paths(token)]
     if not write:
         deny.append("write_file(*)")
     if plan is not None:
@@ -701,11 +781,9 @@ def agy_settings(
         # why: a denied read also denies the write of the same path
         for rel in plan["deny_read"]:
             deny += [f"read_file({p})" for p in _agy_paths(os.path.join(cwd, rel))]
-    if check:
-        allow.append(f"command({check})")
-    permissions: dict = {"deny": deny}
-    if allow:
-        permissions["allow"] = allow
+    rule = agy_check_rule(check)
+    if rule:
+        allow.append(rule)
     return {
         "agentMode": "accept-edits",
         "toolPermission": "request-review",
@@ -716,7 +794,7 @@ def agy_settings(
         "disableSlashCommands": True,
         "useG1Credits": False,
         "trustedWorkspaces": [],
-        "permissions": permissions,
+        "permissions": {"allow": allow, "deny": deny},
     }
 
 
@@ -734,10 +812,15 @@ def agy_command(
     git_dirs: tuple[str, ...] | list[str] | None = None,
     home: str | None = None,
     mask_file: str | None = None,
+    token_files: tuple[str, ...] | list[str] | None = None,
 ) -> list[str]:
-    """`agy -p` argv in print mode with JSON output, wrapped in bubblewrap unless --no-sandbox."""
+    """`agy -p` argv in print mode with JSON output, wrapped in bubblewrap unless --no-sandbox.
+
+    Inside bubblewrap the token file is bound read-only over the writable state directory.
+    """
+    tokens = (agy_token_files(home) if token_files is None else list(token_files)) if sandbox else []
     model, effort = agy_model(spec)
-    settings = agy_settings(cwd, plan=plan, write=write, check=check, git_dirs=git_dirs)
+    settings = agy_settings(cwd, plan=plan, write=write, check=check, git_dirs=git_dirs, token_files=tokens)
     cmd = [
         agy,
         "--output-format",
@@ -752,7 +835,7 @@ def agy_command(
     cmd += ["--effort", effort] if effort else []
     cmd += ["--settings", json.dumps(settings, separators=(",", ":"))]
     cmd += ["--conversation", session] if session else []
-    cmd += ["-p", prompt + agy_rules(check)]
+    cmd += ["-p", prompt + agy_rules(check, write)]
     if not sandbox:
         return cmd
     prefix = sandbox_prefix(
@@ -765,6 +848,7 @@ def agy_command(
         binary=agy,
         mask_file=mask_file,
         state_dirs=AGY_STATE_DIRS,
+        ro_paths=tokens,
     )
     return prefix + cmd
 
@@ -818,7 +902,7 @@ def parse_agy_events(stdout: str, stderr: str = "") -> dict:
         )
     elif notices:
         error = f"agy soft-denied a tool in headless mode and exited 0: {notices[-1]}"
-    if error and AGY_AUTH.search(f"{error}\n{stderr or ''}"):
+    if error and AUTH_FAILURE.search(f"{error}\n{stderr or ''}"):
         error = f"{error}; {AGY_LOGIN_HINT}"
     usage = env.get("usage") or {}
     return {

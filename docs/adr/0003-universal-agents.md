@@ -11,9 +11,9 @@ Projects may be operated from Antigravity, OpenCode, Codex, Claude Code, and oth
 ## Decision
 
 1. **Canonical rules and portable roles**: `AGENTS.md` is the canonical rule file (imported by `CLAUDE.md` for Claude Code and read directly by OpenCode, Codex, and Antigravity). Role prompts live in `.agents/roles/*.md` with abstract `tier` hints; `scripts/agents/render.py` generates tool targets configured in `.standard.toml` (`claude`, `codex`, optional `antigravity`) and `--check` fails on drift in CI.
-2. **Complementary delegation skill (`skills/delegate/`)**: bounded implementation tasks can be delegated by any orchestrator (Antigravity, OpenCode, Codex, Claude Code, or CLI) to an implementer engine (`opencode`, `codex`, or `claude`) under strict file scopes and sandboxes.
+2. **Complementary delegation skill (`skills/delegate/`)**: bounded implementation tasks can be delegated by any orchestrator (Antigravity, OpenCode, Codex, Claude Code, or CLI) to an implementer engine (`opencode`, `codex`, `claude`, or `agy`) under strict file scopes and sandboxes.
 3. **Clear split of responsibilities**:
-   - `skills/delegate/` owns engine adapters, sandboxing (`bwrap` / Codex permission profile / Claude sandbox settings), check/fix loops, anti-recursion (`DELEGATE_DEPTH`), and `.agent-delegate/` ledger/handoff metrics.
+   - `skills/delegate/` owns engine adapters, sandboxing (`bwrap` for OpenCode and agy / Codex permission profile / Claude sandbox settings), check/fix loops, anti-recursion (`DELEGATE_DEPTH`), and `.agent-delegate/` ledger/handoff metrics.
    - `repo-standard` owns branches/worktrees (`scripts/dev/start.sh`), `Refs #n` and `Co-Authored-By:` validation (`scripts/hooks/commit-msg`, `scripts/check/commits.sh`), PR policy (`scripts/dev/pr.sh`), review tiers (`scripts/check/review_tier.py`), and merge gating (`scripts/dev/finish.sh`).
    - `.standard.toml` defines protected branches (`integration_branch`, `release_branch`), `.agent-scopes.toml` defines optional unit scopes, `docs.py` skips `.agent-delegate/`, and `review_tier.py` classifies `.agent-delegate/*` as `light`.
 

@@ -487,13 +487,72 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(review[0], str(agy))
         review_perms = json.loads(review[review.index("--settings") + 1])["permissions"]
         self.assertIn("write_file(*)", review_perms["deny"])
-        self.assertNotIn("allow", review_perms)
+        self.assertFalse(any(rule.startswith("write_file") for rule in review_perms["allow"]))
+        self.assertIn("change no file", review[-1])
+        self.assertNotIn("edit files", review[-1])
         self.assertNotIn("--conversation", review)
 
         self.assertEqual(engines.agy_model({"model": "gemini-4-carbon-medium", "effort": "high"}), ("gemini-4-carbon-high", None))
         self.assertEqual(engines.agy_model({"model": "gemini-pro-orchestrator", "effort": "high"}), ("gemini-pro-orchestrator", "high"))
         effort_cmd = engines.agy_command("agy", {"model": "gemini-pro-orchestrator", "effort": "low"}, "x", str(self.repo), sandbox=False)
         self.assertEqual(effort_cmd[effort_cmd.index("--effort") + 1], "low")
+
+    def test_failure_kinds_for_agy_and_other_engines(self) -> None:
+        soft = "agy soft-denied command (Bash) in headless mode and exited 0; the unit's settings do not allow it"
+        self.assertEqual(delegate.classify_failure(soft), "denied")
+        self.assertEqual(delegate.classify_failure("a tool was auto-denied; connection reset"), "denied")
+        self.assertEqual(delegate.classify_failure("conversation 7d36 not found"), "session")
+        self.assertEqual(delegate.classify_failure("could not find conversation abc"), "session")
+        self.assertEqual(delegate.classify_failure("session ses_1 not found"), "session")
+        # A conversation that merely mentions an unknown tool is not a lost session, for any engine.
+        self.assertEqual(delegate.classify_failure("the conversation has an unknown tool"), "other")
+        self.assertEqual(delegate.classify_failure("authentication failed or timed out"), "auth")
+        self.assertEqual(delegate.classify_failure("Please sign in to continue"), "auth")
+        self.assertIs(dict(delegate.FAILURE_KINDS)["auth"], engines.AUTH_FAILURE)
+        self.assertEqual(delegate.classify_failure("429 rate limit"), "transient")
+
+    def test_agy_read_only_commands_and_check_rule(self) -> None:
+        perms = engines.agy_settings(str(self.repo), check="python3 -m unittest -q")["permissions"]
+        expected = [f"command({c})" for c in engines.AGY_READ_COMMANDS] + ["command(python3 -m unittest -q)"]
+        self.assertEqual(perms["allow"], expected)
+        for c in ("git status", "git diff", "git log", "git show", "git ls-files", "git grep", "ls", "cat", "head", "tail", "wc", "find", "grep", "rg"):
+            self.assertIn(f"command({c})", perms["allow"])
+        for rule in ("command(git commit)", "command(git push)", "mcp(*)", "read_url(*)"):
+            self.assertIn(rule, perms["deny"])
+            self.assertNotIn(rule, perms["allow"])
+        self.assertTrue(any("-(exec|" in r for r in perms["deny"]))
+        self.assertTrue(any("--pre" in r for r in perms["deny"]))
+        # A check with parentheses gets no rule: it could end agy's action(target) early and allow a shorter prefix.
+        paren = "python3 -c 'import app; assert app.f(1) == 2'"
+        self.assertIsNone(engines.agy_check_rule(paren))
+        self.assertIsNone(engines.agy_check_rule("make test\nrm -rf src"))
+        paren_perms = engines.agy_settings(str(self.repo), check=paren)["permissions"]
+        self.assertFalse(any("assert" in r for r in paren_perms["allow"]))
+        note = engines.agy_rules(paren)
+        self.assertIn("not the check", note)
+        self.assertIn("`git diff`", note)
+
+    def test_agy_token_file_is_found_and_bound_read_only(self) -> None:
+        home = self.tmp / "tokhome"
+        state = home / ".gemini/antigravity-cli"
+        (state / "conversations").mkdir(parents=True)
+        (state / "settings.json").write_text('{"refresh_token_note": 1}')
+        (state / "conversations/c.pb").write_text("refresh_token")
+        self.assertEqual(engines.agy_token_files(str(home), env={}), [])
+        token = state / "oauth_creds.json"
+        token.write_text('{"access_token": "a", "refresh_token": "r"}')
+        self.assertEqual(engines.agy_token_files(str(home), env={}), [str(token)])
+        self.assertEqual(engines.agy_token_files(str(home), env={"DELEGATE_AGY_TOKEN_FILE": "missing"}), [])
+        cmd = engines.agy_command("agy", {"model": "gemini-4-hydrogen-low"}, "x", str(self.repo), home=str(home))
+        start = cmd.index("agy", 1)
+        prefix = cmd[:start]
+        state_bind = next(i for i, t in enumerate(prefix) if t == "--bind" and prefix[i + 1] == str(state))
+        token_ro = next(i for i, t in enumerate(prefix) if t == "--ro-bind" and prefix[i + 1] == str(token))
+        self.assertGreater(token_ro, state_bind)
+        deny = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]["deny"]
+        self.assertIn(f"read_file({token})", deny)
+        unsandboxed = engines.agy_command("agy", {"model": "m"}, "x", str(self.repo), sandbox=False, home=str(home))
+        self.assertNotIn(f"read_file({token})", unsandboxed[unsandboxed.index("--settings") + 1])
 
     def test_parse_agy_events_envelope_soft_deny_and_errors(self) -> None:
         ok = json.dumps(
@@ -1293,6 +1352,64 @@ class DelegateFlowTest(unittest.TestCase):
         proc0 = self._delegate(exit_zero, "--no-sandbox", "--json")
         self.assertEqual(proc0.returncode, 1, proc0.stderr)
         self.assertIn("not recognized", json.loads(proc0.stdout)["error"])
+
+    def test_agy_sandboxed_env_forces_file_token_and_strips_host_secrets(self) -> None:
+        captured: list[dict] = []
+        envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
+
+        def fake_run_engine(cmd, cwd, timeout=None, env=None):
+            captured.append({"cmd": cmd, "env": dict(env)})
+            return 0, envelope, "", False
+
+        home = self.tmp / "envhome"
+        state = home / ".gemini/antigravity-cli"
+        state.mkdir(parents=True)
+        prompt = self.tmp / "agy-env.md"
+        prompt.write_text("Review only.\n")
+        host = {
+            "HOME": str(home),
+            "AGY_BIN": "/opt/agy/bin/agy",
+            "GH_TOKEN": "ghp_host",
+            "GITHUB_TOKEN": "ghp_host2",
+            "SSH_AUTH_SOCK": "/run/user/1000/ssh-agent.socket",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            "DELEGATE_ROUTING": "/nonexistent/delegate/routing.toml",
+            "DELEGATE_TIERS": "/nonexistent/delegate/tiers.json",
+        }
+        argv = ["easy", "--engine", "agy", "--read-only", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        which = lambda name: "/usr/bin/bwrap" if name == "bwrap" else None  # noqa: E731
+
+        def main_once() -> tuple[int, str]:
+            err = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, host),
+                mock.patch.object(delegate, "run_engine", fake_run_engine),
+                mock.patch.object(delegate.shutil, "which", which),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+                mock.patch("sys.stderr", err),
+            ):
+                for key in ("DELEGATE_DEPTH", "DELEGATE_ACTIVE", "DELEGATE_AGY_TOKEN_FILE"):
+                    os.environ.pop(key, None)
+                return delegate.main(list(argv)), err.getvalue()
+
+        # No file token yet: the sandboxed run refuses with the login hint before starting agy.
+        code, err = main_once()
+        self.assertEqual(code, 3)
+        self.assertIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login", err)
+        self.assertEqual(captured, [])
+
+        (state / "token.json").write_text('{"refresh_token": "r"}')
+        code, err = main_once()
+        self.assertEqual(code, 0, err)
+        cmd, env = captured[0]["cmd"], captured[0]["env"]
+        self.assertEqual(cmd[0], "/usr/bin/bwrap")
+        ro = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--ro-bind"]
+        self.assertIn(str(state / "token.json"), ro)
+        self.assertIn("change no file", cmd[-1])
+        self.assertEqual(env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
+        self.assertEqual(env.get("AGY_CLI_DISABLE_AUTO_UPDATE"), "1")
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "DELEGATE_GH_TOKEN", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS"):
+            self.assertNotIn(key, env)
 
     def test_agy_write_outside_scope_fails_with_exit_4(self) -> None:
         (self.repo / "other.txt").write_text("base\n")

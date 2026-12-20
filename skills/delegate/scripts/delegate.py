@@ -441,12 +441,18 @@ TIMEOUT_PROMPT = (
     "completes it, without starting anything new, then report as before."
 )
 FAILURE_KINDS = [
+    # why: a soft-denied tool (agy) fails the same way on every retry or model, so it is never retried
+    ("denied", re.compile(r"soft-denied|auto-denied", re.IGNORECASE)),
     (
         "session",
-        re.compile(r"(session|conversation).{0,40}(not found|invalid|no such|does not exist|unknown)", re.IGNORECASE),
+        re.compile(
+            r"session.{0,40}(not found|invalid|no such|does not exist|unknown)"
+            r"|conversation \S+ (not found|does not exist)|could not find conversation",
+            re.IGNORECASE,
+        ),
     ),
     # why: a sign-in failure never heals by retrying; agy reports it as "authentication failed or timed out"
-    ("auth", re.compile(r"authentication (required|failed)|not signed in", re.IGNORECASE)),
+    ("auth", engines.AUTH_FAILURE),
     ("limit", re.compile(r"free.?limit|usage limit|quota|insufficient|billing|credit", re.IGNORECASE)),
     (
         "transient",
@@ -733,6 +739,13 @@ def engine_builders(a, cwd: str, unit_scope, check: str | None, explore: bool, m
             print(
                 f"{NAME}: bwrap (bubblewrap) not found; it holds an agy run to its scope. "
                 "Install it, or pass --no-sandbox to rely on the post-run guard only",
+                file=sys.stderr,
+            )
+            return 3
+        if not a.dry_run and not a.no_sandbox and not engines.agy_token_files():
+            print(
+                f"{NAME}: no agy file token in ~/.gemini/antigravity-cli; {engines.AGY_LOGIN_HINT} "
+                "(or point DELEGATE_AGY_TOKEN_FILE at it), or pass --no-sandbox to use the keyring",
                 file=sys.stderr,
             )
             return 3
