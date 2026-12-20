@@ -982,9 +982,9 @@ def execute(a, spec, prompt, cwd, ledger_root, unit_scope, check, replay_of=None
                         file=sys.stderr,
                     )
         finally:
-            for path in (stage, box.path if box is not None else None):
-                if path is not None:
-                    shutil.rmtree(path, ignore_errors=True)
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)
+            engines.agy_box_remove(box.path if box is not None else None)
             if mask_file is not None:
                 try:
                     os.unlink(mask_file)

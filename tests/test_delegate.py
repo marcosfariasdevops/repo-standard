@@ -1081,6 +1081,30 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertTrue(any(p.startswith("brain/c1 (a symlink") for p in problems), problems)
         self.assertTrue(any(p.startswith("conversations/c1.db (a symlink") for p in problems), problems)
 
+    def test_agy_copy_back_refuses_dirs_a_run_made_unreadable_and_the_box_still_goes(self) -> None:
+        for mode in (0o111, 0o311, 0o000):
+            with self.subTest(mode=oct(mode)):
+                home, state = self._agy_home(f"chmodhome-{mode:o}")
+                box = self._box(home)
+                root = Path(box.path)
+                _write_conversation(root / "conversations/c1.db", ["x"])
+                hidden = root / "brain/c1/x"
+                hidden.mkdir(parents=True)
+                (hidden / "hooks.json").write_text("{}")
+                os.chmod(hidden, mode)
+                # A read-only dir with a plant: still listed, still refused.
+                (root / "brain/c1/ro").mkdir()
+                (root / "brain/c1/ro/plugin.json").write_text("{}")
+                os.chmod(root / "brain/c1/ro", 0o555)
+                box.session = "c1"
+                problems = engines.agy_box_problems(box)
+                self.assertTrue(any(p.startswith("brain/c1/x (") for p in problems), problems)
+                self.assertTrue(any(p.startswith("brain/c1/ro/plugin.json (") for p in problems), problems)
+                self.assertEqual(engines.agy_copy_back(box), ([], problems, []))
+                self.assertEqual(os.listdir(state / "brain"), [])
+                engines.agy_box_remove(box.path)
+                self.assertFalse(os.path.lexists(box.path))
+
     def test_agy_copy_back_refuses_a_db_that_is_not_valid_sqlite(self) -> None:
         home, state = self._agy_home("corrupthome")
         box = self._box(home)
@@ -1355,6 +1379,9 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual((removed, left), ([], [str(brain / "run.sh")]))
         self.assertIsNotNone(where)
         self.assertEqual((Path(where) / "brain/run.sh").read_text(), "#!/bin/sh\n")
+        # The note names the quarantine dir even when the stuck copy is the only entry in it.
+        self.assertEqual(delegate._quarantine_note(removed, where), f"copies in {where}")
+        self.assertEqual(delegate._quarantine_note(["a"], where), f"a; moved to {where}")
 
     def test_agy_quarantine_never_acts_outside_the_writable_state_dirs(self) -> None:
         home = self.tmp / "outsidehome"

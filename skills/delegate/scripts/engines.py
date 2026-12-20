@@ -1229,7 +1229,7 @@ def agy_box_open(home: str | None = None, env: dict | None = None, session: str 
         if session:
             _agy_stage_conversation(box, session)
     except BaseException:
-        shutil.rmtree(path, ignore_errors=True)
+        agy_box_remove(path)
         raise
     return box
 
@@ -1259,6 +1259,44 @@ def _agy_stage_conversation(box: AgyBox, conv: str) -> None:
         for fd in (conv_fd, box_fd, state_fd):
             if fd is not None:
                 os.close(fd)
+
+
+def agy_box_remove(path: str | None) -> None:
+    """Remove a box, first giving the owner rwx back on every directory a run chmod-ed (0111, 0555) in it.
+
+    why: shutil.rmtree cannot list or empty such a directory; the engine is dead and the box is 0700, so no one
+    can swap an entry between the lstat and the chmod.
+    """
+    if not path:
+        return
+
+    def unlock(dir_fd: int, depth: int = 0) -> None:
+        if depth > AGY_BOX_MAX_DEPTH:
+            return
+        for name in os.listdir(dir_fd):
+            try:
+                if not stat.S_ISDIR(os.lstat(name, dir_fd=dir_fd).st_mode):
+                    continue
+                os.chmod(name, 0o700, dir_fd=dir_fd)
+                child = _agy_open_dir(name, dir_fd)
+            except OSError:
+                continue
+            try:
+                unlock(child, depth + 1)
+            finally:
+                os.close(child)
+
+    try:
+        os.chmod(path, 0o700)
+        fd = _agy_open_dir(path)
+    except OSError:
+        fd = None
+    if fd is not None:
+        try:
+            unlock(fd)
+        finally:
+            os.close(fd)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def _agy_snapshot(box: AgyBox, dest: str) -> list[str]:
