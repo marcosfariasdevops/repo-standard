@@ -928,16 +928,16 @@ def agy_suspects(home: str | None = None) -> dict[str, list[int]]:
         root = os.path.join(state, name)
         if os.path.islink(root) or not os.path.isdir(root):
             continue
-        for dirpath, dirnames, filenames in os.walk(root):
+        # why: fwalk opens each directory through its parent's fd and never descends into a symlink, even one
+        # swapped in for a directory during the walk, so the scan never leaves the state dir
+        for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False):
             for entry in dirnames + filenames:
-                path = os.path.join(dirpath, entry)
                 try:
-                    st = os.lstat(path)
+                    st = os.lstat(entry, dir_fd=dirfd)
                 except OSError:
                     continue  # why: host agy renames and removes files here while the run is scanned
                 if _agy_suspect(entry, st):
-                    found[path] = _agy_key(st)
-            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+                    found[os.path.join(dirpath, entry)] = _agy_key(st)
     return found
 
 
@@ -964,54 +964,124 @@ def _agy_private_dirs(path: str, home: str | None = None) -> None:
         os.chmod(level, 0o700)
 
 
-def _agy_move(path: str, dest: str) -> None:
-    """Rename `path` to `dest`; across filesystems copy it (symlinks as links, mode kept), then delete it."""
+def _agy_open_dir(path: str, dir_fd: int | None = None) -> int:
+    """An fd for the directory `path` (relative to `dir_fd`), failing if its last component is a symlink."""
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+
+
+def _agy_open_parent(state_fd: int, rel: str) -> tuple[int, str]:
+    """Open the parent of `rel` (relative to agy's state dir) one level at a time without following symlinks.
+
+    Returns (parent fd, entry name). `rel` must lie inside one of AGY_RW_DIRS; a parent that is a symlink or
+    gone raises OSError, so nothing outside the state dir is ever reached through it.
+    """
+    parts = rel.split(os.sep)
+    if len(parts) < 2 or parts[0] not in AGY_RW_DIRS or any(p in ("", os.curdir, os.pardir) for p in parts):
+        raise OSError(errno.EINVAL, "not inside a writable agy state dir", rel)
+    fd = os.dup(state_fd)
     try:
-        os.rename(path, dest)
+        for part in parts[:-1]:
+            child = _agy_open_dir(part, fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, parts[-1]
+
+
+def _agy_move(src_fd: int, name: str, dst_fd: int, dest: str) -> None:
+    """Rename `name` in `src_fd` to `dest` in `dst_fd`; across filesystems copy it (symlinks as links, mode
+    and mtime kept, links never followed), then delete it."""
+    try:
+        os.rename(name, dest, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
         return
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
-    st = os.lstat(path)
+    st = os.lstat(name, dir_fd=src_fd)
     if stat.S_ISLNK(st.st_mode):
-        os.symlink(os.readlink(path), dest)
+        os.symlink(os.readlink(name, dir_fd=src_fd), dest, dir_fd=dst_fd)
     elif stat.S_ISREG(st.st_mode):
-        shutil.copy2(path, dest, follow_symlinks=False)
+        src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=src_fd)
+        try:
+            dst = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dst_fd)
+            try:
+                with os.fdopen(src, "rb", closefd=False) as fin, os.fdopen(dst, "wb", closefd=False) as fout:
+                    shutil.copyfileobj(fin, fout)
+                os.fchmod(dst, stat.S_IMODE(st.st_mode))
+                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+            finally:
+                os.close(dst)
+        finally:
+            os.close(src)
     else:
-        raise OSError(errno.EXDEV, "cannot copy a special file across filesystems", path)
-    os.unlink(path)
+        raise OSError(errno.EXDEV, "cannot copy a special file across filesystems", name)
+    os.unlink(name, dir_fd=src_fd)
 
 
-def agy_quarantine(paths: list[str], home: str | None = None) -> str:
-    """Move `paths` out of agy's state into a fresh quarantine dir (every level 0700), which nothing loads.
+def agy_quarantine(paths: list[str], home: str | None = None, target: str | None = None) -> str:
+    """Move `paths` out of agy's state into a quarantine dir (every level 0700), which nothing loads.
 
-    Returns that dir. An entry that can be neither moved nor copied is deleted, so it never stays where host agy
-    loads it.
+    Returns that dir, `target` or a fresh one. Each entry is reached through directory fds opened without
+    following symlinks, so a parent swapped for a symlink after the scan is skipped (agy_scan_persisted's next
+    pass finds the symlink itself) and the move or delete never acts on a path outside the state dir. An entry
+    that can be neither moved nor copied is deleted, so it never stays where host agy loads it.
     """
     state = agy_state_dir(home)
     stamp = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}-{time.monotonic_ns() % 1000000}"
-    target = agy_delegate_dir(home, os.path.join("quarantine", stamp))
-    for path in paths:
-        dest = os.path.join(target, os.path.relpath(path, state))
-        try:
-            _agy_private_dirs(os.path.dirname(dest), home)
-            _agy_move(path, dest)
-        except OSError:
+    target = target or agy_delegate_dir(home, os.path.join("quarantine", stamp))
+    try:
+        state_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return target
+    try:
+        for path in paths:
+            rel = os.path.relpath(path, state)
             try:
-                os.unlink(path)
+                parent, name = _agy_open_parent(state_fd, rel)
             except OSError:
-                pass
+                continue
+            try:
+                dest = os.path.join(target, rel)
+                try:
+                    _agy_private_dirs(os.path.dirname(dest), home)
+                    dest_fd = _agy_open_dir(os.path.dirname(dest))
+                    try:
+                        _agy_move(parent, name, dest_fd, os.path.basename(dest))
+                    finally:
+                        os.close(dest_fd)
+                except OSError:
+                    try:
+                        os.unlink(name, dir_fd=parent)
+                    except OSError:
+                        pass
+            finally:
+                os.close(parent)
+    finally:
+        os.close(state_fd)
     return target
+
+
+AGY_SCAN_PASSES = 3
 
 
 def agy_scan_persisted(home: str | None = None, baseline: dict | None = None) -> tuple[list[str], str | None]:
     """Quarantine the suspect entries a run left in the writable state dirs; return (paths, quarantine dir).
 
     `baseline` is agy_suspects() taken before the run: entries in it, unchanged at the same path, were there
-    before the run (host agy's own) and stay. Idempotent.
+    before the run (host agy's own) and stay. Rescans until a pass finds nothing new (at most AGY_SCAN_PASSES),
+    so a directory swapped for a symlink between scan and move is caught as the symlink it became. Idempotent.
     """
-    bad = agy_find_persisted(home, baseline)
-    return bad, (agy_quarantine(bad, home) if bad else None)
+    found: list[str] = []
+    where = None
+    for _ in range(AGY_SCAN_PASSES):
+        bad = [path for path in agy_find_persisted(home, baseline) if path not in found]
+        if not bad:
+            break
+        where = agy_quarantine(bad, home, where)
+        found += bad
+    return sorted(found), where
 
 
 AGY_JOURNAL = re.compile(r"run-\d+-\d+\.json")

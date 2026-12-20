@@ -897,6 +897,64 @@ class EnginesAdapterTest(unittest.TestCase):
         engines.agy_journal_close(journal)
         self.assertEqual(stat.S_IMODE(os.stat(root / "runs").st_mode), 0o700)
 
+    def test_agy_quarantine_survives_a_parent_swapped_for_a_symlink(self) -> None:
+        home = self.tmp / "swaphome"
+        brain = home / ".gemini/antigravity-cli/brain"
+        (brain / "c1").mkdir(parents=True)
+        (brain / "c1/hooks.json").write_text('{"plant": 1}')
+        # A host directory outside the state dir with an entry of the same name the move must never touch.
+        outside = home / "host"
+        outside.mkdir()
+        (outside / "hooks.json").write_text("host")
+        real_find = engines.agy_find_persisted
+        swapped = []
+
+        def racing_find(*args, **kwargs):
+            found = real_find(*args, **kwargs)
+            if not swapped:
+                # A concurrent sandboxed run swaps the parent for a symlink between the scan and the move.
+                os.rename(brain / "c1", brain / "c1-moved")
+                os.symlink(str(outside), brain / "c1")
+                swapped.append(True)
+            return found
+
+        with mock.patch.object(engines, "agy_find_persisted", side_effect=racing_find):
+            bad, where = engines.agy_scan_persisted(str(home), baseline={})
+        self.assertEqual((outside / "hooks.json").read_text(), "host")
+        self.assertEqual(os.listdir(outside), ["hooks.json"])
+        # The next pass catches the symlink itself and the plant at its new path.
+        for path in (brain / "c1", brain / "c1-moved/hooks.json"):
+            self.assertIn(str(path), bad)
+            self.assertFalse(os.path.lexists(path), path)
+        self.assertEqual((Path(where) / "brain/c1-moved/hooks.json").read_text(), '{"plant": 1}')
+        self.assertEqual(os.readlink(Path(where) / "brain/c1"), str(outside))
+        self.assertEqual(engines.agy_scan_persisted(str(home), baseline={}), ([], None))
+
+    def test_agy_quarantine_never_acts_outside_the_writable_state_dirs(self) -> None:
+        home = self.tmp / "outsidehome"
+        state = home / ".gemini/antigravity-cli"
+        (state / "brain").mkdir(parents=True)
+        victims = [home / "host/hooks.json", state / "settings.json", state / "bin/agy"]
+        for victim in victims:
+            victim.parent.mkdir(parents=True, exist_ok=True)
+            victim.write_text("keep")
+        paths = [str(v) for v in victims] + [str(state / "brain/../settings.json")]
+        engines.agy_quarantine(paths, str(home))
+        for victim in victims:
+            self.assertEqual(victim.read_text(), "keep", victim)
+
+    def test_agy_scan_does_not_follow_a_directory_symlink(self) -> None:
+        home = self.tmp / "walkhome"
+        brain = home / ".gemini/antigravity-cli/brain"
+        brain.mkdir(parents=True)
+        outside = home / "host"
+        outside.mkdir()
+        (outside / "hooks.json").write_text("host")
+        os.symlink(str(outside), brain / "c1")
+        self.assertEqual(sorted(engines.agy_suspects(str(home))), [str(brain / "c1")])
+        engines.agy_scan_persisted(str(home), baseline={})
+        self.assertEqual((outside / "hooks.json").read_text(), "host")
+
     def test_agy_quarantine_copies_across_filesystems(self) -> None:
         home = self.tmp / "exdevhome"
         brain = home / ".gemini/antigravity-cli/brain/c0"
@@ -908,7 +966,7 @@ class EnginesAdapterTest(unittest.TestCase):
         real_rename = os.rename
 
         def rename(src, dst, *args, **kwargs):
-            if "quarantine" in str(dst):
+            if kwargs.get("dst_dir_fd") is not None:  # why: every quarantine move goes through dir fds
                 raise OSError(errno.EXDEV, "Invalid cross-device link")
             return real_rename(src, dst, *args, **kwargs)
 
@@ -2257,7 +2315,7 @@ class DelegateFlowTest(unittest.TestCase):
         real = os.lstat
 
         def racing(path, *args, **kwargs):
-            if str(path) == str(hooks):
+            if str(path) == hooks.name and kwargs.get("dir_fd") is not None:
                 raise FileNotFoundError(path)
             return real(path, *args, **kwargs)
 
