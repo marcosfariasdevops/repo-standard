@@ -462,8 +462,9 @@ class EnginesAdapterTest(unittest.TestCase):
         start = cmd.index(str(agy), 1)
         prefix, body = cmd[:start], cmd[start:]
         self.assertIn(str(home), [prefix[i + 1] for i, t in enumerate(prefix) if t == "--tmpfs"])
+        self.assertIn(str(state), [prefix[i + 1] for i, t in enumerate(prefix) if t == "--tmpfs"])
         binds = [prefix[i + 1] for i, t in enumerate(prefix) if t == "--bind"]
-        self.assertIn(str(state), binds)
+        self.assertNotIn(str(state), binds)
         self.assertNotIn(str(home / ".local/share/opencode"), binds)
         self.assertTrue(all(".gemini/config" not in t for t in prefix))
         self.assertIn(str(bin_dir), [prefix[i + 1] for i, t in enumerate(prefix) if t == "--ro-bind"])
@@ -544,7 +545,7 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertIn("not the check", note)
         self.assertIn("`git diff`", note)
         self.assertNotIn("`rg`", note)
-    def test_agy_token_copy_is_bound_and_cleaned(self) -> None:
+    def test_agy_state_stage_and_tmpfs_layout(self) -> None:
         home = self.tmp / "tokhome"
         state = home / ".gemini/antigravity-cli"
         (state / "conversations").mkdir(parents=True)
@@ -568,36 +569,51 @@ class EnginesAdapterTest(unittest.TestCase):
             engines.agy_token_files(str(home), env={"DELEGATE_AGY_TOKEN_FILE": "oauth_creds.json"}), [str(legacy)]
         )
 
-        tmp, binds = engines.agy_token_copy([str(token)])
-        copy = binds[0][0]
-        self.assertEqual(binds, [(copy, str(token))])
-        self.assertEqual(stat.S_IMODE(os.stat(tmp).st_mode), 0o700)
+        (state / "conversations").mkdir(exist_ok=True)
+        (state / "conversation_summaries.db").write_text("db")
+        (state / "log").mkdir()
+        os.symlink("log/cli.log", state / "cli.log")
+        (state / "huge.pb").write_bytes(b"x" * (engines.AGY_STAGE_MAX_BYTES + 1))
+        stage = engines.agy_state_stage(str(home), [str(token)])
+        self.addCleanup(shutil.rmtree, stage, True)
+        self.assertEqual(stat.S_IMODE(os.stat(stage).st_mode), 0o700)
+        self.assertFalse(_is_inside(stage, str(home)))
+        staged = sorted(os.listdir(stage))
+        # Regular top-level files are copied; dirs, the SQLite db, symlinks and oversized files are not.
+        self.assertEqual(staged, sorted([engines.AGY_TOKEN_NAME, "oauth_creds.json", "settings.json"]))
+        copy = os.path.join(stage, engines.AGY_TOKEN_NAME)
         self.assertEqual(stat.S_IMODE(os.stat(copy).st_mode), 0o600)
         self.assertEqual(Path(copy).read_text(), token.read_text())
-        self.assertFalse(_is_inside(copy, str(home)))
 
-        cmd = engines.agy_command("agy", {"model": "gemini-4-hydrogen-low"}, "x", str(self.repo), home=str(home), token_binds=binds)
-        prefix = cmd[: cmd.index("agy", 1)]
-        state_bind = next(i for i, t in enumerate(prefix) if t == "--bind" and prefix[i + 1] == str(state))
-        copy_bind = next(i for i, t in enumerate(prefix) if t == "--bind" and prefix[i + 1] == copy)
-        self.assertGreater(copy_bind, state_bind)
-        self.assertEqual(prefix[copy_bind + 2], str(token))
-        # The real token file is never a mount source.
-        self.assertFalse(any(prefix[i + 1] == str(token) for i, t in enumerate(prefix) if t in ("--bind", "--ro-bind")))
+        cmd = engines.agy_command("agy", {"model": "gemini-4-hydrogen-low"}, "x", str(self.repo), home=str(home), stage=stage)
+        start = cmd.index("/bin/sh")
+        prefix, body = cmd[:start], cmd[start:]
+        tmpfs = [i for i, t in enumerate(prefix) if t == "--tmpfs" and prefix[i + 1] == str(state)]
+        self.assertEqual(len(tmpfs), 1)
+        binds = [(prefix[i + 1], prefix[i + 2], i) for i, t in enumerate(prefix) if t in ("--bind", "--ro-bind")]
+        bound = {src: (dst, i) for src, dst, i in binds}
+        for name in ("conversations", "log", "conversation_summaries.db"):
+            path = str(state / name)
+            self.assertEqual(bound[path][0], path)
+            self.assertGreater(bound[path][1], tmpfs[0])
+        # The real token, or any token copy, is never a mount: it lands as a regular file in the tmpfs.
+        self.assertFalse(any(engines.AGY_TOKEN_NAME in src or engines.AGY_TOKEN_NAME in dst for src, dst, _ in binds))
+        self.assertNotIn(str(state / "settings.json"), bound)
+        self.assertEqual(bound[stage][0], engines.agy_stage_path(str(home)))
+        self.assertEqual(prefix[bound[stage][1]], "--ro-bind")
+        sym = prefix.index("--symlink")
+        self.assertEqual(prefix[sym + 1 : sym + 3], ["log/cli.log", str(state / "cli.log")])
+        self.assertEqual(body[:2], ["/bin/sh", "-c"])
+        self.assertIn("cp -a", body[2])
+        self.assertEqual(body[4:7], [engines.agy_stage_path(str(home)), str(state), "agy"])
         deny = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]["deny"]
         self.assertIn(f"read_file({token})", deny)
-        unsandboxed = engines.agy_command("agy", {"model": "m"}, "x", str(self.repo), sandbox=False, token_binds=binds)
-        self.assertNotIn(copy, unsandboxed)
+        self.assertIn(f"read_file({engines.agy_stage_path(str(home))}/{engines.AGY_TOKEN_NAME})", deny)
+        unsandboxed = engines.agy_command("agy", {"model": "m"}, "x", str(self.repo), sandbox=False, stage=stage)
+        self.assertEqual(unsandboxed[0], "agy")
+        self.assertNotIn(stage, unsandboxed)
         self.assertNotIn(f"read_file({token})", unsandboxed[unsandboxed.index("--settings") + 1])
 
-        before = engines.agy_state_snapshot(binds)
-        stray = state / f"{engines.AGY_TOKEN_NAME}.tmp123"
-        stray.write_text("leftover")
-        engines.agy_token_cleanup(tmp, binds, before)
-        self.assertFalse(os.path.exists(tmp))
-        self.assertFalse(stray.exists())
-        self.assertTrue(token.exists())
-        self.assertTrue((state / "settings.json").exists())
     def test_parse_agy_events_envelope_soft_deny_and_errors(self) -> None:
         ok = json.dumps(
             {
@@ -1309,7 +1325,8 @@ class DelegateFlowTest(unittest.TestCase):
         line = proc.stdout.strip()
         self.assertIn("bwrap ", line)
         self.assertIn(f"--tmpfs {home} ", line)
-        self.assertIn(f"--bind {home}/.gemini/antigravity-cli {home}/.gemini/antigravity-cli", line)
+        self.assertIn(f"--tmpfs {home}/.gemini/antigravity-cli", line)
+        self.assertNotIn(f"--bind {home}/.gemini/antigravity-cli {home}/.gemini/antigravity-cli", line)
         self.assertNotIn(".ssh", line)
         self.assertIn(f"{fake} --output-format json --mode accept-edits", line)
         self.assertTrue(line.endswith("-p <handoff>"))
@@ -1402,8 +1419,8 @@ class DelegateFlowTest(unittest.TestCase):
         envelope = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {}})
 
         def fake_run_engine(cmd, cwd, timeout=None, env=None):
-            copies = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--bind" and "delegate-agy-token-" in cmd[i + 1]]
-            captured.append({"cmd": cmd, "env": dict(env), "copies_exist": [os.path.exists(c) for c in copies]})
+            stages = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--ro-bind" and "delegate-agy-stage-" in cmd[i + 1]]
+            captured.append({"cmd": cmd, "env": dict(env), "stages": stages, "staged": [sorted(os.listdir(s)) for s in stages]})
             return 0, envelope, "", False
 
         base = {
@@ -1461,12 +1478,12 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         cmd, env = captured[0]["cmd"], captured[0]["env"]
         self.assertEqual(cmd[0], "/usr/bin/bwrap")
-        binds = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "--bind"]
-        copy = next(src for src, dst in binds if dst == str(token))
-        self.assertNotEqual(copy, str(token))
-        self.assertIn("delegate-agy-token-", copy)
-        self.assertEqual(captured[0]["copies_exist"], [True])
-        self.assertFalse(os.path.exists(copy))  # removed after the run
+        binds = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok in ("--bind", "--ro-bind")]
+        self.assertFalse(any(str(token) in (src, dst) for src, dst in binds))
+        self.assertEqual(len(captured[0]["stages"]), 1)
+        stage = captured[0]["stages"][0]
+        self.assertEqual(captured[0]["staged"], [[engines.AGY_TOKEN_NAME]])
+        self.assertFalse(os.path.exists(stage))  # removed after the run
         self.assertTrue(token.exists())
         self.assertIn("change no file", cmd[-1])
         self.assertEqual(env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
