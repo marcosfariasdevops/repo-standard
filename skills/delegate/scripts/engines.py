@@ -115,11 +115,17 @@ def make_mask_file() -> str:
     return path
 
 
-def make_empty_mcp_file() -> str:
-    """A read-only `{"mcpServers": {}}` file to bind over a workspace mcp_config.json (agy denies mcp(*))."""
+AGY_WORKSPACE_MASKS = (
+    (".agents/mcp_config.json", '{"mcpServers": {}}\n'),
+    (".agents/hooks.json", "{}\n"),
+)
+
+
+def make_empty_mcp_file(content: str = '{"mcpServers": {}}\n') -> str:
+    """A read-only file holding an empty config, to bind over a workspace mcp_config.json or hooks.json."""
     fd, path = tempfile.mkstemp(prefix="delegate-mcp-")
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write('{"mcpServers": {}}\n')
+        handle.write(content)
     os.chmod(path, 0o444)
     atexit.register(_remove_quietly, path)
     return path
@@ -1196,6 +1202,35 @@ def agy_settings(
     }
 
 
+def agy_workspace_masks(cwd: str) -> list[str]:
+    """bwrap args hiding every workspace `.agents/mcp_config.json` and `.agents/hooks.json` agy would load.
+
+    why: with `trustedWorkspaces = []` agy 1.6.1 print mode still starts the MCP servers and runs the hooks of
+    the `.agents` directory of the cwd and of every ancestor directory (live-tested), while settings only
+    deny mcp(*). An empty read-only file is bound over each existing one.
+    """
+    args: list[str] = []
+    seen: set[str] = set()
+    # why: agy works from the physical cwd, delegate keeps a symlinked --cwd as given; walk both chains
+    for start in dict.fromkeys((os.path.abspath(cwd), os.path.realpath(cwd))):
+        directory = start
+        while True:
+            for rel, content in AGY_WORKSPACE_MASKS:
+                path = os.path.join(directory, rel)
+                if not os.path.isfile(path):
+                    continue
+                # why: bwrap cannot mount on a symlink; bind over what it resolves to
+                real = os.path.realpath(path)
+                if real not in seen:
+                    seen.add(real)
+                    args += ["--ro-bind", make_empty_mcp_file(content), real]
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
+    return args
+
+
 def agy_command(
     agy: str,
     spec: dict,
@@ -1262,11 +1297,7 @@ def agy_command(
     if stage:
         # why: cp -a keeps the 0600 copies; they land as regular files on the state tmpfs, never as mounts
         cmd = ["/bin/sh", "-c", '/bin/cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "delegate-agy", agy_stage_path(home), state] + cmd
-    # why: print mode loads <cwd>/.agents/mcp_config.json while settings deny mcp(*); hide its servers
-    mcp = os.path.join(cwd, ".agents", "mcp_config.json")
-    if os.path.isfile(mcp):
-        prefix += ["--ro-bind", make_empty_mcp_file(), mcp]
-    return prefix + cmd
+    return prefix + agy_workspace_masks(cwd) + cmd
 
 
 def _agy_envelope(stdout: str) -> dict | None:
