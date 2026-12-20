@@ -232,8 +232,8 @@ def load_mcp(root: Path) -> tuple[dict | None, str | None]:
     if not path.is_file():
         return None, None
     try:
-        data = json.loads(path.read_text())
-    except ValueError as exc:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
         return None, f"{MCP_FILE} is not valid JSON ({exc}); left untouched"
     servers = data.get("mcpServers", {}) if isinstance(data, dict) else None
     if not isinstance(servers, dict):
@@ -244,7 +244,8 @@ def load_mcp(root: Path) -> tuple[dict | None, str | None]:
 def mcp_problems(root: Path, entry: dict | None) -> list[str]:
     data, problem = load_mcp(root)
     if problem:
-        return [problem]
+        # why: with the target off the file is the user's own; --check runs in every downstream repo
+        return [problem] if entry is not None else []
     current = (data or {}).get("mcpServers", {}).get(MCP_KEY)
     if entry is not None and data is None:
         return [f"missing {MCP_FILE}; run: python3 scripts/agents/render.py --write"]
@@ -257,7 +258,8 @@ def write_mcp(root: Path, entry: dict | None) -> None:
     """Add, update or remove only the `run_check` key; every other key and server stays as the user wrote it."""
     data, problem = load_mcp(root)
     if problem:
-        print(f"agents: {problem}")
+        if entry is not None:
+            print(f"agents: {problem}")
         return
     path = root / MCP_FILE
     if entry is not None:
@@ -270,8 +272,11 @@ def write_mcp(root: Path, entry: dict | None) -> None:
             return
     else:
         return
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    if path.is_file() and path.read_text(encoding="utf-8") == text:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    path.write_text(text, encoding="utf-8")
 
 
 def rule_name(path: str) -> str:

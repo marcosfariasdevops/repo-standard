@@ -230,6 +230,50 @@ class NewRepoTest(unittest.TestCase):
         self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
         self.assertFalse(path.exists())
 
+    def test_antigravity_off_check_ignores_unparseable_mcp_config(self) -> None:
+        render = self._antigravity_repo(with_server=False)
+        cfg = self.repo / ".standard.toml"
+        cfg.write_text(cfg.read_text().replace(', "antigravity"', ""))
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        path = self.repo / ".agents/mcp_config.json"
+        path.parent.mkdir(exist_ok=True)
+        for content in (b"not json", b'{"mcpServers": null}', b"[]", b"\xff\xfe"):
+            path.write_bytes(content)
+            proc = run(render + ["--check"], cwd=self.repo)
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertNotIn("mcp_config", proc.stdout)
+            self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+            self.assertEqual(path.read_bytes(), content)
+        # with the target on and the server shipped, our entry cannot be managed in such a file: still reported
+        server = self.repo / "skills/delegate/scripts/run_check_mcp.py"
+        server.parent.mkdir(parents=True)
+        server.write_text("# stub\n")
+        gate = self.repo / "scripts/check/gate.sh"
+        gate.parent.mkdir(parents=True, exist_ok=True)
+        gate.write_text("exit 0\n")
+        cfg.write_text(cfg.read_text().replace('"codex"]', '"codex", "antigravity"]'))
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        path.write_text("not json")
+        proc = run(render + ["--check"], cwd=self.repo)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("is not valid JSON", proc.stdout)
+
+    def test_antigravity_write_without_change_keeps_mcp_file_untouched(self) -> None:
+        render = self._antigravity_repo()
+        path = self.repo / ".agents/mcp_config.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"mcpServers": {"café": {"command": "gh-mcp", "args": ["né"]}}}), encoding="utf-8")
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("café", text)
+        self.assertNotIn(chr(92) + "u00e9", text)
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        before = path.stat()
+        self.assertEqual(run(render + ["--write"], cwd=self.repo).returncode, 0)
+        after = path.stat()
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
+        self.assertEqual((after.st_mtime_ns, after.st_ino), (before.st_mtime_ns, before.st_ino))
+
     def test_antigravity_command_execution_policy_is_opt_in_and_validated(self) -> None:
         render = self._antigravity_repo(with_server=False)
         cfg = self.repo / ".standard.toml"
