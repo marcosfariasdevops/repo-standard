@@ -1239,6 +1239,14 @@ class EnginesAdapterTest(unittest.TestCase):
             self.assertIn("bwrap", engines.agy_copy_back(box).refused[0])
         self.assertEqual(os.listdir(state / "conversations"), [])
 
+    def test_agy_db_check_request_write_is_bounded_by_the_deadline(self) -> None:
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (proc.kill(), proc.wait(), proc.stdout.close()))
+        start = time.monotonic()
+        with mock.patch.object(engines, "AGY_CHECK_TIMEOUT", 1):
+            self.assertEqual(engines._agy_check_read(proc, b"x" * (4 << 20)), (b"", True))
+        self.assertLess(time.monotonic() - start, 5)
+
     @unittest.skipUnless(BWRAP_CHECK, "needs bubblewrap with user namespaces")
     def test_agy_db_check_child_sees_only_its_snapshot_and_no_network(self) -> None:
         box, state = self._checked_box("childhome-isolated")
@@ -1479,43 +1487,126 @@ class EnginesAdapterTest(unittest.TestCase):
             shutil.copyfile(state / "conversations" / name, f"{rescue}{'-wal' if '.db-wal.' in name else ''}")
         self.assertEqual(_read_conversation(rescue), ["first", "in wal"])
 
-    def test_agy_copy_back_settles_what_a_killed_copy_back_left(self) -> None:
+    def test_agy_copy_back_never_touches_what_an_earlier_copy_back_left(self) -> None:
         conv = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
         dead.wait()
-        # Killed after the old -wal was removed and before the rename: the backup -wal is the only copy of the
-        # host's last commit, so it goes back, and the host copy (now changed) is kept.
-        home, state = self._agy_home("killedhome")
-        conversations = state / "conversations"
-        db = conversations / f"{conv}.db"
+        note = "left by an earlier delegate copy-back; inspect and remove by hand"
+
+        def killed_before_rename(conversations: Path, db: Path) -> None:
+            # Killed between unlinking the old -wal and the rename: the backup -wal holds the host's last commit.
+            stamp = f"delegate-old-{dead.pid}-1"
+            os.link(db, conversations / f".{conv}.db.{stamp}")
+            os.link(f"{db}-wal", conversations / f".{conv}.db-wal.{stamp}")
+            os.unlink(f"{db}-wal")
+
+        def written_after_stamp(conversations: Path, db: Path) -> None:
+            backup = conversations / f".{conv}.db.delegate-old-{dead.pid}-2"
+            shutil.copyfile(db, backup)
+            _write_conversation(backup, ["host turn only here"])  # a host write into the old inode after the stamp
+
+        def pid_reused(conversations: Path, db: Path) -> None:
+            for pid in (os.getpid(), dead.pid):  # a live pid (reused) and a dead one look the same: both stay
+                (conversations / f".{conv}.db.delegate-old-{pid}-3").write_bytes(b"old db")
+            (conversations / f".{conv}.db.delegate-{dead.pid}-4").write_bytes(b"a temp db a killed run was writing")
+
+        def changed_after_kill(conversations: Path, db: Path) -> None:
+            killed_before_rename(conversations, db)
+            _write_conversation(db, ["host later"])  # a host session commits and closes after the kill
+
+        cases = {"killed before rename": killed_before_rename, "written after its stamp": written_after_stamp,
+                 "pid reuse": pid_reused, "changed after the kill": changed_after_kill}
+        for kind, leave in cases.items():
+            with self.subTest(kind):
+                home, state = self._agy_home(f"lefthome-{kind.replace(' ', '-')}")
+                conversations = state / "conversations"
+                db = conversations / f"{conv}.db"
+                _write_with_wal(db, ["first"], ["in wal"])
+                box = self._box(home, session=conv)
+                _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
+                leave(conversations, db)
+                before = _tree(state)
+                names = sorted(n for n in os.listdir(conversations) if ".delegate-" in n)
+                expected = [f"conversations/{name} ({note})" for name in names]
+                self.assertEqual(engines.agy_box_problems(box), expected)
+                result = engines.agy_copy_back(box)
+                self.assertEqual((result.copied, result.refused, result.kept, result.failed), ([], expected, [], []))
+                self.assertEqual(_tree(state), before)
+                if kind == "changed after the kill":
+                    # The old -wal is never put back beside the db the host changed since.
+                    self.assertFalse(Path(f"{db}-wal").exists())
+                    self.assertEqual(_read_conversation(db), ["first", "host later"])
+        # Backups a failed restore reported survive the next run untouched, and are named again.
+        home, state = self._agy_home("lefthome-failed-restore")
+        db = state / f"conversations/{conv}.db"
         _write_with_wal(db, ["first"], ["in wal"])
         box = self._box(home, session=conv)
         _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
-        stamp = f"delegate-old-{dead.pid}-1"
-        os.link(db, conversations / f".{conv}.db.{stamp}")
-        os.link(f"{db}-wal", conversations / f".{conv}.db-wal.{stamp}")
-        os.unlink(f"{db}-wal")
-        (conversations / f".{conv}.db.delegate-{dead.pid}-2").write_bytes(b"a temp db the killed run was writing")
+        scans: list[int] = []
+        real_openers, real_rename = engines._agy_openers, os.rename
+
+        def openers(fds, name):
+            scans.append(1)
+            return ([424242], "") if len(scans) > 1 else real_openers(fds, name)
+
+        def rename(src, dst, *args, **kwargs):
+            if isinstance(src, str) and src.startswith(f".{conv}.db.delegate-old-"):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(engines, "_agy_openers", side_effect=openers), mock.patch.object(engines.os, "rename", side_effect=rename):
+            self.assertTrue(engines.agy_copy_back(box).failed)
+        before = _tree(state)
+        names = sorted(n for n in os.listdir(state / "conversations") if ".delegate-old-" in n)
+        self.assertEqual(len(names), 2)
+        box = self._box(home, session=conv)
+        _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox again"])
         result = engines.agy_copy_back(box)
-        self.assertEqual(result.kept, [f"conversations/{conv}.db (changed on the host during the run)"])
-        self.assertEqual(sorted(os.listdir(conversations)), [f"{conv}.db", f"{conv}.db-wal"])
-        self.assertEqual(_read_conversation(db), ["first", "in wal"])
-        # Killed after the rename: the old set is superseded and goes; the copy-back goes on.
-        home, state = self._agy_home("supersededhome")
-        conversations = state / "conversations"
-        db = conversations / f"{conv}.db"
-        _write_conversation(db, ["installed"])
-        (conversations / f".{conv}.db.delegate-old-{dead.pid}-3").write_bytes(b"old db")
-        (conversations / f".{conv}.db-wal.delegate-old-{dead.pid}-3").write_bytes(b"old wal")
-        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-        self.addCleanup(lambda: (live.kill(), live.wait()))
-        (conversations / f".{conv}.db.delegate-old-{live.pid}-4").write_bytes(b"a live run's backup")
+        self.assertEqual(result.refused, [f"conversations/{name} ({note})" for name in names])
+        self.assertEqual((result.copied, result.failed), ([], []))
+        self.assertEqual(_tree(state), before)
+
+    def test_agy_copy_back_sees_a_host_open_through_another_hard_link_name(self) -> None:
+        conv = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        home, state = self._agy_home("linkopenhome")
+        db = state / f"conversations/{conv}.db"
+        _write_conversation(db, ["first"])
+        other = self.tmp / "elsewhere.sqlite"
+        os.link(db, other)
         box = self._box(home, session=conv)
         _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
-        result = engines.agy_copy_back(box)
-        self.assertEqual((result.kept, result.failed), ([], []))
-        self.assertEqual(sorted(os.listdir(conversations)), [f".{conv}.db.delegate-old-{live.pid}-4", f"{conv}.db"])
-        self.assertEqual(_read_conversation(db), ["installed", "sandbox"])
+        idle = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; f = open(sys.argv[1], 'rb'); print('open', flush=True); time.sleep(60)", str(other)],
+            stdout=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(lambda: (idle.kill(), idle.wait(), idle.stdout.close()))
+        self.assertEqual(idle.stdout.readline().strip(), "open")
+        self.assertTrue(engines._agy_fdinfo_key(f"/proc/self/fdinfo/{idle.stdout.fileno()}"))  # this kernel shows ino
+        self.assertEqual(engines.agy_copy_back(box).kept, [f"conversations/{conv}.db (open in another process, pid {idle.pid})"])
+        self.assertEqual(_read_conversation(db), ["first"])
+
+    def test_agy_rollback_before_the_rename_leaves_no_backup_name(self) -> None:
+        conv = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        home, state = self._agy_home("enospchome")
+        db = state / f"conversations/{conv}.db"
+        _write_with_wal(db, ["first"], ["in wal"])
+        before = {k: v for k, v in _tree(state / "conversations").items()}
+        box = self._box(home, session=conv)
+        _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
+        real_rename = os.rename
+
+        def rename(src, dst, *args, **kwargs):
+            if isinstance(src, str) and ".db.delegate-" in src and "-old-" not in src and dst == f"{conv}.db":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(engines.os, "rename", side_effect=rename):
+            result = engines.agy_copy_back(box)
+        self.assertEqual(result.copied, [])
+        self.assertEqual(result.failed, [f"conversations/{conv}.db (No space left on device; the host copy was restored)"])
+        after = _tree(state / "conversations")
+        self.assertEqual(sorted(after), sorted(before))
+        self.assertEqual(_read_conversation(db), ["first", "in wal"])
 
     def test_agy_copy_back_never_writes_through_a_host_symlink(self) -> None:
         home, state = self._agy_home("hostlinkhome")
@@ -3951,6 +4042,33 @@ class DelegateFlowTest(unittest.TestCase):
         for name in planted:
             self.assertTrue(any(p.startswith(name) for p in entry["persisted"]), entry["persisted"])
         self.assertEqual(os.listdir(state / "brain"), [])
+
+    def test_agy_earlier_copy_back_leftovers_fail_the_run_and_reach_the_ledger(self) -> None:
+        subprocess.run(["git", "checkout", "-q", "-b", "feat/2-left"], cwd=self.repo, check=True)
+        home, state = self._planting_home("leftoverhome")
+        conv = "11111111-1111-4111-8111-111111111111"
+        (state / "conversations").mkdir(exist_ok=True)
+        leftover = state / f"conversations/.{conv}.db.delegate-old-1-1"
+        leftover.write_bytes(b"the only copy of a host turn")
+        prompt = self.tmp / "agy-left.md"
+        prompt.write_text("Bump VALUE in src/app.py.\n")
+        envelope = json.dumps({"conversation_id": conv, "status": "SUCCESS", "response": "ok", "usage": {}})
+
+        def run_engine(cmd, cwd, timeout=None, env=None):
+            (self.repo / "src/app.py").write_text("VALUE = 2\n")
+            return 0, envelope, "", False
+
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout
+        argv = ["easy", "--engine", "agy", "--write", "src", "--check", "true", "--commit", "feat(app): bump value"]
+        argv += ["--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
+        code, err, _ = self._agy_main(argv, {"HOME": str(home)}, run_engine=run_engine)
+        self.assertEqual(code, 4, err)
+        self.assertIn(f"conversations/.{conv}.db.delegate-old-1-1 (left by an earlier delegate copy-back; inspect and remove by hand)", err)
+        self.assertEqual(subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout, head)
+        entry = ledger.entries(str(self.repo))[-1]
+        self.assertEqual(ledger.status(entry), "persisted")
+        self.assertEqual(entry["persisted"], [f"conversations/.{conv}.db.delegate-old-1-1 (left by an earlier delegate copy-back; inspect and remove by hand)"])
+        self.assertEqual(leftover.read_bytes(), b"the only copy of a host turn")
 
     def test_agy_box_is_removed_and_nothing_copied_when_execute_raises(self) -> None:
         home, state = self._planting_home("raisehome")
