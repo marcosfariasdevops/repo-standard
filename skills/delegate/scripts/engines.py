@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scope as scoping  # noqa: E402
@@ -1257,14 +1258,18 @@ def _agy_copy_conversation(src_fd: int, conv: str, dst_fd: int, strict: bool) ->
     return problems
 
 
-def _agy_connect(path: str) -> sqlite3.Connection:
+def _agy_connect(path: str, immutable: bool = False) -> sqlite3.Connection:
     """A connection hardened for a hostile file: defensive mode, no trusted schema, cell size checks.
 
+    immutable opens the file read-only with SQLite's immutable flag: no lock, no WAL and no -shm is opened or created.
     Fails closed (AgyStateError) when this Python's sqlite3 cannot turn defensive mode on (setconfig, 3.12+).
     """
     if not hasattr(sqlite3.Connection, "setconfig") or not hasattr(sqlite3, "SQLITE_DBCONFIG_DEFENSIVE"):
         raise AgyStateError("this Python's sqlite3 cannot enable SQLITE_DBCONFIG_DEFENSIVE (needs Python 3.12+)")
-    con = sqlite3.connect(path, isolation_level=None)
+    if immutable:
+        con = sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro&immutable=1", isolation_level=None, uri=True)
+    else:
+        con = sqlite3.connect(path, isolation_level=None)
     try:
         con.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
         con.execute("PRAGMA trusted_schema=OFF")
@@ -1329,6 +1334,7 @@ def _agy_check_db(path: str, allowed: frozenset = AGY_DB_SCHEMA, version: str | 
             why = _agy_schema_refusal(_agy_schema(con), allowed, version)
             if why:
                 return why
+            con.execute("PRAGMA temp_store=MEMORY")  # why: the check sandbox has no /tmp; RLIMIT_AS bounds memory
             rows = con.execute("PRAGMA integrity_check").fetchall()
             if rows != [("ok",)]:
                 return f"fails PRAGMA integrity_check: {str(rows[0][0] if rows else 'no result')[:120]}"
@@ -1346,6 +1352,229 @@ def _agy_check_db(path: str, allowed: frozenset = AGY_DB_SCHEMA, version: str | 
                 return "its WAL could not be checkpointed"
             os.unlink(side)
     return None
+
+
+# The db check runs in a child process under bwrap (_agy_check_db_sandboxed); these bound it.
+AGY_CHECK_TIMEOUT = 120  # seconds of wall time before the child is killed
+AGY_CHECK_LIMITS = {
+    "RLIMIT_AS": 1 << 30,
+    "RLIMIT_CPU": 60,
+    "RLIMIT_FSIZE": 2 * AGY_BOX_MAX_BYTES,
+    "RLIMIT_NOFILE": 64,
+    "RLIMIT_CORE": 0,
+}
+_AGY_CHECK_OUTPUT_MAX = 1 << 16
+_AGY_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+# The child imports this module from a read-only bind and runs _agy_check_child(src, out); nothing else.
+_AGY_CHECK_CODE = "import sys; sys.path.insert(0, sys.argv[1]); import engines; sys.exit(engines._agy_check_child(sys.argv[2], sys.argv[3]))"
+
+
+def _agy_check_prefix(src: str, out: str) -> tuple[list[str], str, str, str]:
+    """bwrap argv for the db check child, and the paths it sees for src, out and this scripts dir.
+
+    Every namespace is unshared (network included), so the child sees only /usr (with the /bin, /lib symlinks),
+    the Python prefix and interpreter, /etc/ld.so.cache, this scripts dir and the snapshot dir `src`, all read-only;
+    `out` (a fresh empty dir) is its only writable path: there is no /tmp, and the child keeps SQLite's temp storage
+    in memory, under RLIMIT_AS. It dies with its parent, drops every capability and cannot make a user namespace of
+    its own (--disable-userns, bwrap 0.8+; an older bwrap fails to start, which refuses the db). There is no seccomp
+    filter. Raises AgyStateError when bwrap is not installed.
+    """
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise AgyStateError("bubblewrap (bwrap) is not installed, so the db cannot be checked in a sandbox")
+    cmd = [bwrap, "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session"]
+    cmd += ["--cap-drop", "ALL", "--clearenv"]
+    cmd += ["--setenv", "PATH", "/usr/bin:/bin", "--ro-bind", "/usr", "/usr"]
+    for path in ("/bin", "/sbin", "/lib", "/lib32", "/lib64"):
+        if os.path.islink(path):
+            cmd += ["--symlink", os.readlink(path), path]
+        elif os.path.isdir(path):
+            cmd += ["--ro-bind", path, path]
+    seen = set()
+    # why: the interpreter file alone, never its directory (~/.local/bin, say, holds other files)
+    for path in ("/etc/ld.so.cache", sys.base_prefix, sys.prefix, os.path.realpath(sys.executable)):
+        real = os.path.realpath(path)
+        if real in seen or real == os.sep or _is_under(real, "/usr") or not os.path.exists(real):
+            continue
+        seen.add(real)
+        cmd += ["--ro-bind", real, real]
+    cmd += ["--proc", "/proc", "--dev", "/dev"]
+    cmd += ["--ro-bind", _AGY_SCRIPTS_DIR, "/delegate", "--ro-bind", src, "/in", "--bind", out, "/out", "--chdir", "/"]
+    return cmd, "/in", "/out", "/delegate"
+
+
+def _agy_check_child(src: str, out: str) -> int:
+    """The sandboxed half of _agy_check_db_sandboxed: read the request on stdin, check a copy, print a verdict.
+
+    The request is {"name", "allowed", "version"}; `name` and its -wal are copied from `src` into `out`, where
+    _agy_check_db checks and checkpoints them. The verdict is one JSON object, {"refused": null} with `out` holding
+    only the checkpointed db, or {"refused": "<why>"}.
+    """
+    import resource
+
+    for limit, value in AGY_CHECK_LIMITS.items():
+        resource.setrlimit(getattr(resource, limit), (value, value))
+    request = json.loads(sys.stdin.read(_AGY_CHECK_OUTPUT_MAX << 4))
+    name = request["name"]
+    if not (name.endswith(".db") and AGY_CONVERSATION_ID.fullmatch(name[:-3])):
+        raise ValueError(f"{name!r} is not a conversation db name")
+    allowed = frozenset(tuple(row) for row in request["allowed"])
+    for suffix in ("", "-wal"):
+        if os.path.isfile(os.path.join(src, name + suffix)):
+            shutil.copyfile(os.path.join(src, name + suffix), os.path.join(out, name + suffix))
+    why = _agy_check_db(os.path.join(out, name), allowed, request["version"])
+    print(json.dumps({"refused": why}), flush=True)
+    return 0
+
+
+def _agy_check_verdict(data: bytes) -> tuple[bool, str | None]:
+    """(well_formed, refusal) from the child's output: exactly one JSON object {"refused": null | "<why>"}."""
+    try:
+        verdict = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False, None
+    if not isinstance(verdict, dict) or set(verdict) != {"refused"}:
+        return False, None
+    why = verdict["refused"]
+    if why is not None and not isinstance(why, str):
+        return False, None
+    return True, why if why is None else why[:600]
+
+
+def _agy_check_db_sandboxed(
+    db_dir: str, name: str, allowed: frozenset = AGY_DB_SCHEMA, version: str | None = None
+) -> str | None:
+    """Why the db `name` in `db_dir` (a private snapshot) is refused, or None once it is replaced by the checked copy.
+
+    why: _agy_check_db reads a file the sandbox wrote, so a db built to hit a SQLite parser bug must not reach the
+    host's own SQLite. The whole check (schema match, integrity check, WAL checkpoint) runs in a child under bwrap
+    (_agy_check_prefix, AGY_CHECK_LIMITS, AGY_CHECK_TIMEOUT). A crash, a hang, a non-zero exit, a malformed verdict,
+    a missing bwrap or any unexpected output file refuses the db (fail closed). The checkpointed db the child wrote
+    is the one installed: it is copied by fd over the snapshot db, its -wal removed, and on the host only its
+    sqlite_schema is read again, immutable (no WAL, no lock), and must still match `allowed` byte for byte.
+    """
+    out = tempfile.mkdtemp(prefix="delegate-agy-dbcheck-", dir=os.path.dirname(os.path.abspath(db_dir)))
+    try:
+        try:
+            prefix, src_in, out_in, scripts_in = _agy_check_prefix(db_dir, out)
+        except AgyStateError as error:
+            return str(error)
+        argv = prefix + [os.path.realpath(sys.executable), "-I", "-S", "-B", "-c", _AGY_CHECK_CODE, scripts_in, src_in, out_in]
+        request = json.dumps({"name": name, "allowed": [list(row) for row in allowed], "version": version}).encode()
+        try:
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/", env={"PATH": "/usr/bin:/bin"}
+            )
+        except OSError as error:
+            return f"the sandboxed db check could not start: {error.strerror or error}"
+        try:
+            data, timed_out = _agy_check_read(proc, request)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+        if timed_out:
+            return f"the sandboxed db check did not finish within {AGY_CHECK_TIMEOUT}s"
+        if proc.returncode != 0 and len(data) <= _AGY_CHECK_OUTPUT_MAX:
+            how = f"signal {-proc.returncode}" if proc.returncode < 0 else f"exit {proc.returncode}"
+            return f"the sandboxed db check failed ({how})"
+        ok, why = _agy_check_verdict(data) if len(data) <= _AGY_CHECK_OUTPUT_MAX else (False, None)
+        if not ok:
+            return "the sandboxed db check returned a malformed verdict"
+        if why:
+            return why
+        try:
+            return _agy_take_checked(out, db_dir, name, allowed, version)
+        except (AgyStateError, OSError) as error:
+            return f"the sandboxed db check output cannot be taken: {error}"
+    finally:
+        agy_box_remove(out)
+
+
+def _agy_check_read(proc: subprocess.Popen, request: bytes) -> tuple[bytes, bool]:
+    """Send `request`, then read the child's stdout until it closes, at most _AGY_CHECK_OUTPUT_MAX + 1 bytes (the
+    child is killed past that) and AGY_CHECK_TIMEOUT seconds; return (data, timed_out). Nothing goes to disk."""
+    import selectors
+
+    deadline = time.monotonic() + AGY_CHECK_TIMEOUT
+    pending = memoryview(request)
+    os.set_blocking(proc.stdin.fileno(), False)
+    data = b""
+    with selectors.DefaultSelector() as sel:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        sel.register(proc.stdin, selectors.EVENT_WRITE)
+        writing = True
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return data, True
+            for key, _events in sel.select(left):
+                if key.fileobj is proc.stdin:
+                    try:
+                        pending = pending[os.write(proc.stdin.fileno(), pending) :]
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        pending = pending[:0]  # why: a child that died before reading is judged by its exit and output
+                    if not pending:
+                        sel.unregister(proc.stdin)
+                        proc.stdin.close()
+                        writing = False
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 1 << 16)
+                if not chunk:
+                    if writing:
+                        sel.unregister(proc.stdin)
+                        proc.stdin.close()
+                    break
+                data += chunk
+                if len(data) > _AGY_CHECK_OUTPUT_MAX:
+                    proc.kill()
+                    return data, False
+            else:
+                continue
+            break
+    try:
+        proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
+    except subprocess.TimeoutExpired:
+        return data, True
+    return data, False
+
+
+def _agy_take_checked(out: str, db_dir: str, name: str, allowed: frozenset, version: str | None) -> str | None:
+    """Copy the child's checkpointed db from `out` over `name` in `db_dir` by fd, then re-read its schema."""
+    out_fd = _agy_open_dir(out)
+    dst_fd = _agy_open_dir(db_dir)
+    try:
+        if os.listdir(out_fd) != [name]:
+            return "the sandboxed db check left unexpected files"
+        try:
+            src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=out_fd)
+        except OSError as error:
+            return f"the sandboxed db check output cannot be read: {_agy_open_error(out_fd, name, error)}"
+        try:
+            if not stat.S_ISREG(os.fstat(src).st_mode):
+                return "the sandboxed db check output is not a regular file"
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.unlink(name + suffix, dir_fd=dst_fd)
+                except FileNotFoundError:
+                    pass
+            _agy_copy_file(src, dst_fd, name, _AgyBudget(), f"conversations/{name}")
+        finally:
+            os.close(src)
+    finally:
+        os.close(out_fd)
+        os.close(dst_fd)
+    try:
+        con = _agy_connect(os.path.join(db_dir, name), immutable=True)
+        try:
+            return _agy_schema_refusal(_agy_schema(con), allowed, version)
+        finally:
+            con.close()
+    except sqlite3.Error as error:
+        return f"not a valid SQLite database after the sandboxed check: {error}"
 
 
 def _agy_open_state(home: str | None) -> int | None:
@@ -1667,7 +1896,9 @@ def _agy_snapshot(box: AgyBox, dest: str) -> list[str]:
         os.close(dest_fd)
     db = os.path.join(dest, "conversations", conv + ".db")
     if os.path.exists(db):
-        why = _agy_check_db(db, AGY_DB_SCHEMA | box.schemas.get(conv, frozenset()), box.agy_version)
+        why = _agy_check_db_sandboxed(
+            os.path.dirname(db), conv + ".db", AGY_DB_SCHEMA | box.schemas.get(conv, frozenset()), box.agy_version
+        )
         if why:
             problems.append(f"conversations/{conv}.db ({why})")
     elif os.path.exists(db + "-wal"):
@@ -1679,6 +1910,9 @@ def agy_box_problems(box: AgyBox | None) -> list[str]:
     """What in the run's own conversation would be refused at copy-back (checked on a private copy)."""
     if box is None or not box.session:
         return []
+    left = agy_host_leftovers(box)
+    if left:
+        return left
     dest = tempfile.mkdtemp(prefix="delegate-agy-check-", dir=os.path.dirname(box.path))
     try:
         return _agy_snapshot(box, dest)
@@ -1802,6 +2036,288 @@ def _agy_put_tree(src_fd: int, dst_fd: int, label: str, copied: list[str]) -> No
             raise _AgyInstallError(path, error) from error
 
 
+_AGY_SETTLE = 0.05  # seconds a host open that raced the rename gets to reach its fd table before the last scan
+
+
+def _agy_lock(fd: int) -> None:
+    """An open file description write lock on the whole file (F_OFD_SETLK): BlockingIOError or PermissionError when
+    another process holds any POSIX lock on it. why: OFD locks, unlike classic POSIX ones, survive this process
+    closing another fd to the same file, and conflict with the classic locks SQLite takes."""
+    fcntl.fcntl(fd, fcntl.F_OFD_SETLK, struct.pack(_AGY_FLOCK, fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0))
+
+
+def _agy_hold(conv_fd: int, conv: str) -> tuple[dict[str, int] | None, str]:
+    """Write-lock the host db, -wal and -shm that exist (by fd, whole file); (fds, "") or (None, why not).
+
+    SQLite takes a lock on the db before it reads it or opens its WAL, and every open connection in WAL mode holds
+    one on the -shm, so while these are held no connection is open and none can start. A symlink, a non-regular file
+    or one this process cannot open read-write is never replaced either, and named as such. The caller closes the
+    fds, which releases the locks.
+    """
+    held: dict[str, int] = {}
+    why = ""
+    try:
+        for suffix in (".db", ".db-wal", ".db-shm"):
+            try:
+                fd = os.open(conv + suffix, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=conv_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                why = f"{conv}{suffix} on the host: {_agy_open_error(conv_fd, conv + suffix, error)}"
+                raise
+            held[suffix] = fd
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                why = f"{conv}{suffix} on the host: not a regular file"
+                raise OSError(errno.EINVAL, why)
+            try:
+                _agy_lock(fd)
+            except OSError:
+                why = "open in another agy process, an interactive session or `agy server`"
+                raise
+    except OSError:
+        for fd in held.values():
+            os.close(fd)
+        return None, why
+    return held, ""
+
+
+def _agy_proc_problem() -> str | None:
+    """Why /proc cannot show every process that may hold the host db open, or None.
+
+    A /proc that cannot be read, or delegate in a nested PID namespace (more than one NSpid field: processes outside
+    it are not listed), cannot prove the db closed.
+    """
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            nspid = next((line.split()[1:] for line in fh if line.startswith("NSpid:")), [])
+        os.listdir("/proc")
+    except OSError:
+        return "cannot tell whether another process has it open: /proc is not readable"
+    if len(nspid) > 1:
+        return "cannot tell whether another process has it open: delegate runs in a nested PID namespace"
+    return None
+
+
+def _agy_fdinfo_key(path: str) -> tuple[str, str] | None:
+    """(mnt_id, ino) of an open fd from its /proc fdinfo, which procfs fills in without asking the file's filesystem."""
+    try:
+        with open(path, encoding="ascii", errors="replace") as fh:
+            fields = dict(line.split(":", 1) for line in fh.read(4096).splitlines() if ":" in line)
+    except OSError:
+        return None
+    mnt, ino = fields.get("mnt_id", "").strip(), fields.get("ino", "").strip()
+    return (mnt, ino) if mnt and ino else None
+
+
+def _agy_openers(fds: list[int], conv: str) -> tuple[list[int] | None, str]:
+    """(pids of other processes holding any of the files of `fds` open, "") or (None, why that cannot be told).
+
+    why: an idle connection in rollback-journal mode, or a host agy that opened the db and now waits on a lock,
+    holds no lock; only its fd shows it. Linux /proc only, and no getattr on another process's fd unless it is
+    already a likely match, so an fd on a hung FUSE mount cannot stall the scan while the locks are held: an fd
+    matches when its fdinfo mount id and inode equal one of `fds` (so any other hard-link name of the db is seen
+    too), or, on a kernel whose fdinfo has no inode, when its link names this conversation's files and its device and
+    inode match. See _agy_proc_problem for when nothing can be told.
+    """
+    keys = {(st.st_dev, st.st_ino) for st in map(os.fstat, fds)}
+    if not keys:
+        return [], ""
+    why = _agy_proc_problem()
+    if why:
+        return None, why
+    own = {_agy_fdinfo_key(f"/proc/self/fdinfo/{fd}") for fd in fds}
+    by_info = None not in own
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit() and int(p) != os.getpid()]
+    except OSError:
+        return None, "cannot tell whether another process has it open: /proc is not readable"
+    found: list[int] = []
+    for pid in pids:
+        try:
+            names = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue  # gone, or another user's (which cannot open the user's 0700 state dir)
+        for name in names:
+            if by_info:
+                if _agy_fdinfo_key(f"/proc/{pid}/fdinfo/{name}") in own:
+                    found.append(pid)
+                    break
+                continue
+            link = f"/proc/{pid}/fd/{name}"
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            if not os.path.basename(target.removesuffix(" (deleted)")).startswith((conv, "." + conv)):
+                continue
+            try:
+                st = os.stat(link)
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) in keys:
+                found.append(pid)
+                break
+    return found, ""
+
+
+def _agy_openers_text(openers: list[int] | None, why: str) -> str:
+    return why if openers is None else f"open in another process, pid {', '.join(map(str, openers))}"
+
+
+AGY_BACKUP = re.compile(r"\.(?P<conv>[0-9a-f-]{36})(?P<suffix>\.db(?:-wal|-shm)?)\.delegate-old-(?P<pid>\d+)-(?P<ns>\d+)")
+AGY_INSTALL_TMP = re.compile(r"\.(?P<conv>[0-9a-f-]{36})\.db\.delegate-(?P<pid>\d+)-(?P<ns>\d+)")
+
+
+AGY_LEFTOVER_NOTE = "left by an earlier delegate copy-back; inspect and remove by hand"
+
+
+def _agy_leftovers(conv_fd: int, conv: str) -> list[str]:
+    """Problems naming every backup or temp name a delegate copy-back left for `conv` in conversations/.
+
+    Read-only: nothing is renamed or removed, whatever pid made it. why: such a name may hold the only copy of host
+    commits (a failed restore, a host write after the stamp, a kill between unlinking the -wal and the rename), and
+    neither its pid (reused, or from another PID namespace) nor its times prove it redundant.
+    """
+    names = sorted(
+        name
+        for name in os.listdir(conv_fd)
+        for match in [AGY_BACKUP.fullmatch(name) or AGY_INSTALL_TMP.fullmatch(name)]
+        if match and match["conv"] == conv
+    )
+    return [f"conversations/{name} ({AGY_LEFTOVER_NOTE})" for name in names]
+
+
+def agy_host_leftovers(box: AgyBox | None) -> list[str]:
+    """_agy_leftovers() for the run's own conversation in the host state dir; [] when there is none to check."""
+    if box is None or not box.session or not AGY_CONVERSATION_ID.fullmatch(box.session):
+        return []
+    try:
+        state_fd = _agy_open_state(box.home)
+    except AgyStateError as error:
+        return [str(error)]
+    if state_fd is None:
+        return []
+    try:
+        conv_fd = _agy_subdir(state_fd, "conversations")
+        if conv_fd is None:
+            return []
+        try:
+            return _agy_leftovers(conv_fd, box.session)
+        finally:
+            os.close(conv_fd)
+    except OSError as error:
+        return [f"conversations (on the host: {error.strerror or error})"]
+    finally:
+        os.close(state_fd)
+
+
+def _agy_same_file(dir_fd: int, a: str, b: str) -> bool:
+    try:
+        sa, sb = os.lstat(a, dir_fd=dir_fd), os.lstat(b, dir_fd=dir_fd)
+    except OSError:
+        return False
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def _remove_quietly_at(dir_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _agy_restore(conv_fd: int, conv: str, backups: dict[str, str]) -> list[str]:
+    """Rename the backups back, db first, stopping at the first failure; return the backups still in place.
+
+    why: an old -wal restored beside any db but the old one would be replayed onto it, so nothing after a failed
+    step is restored, and a backup that is not back under its name is never removed.
+    """
+    order = [s for s in (".db", ".db-wal", ".db-shm") if s in backups]
+    for i, suffix in enumerate(order):
+        try:
+            if _agy_same_file(conv_fd, backups[suffix], conv + suffix):
+                # why: rename(2) between two names of one inode succeeds and changes nothing; the backup must go
+                os.unlink(backups[suffix], dir_fd=conv_fd)
+            else:
+                os.rename(backups[suffix], conv + suffix, src_dir_fd=conv_fd, dst_dir_fd=conv_fd)
+        except OSError as error:
+            return [
+                f"conversations/{backups[s]} (the host {conv}{s}, not restored"
+                + (f": {error.strerror or error}" if s == suffix else "")
+                + ")"
+                for s in order[i:]
+            ]
+        del backups[suffix]
+    return []
+
+
+def _agy_swap_db(
+    snap_conv: int, conv: str, conv_fd: int, held: dict[str, int], fds: list[int]
+) -> tuple[str | None, list[str], bool]:
+    """Rename the snapshot db over the host one while `held` keeps its old files locked; return (kept, failed,
+    installed), installed being True when the run's db is under the real name.
+
+    The new db is written under an O_EXCL temp name and locked before it gets the real name. The old db, -wal and -shm
+    get hard-linked backup names first; the old -wal and -shm are removed (a stale WAL would be replayed onto the new
+    db), the new db is renamed into place, and once a host open racing the rename has had _AGY_SETTLE to land, /proc
+    is scanned for any other process holding an old file open. One that did would go on writing into the old,
+    unlinked db once the locks are released, so the old files are renamed back (_agy_restore, db first) and the run's
+    copy is discarded: `kept` says why. A restore that stops partway, or an install error, is in `failed`, which
+    names every backup left in place; a backup is removed only once it is back under its name or superseded. With no
+    host db, the new one is linked in only if none appeared meanwhile.
+    """
+    tmp = _agy_write_temp(snap_conv, conv + ".db", conv_fd)
+    backups: dict[str, str] = {}
+    swapped = installed = False
+    try:
+        new_fd = os.open(tmp, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=conv_fd)
+        fds.append(new_fd)
+        _agy_lock(new_fd)
+        if ".db" not in held:
+            try:
+                os.link(tmp, conv + ".db", src_dir_fd=conv_fd, dst_dir_fd=conv_fd, follow_symlinks=False)
+            except FileExistsError:
+                return "appeared on the host during the copy-back", [], False
+            return None, [], True
+        stamp = f"delegate-old-{os.getpid()}-{time.time_ns()}"
+        for suffix, fd in held.items():
+            name = f".{conv}{suffix}.{stamp}"
+            os.link(conv + suffix, name, src_dir_fd=conv_fd, dst_dir_fd=conv_fd, follow_symlinks=False)
+            backups[suffix] = name
+            linked, old = os.lstat(name, dir_fd=conv_fd), os.fstat(fd)
+            if (linked.st_dev, linked.st_ino) != (old.st_dev, old.st_ino):
+                raise OSError(errno.ESTALE, f"{conv}{suffix} was replaced on the host during the copy-back")
+        swapped = True
+        for suffix in (".db-wal", ".db-shm"):
+            try:
+                os.unlink(conv + suffix, dir_fd=conv_fd)
+            except FileNotFoundError:
+                pass
+        os.rename(tmp, conv + ".db", src_dir_fd=conv_fd, dst_dir_fd=conv_fd)
+        installed = True
+        time.sleep(_AGY_SETTLE)
+        openers, why = _agy_openers(list(held.values()), conv)
+        if openers is None or openers:
+            left = _agy_restore(conv_fd, conv, backups)
+            text = f"{_agy_openers_text(openers, why)} during the copy-back"
+            if left:
+                return None, [f"conversations/{conv}.db ({text}; restoring the host copy failed, so the run's db is in place)"] + left, ".db" in backups
+            return f"{text}: the host copy was restored", [], False
+        swapped = False  # why: installed; the backups are superseded
+        return None, [], True
+    except OSError as error:
+        if not swapped:
+            raise
+        left = _agy_restore(conv_fd, conv, backups)
+        note = "the host copy was restored" if not left else "restoring the host copy failed"
+        return None, [f"conversations/{conv}.db ({error.strerror or error}; {note})"] + left, installed and ".db" in backups
+    finally:
+        _remove_quietly_at(conv_fd, tmp)
+        if not swapped:
+            for name in backups.values():
+                _remove_quietly_at(conv_fd, name)
+
+
 def _agy_install(box: AgyBox, snap: str) -> AgyCopyBack:
     """Copy the validated snapshot of the run's conversation into the host state dir, by fd only.
 
@@ -1811,6 +2327,10 @@ def _agy_install(box: AgyBox, snap: str) -> AgyCopyBack:
     never leaves the old db without its WAL. An install error after a write names what was already copied.
     """
     conv = box.session
+    # why: first, so a /proc that cannot show every process is known before anything on the host is read or written
+    why = _agy_proc_problem()
+    if why:
+        return AgyCopyBack(kept=[f"conversations/{conv}.db ({why})"])
     try:
         state_fd = _agy_open_state(box.home)
     except AgyStateError as error:
@@ -1840,12 +2360,21 @@ def _agy_install(box: AgyBox, snap: str) -> AgyCopyBack:
                 return AgyCopyBack(refused=[f"{step} (on the host: not writable)"])
         conv_fd, brain_fd = fds[-2], fds[-1]
         step = f"conversations/{conv}.db"
-        if _agy_in_use(conv_fd, conv):
-            return AgyCopyBack(kept=[f"conversations/{conv}.db (open in another agy process, an interactive session or `agy server`)"])
-        if _agy_host_keys(conv_fd, conv) != box.host.get(conv, dict.fromkeys(AGY_DB_SUFFIXES)):
-            return AgyCopyBack(kept=[f"conversations/{conv}.db (changed on the host during the run)"])
         if has_db and stat.S_ISDIR((_agy_lstat_key(conv_fd, conv + ".db") or [0, 0])[1]):
             return AgyCopyBack(refused=[f"conversations/{conv}.db (on the host: a directory)"])
+        # why: held from the in-use check to the rename, so no SQLite connection can start on the host copy meanwhile
+        held, why = _agy_hold(conv_fd, conv)
+        if held is None:
+            return AgyCopyBack(kept=[f"conversations/{conv}.db ({why})"])
+        fds += held.values()
+        left = _agy_leftovers(conv_fd, conv)
+        if left:
+            return AgyCopyBack(refused=left)
+        if _agy_host_keys(conv_fd, conv) != box.host.get(conv, dict.fromkeys(AGY_DB_SUFFIXES)):
+            return AgyCopyBack(kept=[f"conversations/{conv}.db (changed on the host during the run)"])
+        openers, why = _agy_openers(list(held.values()), conv)
+        if openers is None or openers:
+            return AgyCopyBack(kept=[f"conversations/{conv}.db ({_agy_openers_text(openers, why)})"])
         if has_brain:
             step = f"brain/{conv}"
             host_tree = None
@@ -1870,22 +2399,13 @@ def _agy_install(box: AgyBox, snap: str) -> AgyCopyBack:
             _agy_put_tree(src, dst, f"brain/{conv}", copied)
         if has_db:
             step, writing = f"conversations/{conv}.db", True
-            tmp = _agy_write_temp(snap_conv, conv + ".db", conv_fd)
-            try:
-                # why: a WAL or index left beside the old db would be replayed onto the new one; removed only once
-                # the new db is safely written, so a failed write leaves the old db and its WAL as they were
-                for suffix in (".db-wal", ".db-shm"):
-                    try:
-                        os.unlink(conv + suffix, dir_fd=conv_fd)
-                    except FileNotFoundError:
-                        pass
-                os.rename(tmp, conv + ".db", src_dir_fd=conv_fd, dst_dir_fd=conv_fd)
-            except BaseException:
-                try:
-                    os.unlink(tmp, dir_fd=conv_fd)
-                except OSError:
-                    pass
-                raise
+            why, failed, installed = _agy_swap_db(snap_conv, conv, conv_fd, held, fds)
+            if failed:
+                if installed:
+                    copied.append(f"conversations/{conv}.db")
+                return AgyCopyBack(copied=copied, failed=failed)
+            if why:
+                return AgyCopyBack(copied=copied, kept=[f"conversations/{conv}.db ({why})"])
             copied.append(f"conversations/{conv}.db")
     except _AgyInstallError as error:
         return AgyCopyBack(copied=copied, failed=[f"{error.label} ({error.strerror})"])
@@ -1914,6 +2434,9 @@ def agy_copy_back(box: AgyBox | None) -> AgyCopyBack:
     """
     if box is None or not box.session:
         return AgyCopyBack()
+    left = agy_host_leftovers(box)
+    if left:
+        return AgyCopyBack(refused=left)
     snap = tempfile.mkdtemp(prefix="delegate-agy-check-", dir=os.path.dirname(box.path))
     try:
         problems = _agy_snapshot(box, snap)
