@@ -72,6 +72,10 @@ Validate `.agent-scopes.toml` before delegating with `python3 skills/delegate/sc
 
 `--no-sandbox` applies to the OpenCode and agy `bwrap` wrappers. Codex and Claude rely on their own native permission profiles. Claude always passes `--strict-mcp-config`, so host and project MCP servers stay out unless `run_check` is configured. Scoped OpenCode runs set `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_CONFIG_CONTENT='{"mcp":{}}'`, ignoring project config and host MCP servers by default. Scoped Codex runs cannot clear inherited MCP servers: Codex CLI merges `-c` overrides into the `~/.codex/config.toml` tables, so `-c mcp_servers={}` does not replace host `mcp_servers` entries. `--cwd /` and `--cwd "$HOME"` are refused with exit `2`, even with `--dry-run`.
 
+### ACP transport
+
+A routing provider for `opencode` or `agy` may set `transport = "acp"` (default `cli`; `acp` on `codex` or `claude` exits `2`). Each round then runs the engine's own ACP server (`opencode acp`, `agy acp`) inside the same `bwrap` prefix and talks JSON-RPC to it (`skills/delegate/scripts/acp.py`). The client offers no `fs` or `terminal` capability and no MCP servers, and answers each permission request from the unit scope, failing closed: only edits inside the write paths and the exact check command are allowed. Rejections are kept in the ledger (`permissions`) and the run report. See `skills/delegate/references/engines.md` and [ADR 0004](../adr/0004-acp-transport.md).
+
 ### Check execution
 
 `--check` runs after each engine round in the worktree outside the engine sandbox. Codex and Claude also receive a one-tool `run_check` MCP server that runs the same command on demand; its output keeps the last 200 lines and times out after 1800 seconds. The check is controlled by the orchestrator, not proposed by the engine.

@@ -4,6 +4,7 @@
 #   flat     a subscription with a usage limit (OpenCode Go, ChatGPT plan, Claude subscription, Antigravity plan)
 #   metered  billed per token: refused unless --allow-paid
 # Optional `co_author = "Name <email>"` on a provider or entry adds `Co-Authored-By:` on `--commit`.
+# Optional `transport = "acp"` on an opencode or agy provider drives its ACP server instead of the CLI (default "cli").
 # Pick the active profile with `active`, $DELEGATE_PLAN or --plan.
 
 active = "free"

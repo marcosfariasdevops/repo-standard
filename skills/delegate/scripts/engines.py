@@ -9,6 +9,7 @@ from __future__ import annotations
 import atexit
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -344,13 +345,20 @@ def opencode_command(
     git_dirs: tuple[str, ...] | list[str] | None = None,
     home: str | None = None,
     mask_file: str | None = None,
+    acp: bool = False,
 ) -> list[str]:
-    """OpenCode run argv, wrapped in bubblewrap unless --no-sandbox."""
+    """OpenCode run argv, wrapped in bubblewrap unless --no-sandbox.
+
+    With acp the argv starts `opencode acp` in the same sandbox; the model, session and prompt then go over ACP.
+    """
     model = spec["model"]
     if spec.get("effort"):
         model = f"{model.split('#', 1)[0]}#{spec['effort']}"
-    cmd = [opencode, "run", "--standalone", "--auto", "--format", "json", "--archived", "-m", model]
-    cmd += (["-s", session] if session else []) + [prompt]
+    if acp:
+        cmd = [opencode, "acp"]
+    else:
+        cmd = [opencode, "run", "--standalone", "--auto", "--format", "json", "--archived", "-m", model]
+        cmd += (["-s", session] if session else []) + [prompt]
     if not sandbox:
         return cmd
     return (
@@ -2291,6 +2299,7 @@ def agy_settings(
     check: str | None = None,
     git_dirs: tuple[str, ...] | list[str] | None = None,
     token_files: tuple[str, ...] | list[str] = (),
+    acp: bool = False,
 ) -> dict:
     """Session-only `--settings` for agy: writes only to the unit's paths, read-only commands plus the check,
     no MCP, no web, no commit.
@@ -2319,9 +2328,16 @@ def agy_settings(
     rule = agy_check_rule(check)
     if rule:
         allow.append(rule)
+    if acp:
+        # why: over ACP delegate answers each request from the scope, so nothing is pre-approved: Default mode
+        # ("agentMode": "") with request-review sends every file write and command to session/request_permission,
+        # where accept-edits would approve workspace edits on its own; the deny rules stay
+        allow = []
     return {
-        "agentMode": "accept-edits",
-        "toolPermission": "request-review",
+        "agentMode": "" if acp else "accept-edits",
+        # why: agy 1.6.1's changelog: "A `Tool Permission` setting of `strict` now also takes precedence over Auto and
+        # accept-edits modes, so file edits still ask for approval under `strict`"; ACP rounds use it on top of Default
+        "toolPermission": "strict" if acp else "request-review",
         # why: agy's terminal sandbox has no effect nested in bubblewrap (tested with agy 1.6.1)
         "enableTerminalSandbox": False,
         "allowNonWorkspaceAccess": False,
@@ -2420,8 +2436,13 @@ def agy_command(
     stage: str | None = None,
     schema: str | None = None,
     box: str | None = None,
+    acp: bool = False,
 ) -> list[str]:
     """`agy -p` argv in print mode with JSON output, wrapped in bubblewrap unless --no-sandbox.
+
+    With acp the argv starts `agy acp` in the same sandbox layout. `agy acp` takes no --settings, so the wrapper
+    writes the same session settings over the sandbox's copy of settings.json (a file on the state tmpfs, never
+    copied back); the model, session and prompt go over ACP, and schema is not used.
 
     schema is the path of a JSON schema file for `--json-schema`: agy then returns the report as `structured_output`.
     Inside bubblewrap the file is bound read-only, because the skill may sit under the masked $HOME.
@@ -2432,12 +2453,17 @@ def agy_command(
     """
     stage = stage if sandbox else None
     state = agy_state_dir(home)
-    staged = sorted(n for n in os.listdir(stage) if os.path.isfile(os.path.join(stage, n))) if stage else []
+    staged = sorted(
+        n for n in os.listdir(stage) if os.path.isfile(os.path.join(stage, n)) and not n.startswith(AGY_ACP_SETTINGS)
+    ) if stage else []
     # why: every staged file (token, settings, db) and any token agy_token_files found stays out of the file tools
+    # why: the stage holds the host settings overlay too; deny the whole directory, which keeps the deny list (and
+    # the overlay's content-addressed name) stable across rounds
     tokens = [os.path.join(root, n) for n in staged for root in (state, agy_stage_path(home))]
+    tokens += [agy_stage_path(home)] if stage else []
     tokens += [t for t in (agy_token_files(home) if stage else []) if t not in tokens]
     model, effort = agy_model(spec)
-    settings = agy_settings(cwd, plan=plan, write=write, check=check, git_dirs=git_dirs, token_files=tokens)
+    settings = agy_settings(cwd, plan=plan, write=write, check=check, git_dirs=git_dirs, token_files=tokens, acp=acp)
     cmd = [
         agy,
         "--output-format",
@@ -2454,6 +2480,8 @@ def agy_command(
     cmd += ["--conversation", session] if session else []
     cmd += ["--json-schema", schema] if schema else []
     cmd += ["-p", prompt + agy_rules(check, write)]
+    if acp:
+        cmd, schema = [agy, "acp"], None
     if not sandbox:
         return cmd
     prefix = sandbox_prefix(
@@ -2468,10 +2496,59 @@ def agy_command(
         state_dirs=(),
         extra_args=agy_state_layout(home, stage, box if sandbox else None) + (["--ro-bind", schema, schema] if schema else []),
     )
-    if stage:
+    if stage and acp:
+        # why: the host settings stay, overlaid with the session's keys as --settings would; permissions are replaced.
+        # The overlay is a 0600 file in the private stage, never in argv (other users can read /proc/<pid>/cmdline);
+        # cp -a brings it onto the state tmpfs with the rest, where it is renamed over settings.json
+        overlay = _agy_host_settings(stage)
+        overlay.update(settings)
+        name = _agy_write_acp_settings(stage, overlay)
+        cmd = [
+            "/bin/sh",
+            "-c",
+            '/bin/cp -a "$1"/. "$2"/ && /bin/mv -f "$2/$3" "$2"/settings.json '
+            '&& /bin/rm -f "$2"/' + AGY_ACP_SETTINGS + '-*.json && shift 3 && exec "$@"',
+            "delegate-agy",
+            agy_stage_path(home),
+            state,
+            name,
+        ] + cmd
+    elif stage:
         # why: cp -a keeps the 0600 copies; they land as regular files on the state tmpfs, never as mounts
         cmd = ["/bin/sh", "-c", '/bin/cp -a "$1"/. "$2"/ && shift 2 && exec "$@"', "delegate-agy", agy_stage_path(home), state] + cmd
     return prefix + agy_workspace_masks(cwd) + cmd
+
+
+AGY_ACP_SETTINGS = ".delegate-acp-settings"
+
+
+def _agy_write_acp_settings(stage: str, settings: dict) -> str:
+    """Write the ACP session settings as a 0600 file in the private stage; returns its name (content-addressed, so
+    the main and review rounds of one run each get their own)."""
+    data = json.dumps(settings, separators=(",", ":"), sort_keys=True).encode()
+    name = f"{AGY_ACP_SETTINGS}-{hashlib.sha256(data).hexdigest()[:16]}.json"
+    try:
+        fd = os.open(os.path.join(stage, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return name  # why: the stage is private to this run; the same name holds the same content
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    return name
+
+
+def _agy_host_settings(stage: str) -> dict:
+    """The staged copy of the host settings.json as an object, or {} when it is absent, too big or not an object."""
+    try:
+        fd = os.open(os.path.join(stage, "settings.json"), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return {}
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(AGY_STAGE_MAX_BYTES + 1)
+        data = json.loads(raw) if len(raw) <= AGY_STAGE_MAX_BYTES else None
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _agy_envelope(stdout: str) -> dict | None:

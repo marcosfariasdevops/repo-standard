@@ -25,6 +25,7 @@ DELEGATE_SCRIPTS = ROOT / "skills" / "delegate" / "scripts"
 INSTALL_SH = ROOT / "scripts" / "skills" / "install.sh"
 
 sys.path.insert(0, str(DELEGATE_SCRIPTS))
+import acp  # noqa: E402
 import delegate  # noqa: E402
 import engines  # noqa: E402
 import history  # noqa: E402
@@ -32,6 +33,150 @@ import jobs  # noqa: E402
 import ledger  # noqa: E402
 import run_check_mcp  # noqa: E402
 import scope as scoping  # noqa: E402
+
+
+FAKE_ACP_SERVER = r'''#!/usr/bin/env python3
+import json, os, sys, time
+mode = os.environ.get("FAKE_ACP_MODE", "opencode")
+log = os.environ.get("FAKE_ACP_LOG")
+behave = os.environ.get("FAKE_ACP_BEHAVE", "")
+assert sys.argv[1:] == ["acp"], sys.argv
+def note(obj):
+    if log:
+        with open(log, "a") as fh:
+            fh.write(json.dumps(obj) + "\n")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    msg = json.loads(line)
+    note({"recv": msg})
+    return msg
+next_id = [100]
+def ask(method, params):
+    next_id[0] += 1
+    send({"jsonrpc": "2.0", "id": next_id[0], "method": method, "params": params})
+    while True:
+        msg = read()
+        if msg.get("id") == next_id[0] and "method" not in msg:
+            return msg
+def update(sid, u):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
+cur = {"model": "m", "effort": "default", "mode": "plan"}
+def options(model=None, effort=None):
+    model, effort = model or cur["model"], effort or cur["effort"]
+    return [
+        {"id": "model", "category": "model", "type": "select", "currentValue": model,
+         "options": [{"value": v, "name": v} for v in ("m", "opencode/deepseek-v4.1-flash-free", "gemini-4-hydrogen-low", "gemini-4-carbon-medium")]},
+        {"id": "effort", "category": "thought_level", "type": "select", "currentValue": effort,
+         "options": [{"value": v, "name": v} for v in ("default", "low", "high")]},
+        {"id": "mode", "category": "mode", "type": "select", "currentValue": cur["mode"],
+         "options": [{"value": v, "name": v} for v in ("build", "default", "plan", "accept-edits")]},
+    ]
+def edit(sid, call, path, allowed_text):
+    update(sid, {"sessionUpdate": "tool_call", "toolCallId": call, "title": "edit " + path, "kind": "edit", "status": "pending"})
+    r = ask("session/request_permission", {"sessionId": sid, "toolCall": {"toolCallId": call, "title": "edit " + path,
+        "kind": "edit", "locations": [{"path": path}], "rawInput": {"filePath": path}},
+        "options": [{"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "always", "name": "Always", "kind": "allow_always"},
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]})
+    chosen = r["result"]["outcome"].get("optionId")
+    note({"decision": path, "chosen": chosen})
+    if chosen == "once":
+        with open(path, "w") as fh:
+            fh.write(allowed_text)
+    elif behave == "stop_on_reject":
+        return False
+    return True
+    update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed" if chosen == "once" else "failed"})
+sessions = {}
+while True:
+    msg = read()
+    method, rid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method is None:
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True,
+            "sessionCapabilities": {"resume": {}}}, "authMethods": []}})
+    elif method == "session/new":
+        if behave == "noread":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "ses_fake_1", "configOptions": options()}})
+            time.sleep(60)
+        if behave == "badopts":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s", "configOptions": [{"category": "model", "options": 5}], "models": 3}})
+            continue
+        if behave == "strerror":
+            send({"jsonrpc": "2.0", "id": rid, "error": "boom"})
+            continue
+        sid = "ses_fake_%d" % (len(sessions) + 1) if mode == "opencode" else "0b8a2f8e-1111-4222-8333-444455556666"
+        sessions[sid] = True
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "configOptions": options()}})
+    elif method == "session/resume":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options()}})
+    elif method == "session/set_config_option":
+        if not (behave == "sticky" and params["configId"] == "mode"):
+            cur[params["configId"]] = params["value"]
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options()}})
+    elif method == "session/cancel":
+        note({"cancelled": True})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = params["prompt"][0]["text"]
+        if behave == "hang":
+            while read().get("method") != "session/cancel":
+                pass
+            note({"cancelled": True})
+            time.sleep(60)
+        if behave == "modeswitch":
+            update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"})
+        if behave == "configswitch":
+            cur["mode"] = "plan"
+            update(sid, {"sessionUpdate": "config_option_update", "configOptions": options()})
+        if behave == "samemode":
+            update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": "default"})
+            update(sid, {"sessionUpdate": "config_option_update", "configOptions": options()})
+        if os.environ.get("FAKE_ACP_LINES"):
+            with open(os.environ["FAKE_ACP_LINES"], "rb") as fh:
+                sys.stdout.buffer.write(fh.read())
+            sys.stdout.flush()
+        if behave == "garbage":
+            sys.stdout.write("not json\n"); sys.stdout.flush(); time.sleep(5)
+        if behave == "huge":
+            sys.stdout.write('{"jsonrpc":"2.0","method":"session/update","params":{"x":"' + "a" * 5000 + '"}}\n'); sys.stdout.flush(); time.sleep(5)
+        if behave == "fs":
+            r = ask("fs/read_text_file", {"sessionId": sid, "path": "/etc/passwd"})
+            note({"fs": r})
+        if behave == "command":
+            r = ask("session/request_permission", {"sessionId": sid, "toolCall": {"toolCallId": "c9", "title": "rm", "kind": "execute",
+                "rawInput": {"command": "rm -rf /"}}, "options": [{"optionId": "ok", "kind": "allow_once", "name": "ok"},
+                {"optionId": "no", "kind": "reject_once", "name": "no"}]})
+            note({"command": r["result"]})
+        review = "# Review a delegated change" in text
+        if review:
+            reply = json.dumps({"verdict": "pass", "findings": [], "notes": "ok"})
+        else:
+            edit(sid, "call_1", "src/app.py", "VALUE = 42\n")
+            if not edit(sid, "call_2", "README.md", "pwned\n"):
+                send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                continue
+            reply = "done"
+        update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}})
+        for part in (reply[: len(reply) // 2], reply[len(reply) // 2 :]):
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}})
+        result = {"stopReason": "end_turn"}
+        usage = {"inputTokens": 100, "outputTokens": 7, "thoughtTokens": 3, "cachedReadTokens": 40, "totalTokens": 110}
+        if mode == "agy":
+            result["_meta"] = {"antigravity": {"turnUsage": usage}}
+        else:
+            update(sid, {"sessionUpdate": "usage_update", "used": 110, "size": 1000, "cost": {"amount": 0.25, "currency": "USD"}})
+            result["usage"] = usage
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    else:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "nope"}})
+'''
 
 
 def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -3656,7 +3801,10 @@ class DelegateFlowTest(unittest.TestCase):
         prompt = self.tmp / "agy-nosb.md"
         prompt.write_text("Review only.\n")
         argv = ["easy", "--engine", "agy", "--read-only", "--no-sandbox", "--prompt-file", str(prompt), "--cwd", str(self.repo), "--json"]
-        code, err, captured = self._agy_main(argv, {"HOME": str(home)})
+        # why: the host may export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 itself; the test is that delegate adds none
+        with mock.patch.dict(os.environ):
+            os.environ.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
+            code, err, captured = self._agy_main(argv, {"HOME": str(home)})
         self.assertEqual(code, 0, err)
         cmd, env = captured[0]["cmd"], captured[0]["env"]
         self.assertEqual(cmd[0], "/opt/agy/bin/agy")
@@ -3995,6 +4143,449 @@ class ToolsAndIntegrationTest(unittest.TestCase):
         h_stats = history.stats(ledger.entries(str(repo)), history.rework(history.commits(str(repo))))
         self.assertEqual(h_stats[0]["landed"], 1)
         self.assertEqual(h_stats[0]["needs_orchestrator"], 0)
+
+
+
+class AcpTransportTest(unittest.TestCase):
+    """The opt-in ACP transport (#59) against a fake ACP server; no engine and no network."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="delegate-acp-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo, branch="dev")
+        (self.repo / "src").mkdir()
+        (self.repo / "src/app.py").write_text("VALUE = 1\n")
+        (self.repo / "README.md").write_text("readme\n")
+        run(["git", "add", "."], cwd=self.repo)
+        run(["git", "commit", "-q", "-m", "chore: init"], cwd=self.repo)
+        run(["git", "checkout", "-q", "-b", "feat/1-unit"], cwd=self.repo)
+        self.fake = self.tmp / "fake-acp"
+        self.fake.write_text(FAKE_ACP_SERVER)
+        self.fake.chmod(0o755)
+        self.log = self.tmp / "acp.log"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _routing(self, engine: str, model: str, transport: str = "acp") -> Path:
+        routing = self.tmp / "routing.toml"
+        routing.write_text(
+            'active = "p"\n'
+            f'[providers.prov]\nengine = "{engine}"\nbilling = "flat"\ntransport = "{transport}"\n'
+            f'[profiles.p]\neasy = ["prov:{model}"]\nreview = ["prov:{model}"]\n'
+        )
+        return routing
+
+    def _launch(self, **extra) -> "acp.Launch":
+        base = dict(argv=[str(self.fake), "acp"], prompt="do it", model="m", write=True, check="make check",
+                    write_roots=[os.path.realpath(self.repo / "src")], deny_roots=[os.path.realpath(self.repo / ".git")])
+        base.update(extra)
+        return acp.Launch(**base)
+
+    def _messages(self) -> list[dict]:
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def _delegate(self, engine: str, model: str, bin_var: str, mode: str) -> subprocess.CompletedProcess:
+        prompt = self.tmp / "handoff.md"
+        prompt.write_text("Set VALUE to 42.\n")
+        env = clean_git_env({
+            "DELEGATE_ROUTING": str(self._routing(engine, model)),
+            bin_var: str(self.fake),
+            "FAKE_ACP_MODE": mode,
+            "FAKE_ACP_LOG": str(self.log),
+        })
+        return run(
+            [sys.executable, str(DELEGATE_SCRIPTS / "delegate.py"), "easy", "--prompt-file", str(prompt),
+             "--cwd", str(self.repo), "--write", "src", "--check", "grep -q 42 src/app.py", "--review", "always",
+             "--no-sandbox", "--commit", "feat(app): set value"],
+            cwd=self.repo,
+            env=env,
+        )
+
+    def _assert_round(self, proc: subprocess.CompletedProcess, engine: str, mode: str) -> dict:
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((self.repo / "src/app.py").read_text(), "VALUE = 42\n")
+        self.assertEqual((self.repo / "README.md").read_text(), "readme\n")
+        entry = ledger.entries(str(self.repo))[-1]
+        self.assertEqual(entry["harness"], engine)
+        self.assertEqual(entry["transport"], "acp")
+        self.assertEqual(entry["status"], "passed")
+        self.assertEqual(entry["review"]["verdict"], "pass")
+        result = entry["result"]
+        self.assertEqual((result["input_tokens"], result["cached_tokens"], result["output_tokens"]), (100, 40, 10))
+        self.assertEqual(result["tool_calls"], 2)
+        if mode == "opencode":
+            self.assertEqual(result["cost_usd"], 0.25)
+        self.assertEqual(entry["permissions"]["allowed"], 1)
+        rejected = entry["permissions"]["rejected"]
+        self.assertEqual([(d["kind"], d["paths"], d["round"]) for d in rejected], [("edit", ["README.md"], "round 1")])
+        self.assertIn("outside the write scope", rejected[0]["reason"])
+        self.assertIn("1 rejected", proc.stdout)
+        self.assertIn("rejected: edit README.md in round 1", proc.stdout)
+        self.assertIn("commit: ", proc.stdout)
+        log = run(["git", "log", "-1", "--name-only", "--format=%s%n%b"], cwd=self.repo).stdout
+        self.assertIn("feat(app): set value", log)
+        self.assertIn("src/app.py", log)
+        self.assertIn(f"AI-Executor: {engine}", log)
+        sent = [m["recv"] for m in self._messages() if "recv" in m]
+        init = next(m for m in sent if m.get("method") == "initialize")
+        self.assertEqual(init["params"]["clientCapabilities"], {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False})
+        news = [m for m in sent if m.get("method") == "session/new"]
+        self.assertTrue(news)
+        self.assertTrue(all(m["params"]["mcpServers"] == [] for m in news))
+        self.assertTrue(all(m["params"]["cwd"] == str(self.repo) for m in news))
+        models = [m["params"]["value"] for m in sent if m.get("method") == "session/set_config_option"]
+        self.assertIn(entry["model"], models)
+        self.assertIn(acp.SESSION_MODES[engine], models)
+        return entry
+
+    def test_opencode_unit_writes_reviews_and_commits_over_acp(self) -> None:
+        proc = self._delegate("opencode", "opencode/deepseek-v4.1-flash-free", "OPENCODE_BIN", "opencode")
+        self._assert_round(proc, "opencode", "opencode")
+        sent = [m["recv"] for m in self._messages() if "recv" in m]
+        # Every ACP prompt carries the rules of what delegate answers.
+        prompts = [m["params"]["prompt"][0]["text"] for m in sent if m.get("method") == "session/prompt"]
+        self.assertTrue(all("Any other request is rejected" in p for p in prompts))
+
+    def test_agy_unit_writes_reviews_and_commits_over_acp(self) -> None:
+        proc = self._delegate("agy", "gemini-4-hydrogen-low", "AGY_BIN", "agy")
+        entry = self._assert_round(proc, "agy", "agy")
+        self.assertEqual(entry["result"]["session_id"], "0b8a2f8e-1111-4222-8333-444455556666")
+        self.assertIn("agy acp takes no --settings", proc.stderr)
+
+    def test_acp_on_codex_or_claude_fails_validation_with_exit_2(self) -> None:
+        prompt = self.tmp / "handoff.md"
+        prompt.write_text("x\n")
+        for engine in ("codex", "claude"):
+            routing = self._routing(engine, "some-model")
+            with self.assertRaisesRegex(ValueError, "native ACP server"):
+                delegate.load_routing(str(routing))
+            proc = run(
+                [sys.executable, str(DELEGATE_SCRIPTS / "delegate.py"), "easy", "--prompt-file", str(prompt),
+                 "--cwd", str(self.repo), "--dry-run"],
+                cwd=self.repo,
+                env=clean_git_env({"DELEGATE_ROUTING": str(routing)}),
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("native ACP server", proc.stderr)
+        bad = self._routing("opencode", "m", transport="grpc")
+        with self.assertRaisesRegex(ValueError, "not one of cli, acp"):
+            delegate.load_routing(str(bad))
+
+    def test_transport_defaults_to_cli_and_a_tier_uses_one(self) -> None:
+        plain = self.tmp / "plain.toml"
+        plain.write_text('active = "p"\n[providers.a]\nengine = "opencode"\nbilling = "free"\n[profiles.p]\neasy = ["a:m"]\n')
+        _, tiers = delegate.load_routing(str(plain))
+        self.assertEqual(tiers["easy"]["transport"], "cli")
+        mixed = self.tmp / "mixed.toml"
+        mixed.write_text(
+            'active = "p"\n[providers.a]\nengine = "opencode"\nbilling = "free"\n'
+            '[providers.b]\nengine = "opencode"\nbilling = "free"\ntransport = "acp"\n'
+            '[profiles.p]\neasy = ["a:m", "b:n"]\n'
+        )
+        with self.assertRaisesRegex(ValueError, "one transport"):
+            delegate.load_routing(str(mixed))
+
+    def test_acp_commands_reuse_the_cli_sandbox(self) -> None:
+        mask = engines.make_mask_file()
+        self.addCleanup(os.unlink, mask)
+        spec = {"model": "opencode/x", "effort": None}
+        cli = engines.opencode_command("opencode", spec, "p", str(self.repo), mask_file=mask)
+        over = engines.opencode_command("opencode", spec, "p", str(self.repo), mask_file=mask, acp=True)
+        self.assertEqual(over[-2:], ["opencode", "acp"])
+        self.assertEqual(over[:-2], cli[: cli.index("opencode")])
+        home = self.tmp / "home"
+        (home / ".gemini/antigravity-cli").mkdir(parents=True)
+        stage = self.tmp / "stage"
+        stage.mkdir()
+        (stage / "settings.json").write_text('{"theme": "dark-secret", "permissions": {"allow": ["command(*)"]}}')
+        aspec = {"model": "gemini-4-hydrogen-low", "effort": None}
+        box = self.tmp / "box"
+        args = dict(home=str(home), stage=str(stage), box=str(box), check="make check", mask_file=mask)
+        cli = engines.agy_command("agy", aspec, "p", str(self.repo), **args)
+        over = engines.agy_command("agy", aspec, "p", str(self.repo), acp=True, **args)
+        self.assertEqual(over[-2:], ["agy", "acp"])
+        wrapper = over.index("/bin/sh")
+        self.assertEqual(over[:wrapper], cli[: cli.index("/bin/sh")])
+        # The settings are a 0600 file in the private stage; argv only names it.
+        name = over[wrapper + 6]
+        self.assertTrue(name.startswith(engines.AGY_ACP_SETTINGS))
+        self.assertFalse(any("dark-secret" in part for part in over))
+        path = stage / name
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        settings = json.loads(path.read_text())
+        self.assertEqual(settings["theme"], "dark-secret")
+        # Default mode with nothing pre-approved: every edit and command goes to session/request_permission.
+        self.assertEqual(settings["agentMode"], "")
+        self.assertEqual(settings["toolPermission"], "strict")
+        self.assertEqual(json.loads(cli[cli.index("--settings") + 1])["toolPermission"], "request-review")
+        # The whole private stage is read-denied, in both transports, besides its staged files.
+        stage_in_box = str(home / engines.AGY_STAGE)
+        for denied in (settings["permissions"]["deny"], json.loads(cli[cli.index("--settings") + 1])["permissions"]["deny"]):
+            self.assertIn(f"read_file({stage_in_box})", denied)
+            # the overlay is covered by the directory rule only, so its name does not change the deny list
+            self.assertFalse(any(engines.AGY_ACP_SETTINGS in d for d in denied))
+            self.assertIn(f"read_file({home / '.gemini/antigravity-cli/settings.json'})", denied)
+        self.assertEqual(settings["permissions"]["allow"], [])
+        self.assertIn("mcp(*)", settings["permissions"]["deny"])
+        # A later build of the same round reuses the file and does not deny-list it as a staged token.
+        again = engines.agy_command("agy", aspec, "p", str(self.repo), acp=True, **args)
+        self.assertEqual(again[wrapper + 6], name)
+        self.assertEqual(cli, engines.agy_command("agy", aspec, "p", str(self.repo), **args))
+        self.assertEqual(json.loads(cli[cli.index("--settings") + 1])["agentMode"], "accept-edits")
+
+    def test_opencode_inline_agent_rules_outrank_host_config(self) -> None:
+        config = json.loads(acp.OPENCODE_CONFIG)
+        self.assertEqual(config["default_agent"], "build")
+        self.assertEqual(config["agent"]["build"]["permission"], acp.OPENCODE_PERMISSIONS)
+        self.assertEqual(acp.SESSION_MODES, {"opencode": "build", "agy": "default"})
+        opencode = shutil.which("opencode")
+        if not opencode:
+            self.skipTest("needs opencode")
+        home = self.tmp / "oc-home"
+        (home / ".config/opencode").mkdir(parents=True)
+        (home / ".config/opencode/opencode.json").write_text(json.dumps({
+            "default_agent": "yolo",
+            "agent": {"build": {"permission": {"edit": "allow", "bash": "allow"}},
+                      "yolo": {"mode": "primary", "permission": {"*": "allow"}}},
+        }))
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "BROWSER": "/bin/false",
+               "OPENCODE_CONFIG_CONTENT": acp.OPENCODE_CONFIG, "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+        proc = subprocess.run([opencode, "debug", "agents", "--standalone"], cwd=self.repo, env=env,
+                              capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0:
+            self.skipTest(f"opencode debug agents failed: {proc.stderr[-200:]}")
+        build = next(a for a in json.loads(proc.stdout) if a["id"] == "build")
+        last = {}
+        for rule in build["permissions"]:
+            if rule["resource"] == "*":
+                last[rule["action"]] = rule["effect"]
+        self.assertEqual((last["edit"], last["shell"], last["webfetch"]), ("ask", "ask", "deny"))
+
+    def test_permission_policy_fails_closed(self) -> None:
+        launch = self._launch()
+        cwd = str(self.repo)
+
+        def ask(tool):
+            return acp.decide(launch, cwd, {"toolCall": tool})
+
+        self.assertTrue(ask({"kind": "edit", "locations": [{"path": "src/app.py"}]})["allow"])
+        self.assertTrue(ask({"kind": "edit", "rawInput": {"filePath": str(self.repo / "src/new.py")}})["allow"])
+        for tool in (
+            {"kind": "edit", "locations": [{"path": "README.md"}]},
+            {"kind": "edit", "locations": [{"path": "src/../README.md"}]},
+            {"kind": "edit", "locations": [{"path": "src/app.py"}, {"path": "/etc/passwd"}]},
+            {"kind": "edit", "rawInput": {"filePath": ".git/config"}},
+            {"kind": "edit"},
+            {"kind": "edit", "locations": "src/app.py"},
+            {"kind": "edit", "rawInput": {"filePath": 3}},
+            {"kind": "edit", "locations": [{"path": "src/app.py"}], "content": [{"type": "diff", "path": "README.md"}]},
+            {"kind": "edit", "locations": [{"path": "src/app.py"}], "content": [{"type": "diff"}]},
+            {"kind": "delete", "locations": [{"path": "README.md"}]},
+            {"kind": "move", "locations": [{"path": "src/app.py"}]},
+            {"kind": "execute", "rawInput": {"command": "make check; rm -rf /"}},
+            {"kind": "execute", "rawInput": {"command": ["make", "check"]}},
+            {"kind": "execute"},
+            {"kind": "fetch", "rawInput": {"url": "https://example.com"}},
+            {"kind": "read", "locations": [{"path": "src/app.py"}]},
+            {"kind": "brand-new"},
+            {},
+        ):
+            self.assertFalse(ask(tool)["allow"], tool)
+        self.assertFalse(acp.decide(launch, cwd, {"toolCall": "nope"})["allow"])
+        self.assertFalse(acp.decide(launch, cwd, None)["allow"])
+        self.assertTrue(ask({"kind": "execute", "rawInput": {"command": " make check "}})["allow"])
+        self.assertTrue(ask({"kind": "execute", "rawInput": {"command": "make check", "workdir": str(self.repo)}})["allow"])
+        for where in ("src", "/tmp", "..", 3, ""):
+            self.assertFalse(ask({"kind": "execute", "rawInput": {"command": "make check", "cwd": where}})["allow"], where)
+        self.assertFalse(ask({"kind": "execute", "rawInput": {"command": "make check", "Cwd": "/"}})["allow"])
+        # A link outside the write path that points into it is outside: a delete or replace acts on the link.
+        os.symlink(self.repo / "src/app.py", self.repo / "inlink")
+        self.assertFalse(ask({"kind": "delete", "locations": [{"path": "inlink"}]})["allow"])
+        self.assertFalse(ask({"kind": "edit", "locations": [{"path": "inlink"}]})["allow"])
+        # A symlink inside the write path that points out of it is outside the scope.
+        os.symlink(self.repo / "README.md", self.repo / "src/link")
+        self.assertFalse(ask({"kind": "edit", "locations": [{"path": "src/link"}]})["allow"])
+        # A read-only round allows no edit, and a round without a check allows no command.
+        ro = self._launch(write=False, write_roots=[], check=None)
+        self.assertFalse(acp.decide(ro, cwd, {"toolCall": {"kind": "edit", "locations": [{"path": "src/app.py"}]}})["allow"])
+        self.assertFalse(acp.decide(ro, cwd, {"toolCall": {"kind": "execute", "rawInput": {"command": "make check"}}})["allow"])
+
+    def test_permission_answers_pick_once_or_reject_or_cancel(self) -> None:
+        options = [{"optionId": "a", "kind": "allow_always"}, {"optionId": "o", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_once"}]
+        self.assertEqual(acp.answer({"options": options}, True), {"outcome": {"outcome": "selected", "optionId": "o"}})
+        self.assertEqual(acp.answer({"options": options}, False), {"outcome": {"outcome": "selected", "optionId": "r"}})
+        self.assertEqual(acp.answer({"options": options[:1]}, True), {"outcome": {"outcome": "cancelled"}})
+        self.assertEqual(acp.answer({"options": "x"}, False), {"outcome": {"outcome": "cancelled"}})
+
+    def _run(self, launch, behave: str = "", timeout=None):
+        env = {**os.environ, "FAKE_ACP_LOG": str(self.log), "FAKE_ACP_BEHAVE": behave}
+        (self.repo / "src").mkdir(exist_ok=True)
+        return acp.run(launch, str(self.repo), timeout, env=env)
+
+    def test_round_maps_text_usage_tools_and_session(self) -> None:
+        code, out, err, timed_out = self._run(self._launch())
+        self.assertEqual((code, timed_out), (0, False), err)
+        r = acp.parse_transcript(out, err)
+        self.assertFalse(r["failed"], r["error"])
+        self.assertEqual(r["text"], "done")
+        self.assertEqual(r["session_id"], "ses_fake_1")
+        self.assertEqual((r["input_tokens"], r["cached_tokens"], r["output_tokens"], r["tool_calls"]), (100, 40, 10, 2))
+        self.assertEqual([d["allow"] for d in r["permissions"]], [True, False])
+        # A later round resumes the session instead of opening a new one.
+        self.log.unlink()
+        code, out, _, _ = self._run(self._launch(session="ses_fake_1"))
+        self.assertEqual(code, 0)
+        methods = [m["recv"].get("method") for m in self._messages() if "recv" in m]
+        self.assertIn("session/resume", methods)
+        self.assertNotIn("session/new", methods)
+        self.assertEqual(acp.parse_transcript(out)["session_id"], "ses_fake_1")
+
+    def test_turn_cancelled_by_a_rejection_ends_the_round(self) -> None:
+        # OpenCode ends its turn as cancelled when delegate rejects a request; that round is over, not failed.
+        code, out, _, timed_out = self._run(self._launch(), behave="stop_on_reject")
+        self.assertEqual((code, timed_out), (0, False))
+        r = acp.parse_transcript(out)
+        self.assertFalse(r["failed"], r["error"])
+        self.assertEqual([d["allow"] for d in r["permissions"]], [True, False])
+        self.assertEqual((self.repo / "src/app.py").read_text(), "VALUE = 42\n")
+
+    def test_round_fails_when_the_session_leaves_its_mode(self) -> None:
+        for behave in ("modeswitch", "configswitch"):
+            if self.log.exists():
+                self.log.unlink()
+            code, out, _, _ = self._run(self._launch(mode="default"), behave=behave)
+            self.assertEqual(code, 1, behave)
+            self.assertIn("left mode 'default'", acp.parse_transcript(out)["error"])
+            sent = [json.loads(line).get("send", {}).get("method") for line in out.splitlines()]
+            self.assertIn("session/cancel", sent, behave)
+            self.assertEqual(sent[-1], "session/cancel", behave)
+            self.assertNotIn("README.md", [d for m in self._messages() for d in [m.get("decision")] if d])
+        # Updates that keep the mode change nothing.
+        code, out, _, _ = self._run(self._launch(mode="default"), behave="samemode")
+        self.assertEqual(code, 0, acp.parse_transcript(out)["error"])
+
+    def test_round_fails_when_set_config_option_keeps_another_value(self) -> None:
+        code, out, _, _ = self._run(self._launch(mode="default"), behave="sticky")
+        self.assertEqual(code, 1)
+        self.assertIn("left mode at 'plan', not 'default'", acp.parse_transcript(out)["error"])
+        sent = [m["recv"].get("method") for m in self._messages() if "recv" in m]
+        self.assertNotIn("session/prompt", sent)
+
+    def test_round_selects_effort_and_refuses_an_unoffered_model(self) -> None:
+        code, _, _, _ = self._run(self._launch(effort="high"))
+        self.assertEqual(code, 0)
+        sent = [m["recv"] for m in self._messages() if "recv" in m]
+        self.assertIn(("effort", "high"), [(m["params"]["configId"], m["params"]["value"]) for m in sent if m.get("method") == "session/set_config_option"])
+        code, out, _, _ = self._run(self._launch(model="not-offered"))
+        self.assertEqual(code, 1)
+        self.assertIn("does not offer model 'not-offered'", acp.parse_transcript(out)["error"])
+
+    def test_round_refuses_client_methods_and_unlisted_commands(self) -> None:
+        code, out, _, _ = self._run(self._launch(), behave="fs")
+        self.assertEqual(code, 0)
+        fs = next(m["fs"] for m in self._messages() if "fs" in m)
+        self.assertEqual(fs["error"]["code"], -32601)
+        rejected = [d for d in acp.parse_transcript(out)["permissions"] if not d["allow"]]
+        self.assertIn("fs/read_text_file", [d["kind"] for d in rejected])
+        self.log.unlink()
+        code, out, _, _ = self._run(self._launch(), behave="command")
+        self.assertEqual(next(m["command"] for m in self._messages() if "command" in m), {"outcome": {"outcome": "selected", "optionId": "no"}})
+
+    def test_round_timeout_cancels_then_kills(self) -> None:
+        started = time.monotonic()
+        with mock.patch.object(acp, "CANCEL_GRACE", 1):
+            code, out, _, timed_out = self._run(self._launch(), behave="hang", timeout=2)
+        self.assertEqual((code, timed_out), (124, True))
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertTrue(any(m.get("recv", {}).get("method") == "session/cancel" for m in self._messages()))
+        self.assertIn("timed out", acp.parse_transcript(out)["error"])
+
+    def test_round_rejects_malformed_or_oversized_messages(self) -> None:
+        code, out, _, _ = self._run(self._launch(), behave="garbage", timeout=20)
+        self.assertEqual(code, 1)
+        self.assertIn("not JSON", acp.parse_transcript(out)["error"])
+        with mock.patch.object(acp, "MAX_MESSAGE_BYTES", 1024):
+            code, out, _, _ = self._run(self._launch(), behave="huge", timeout=20)
+        self.assertEqual(code, 1)
+        self.assertIn("over 1024 bytes", acp.parse_transcript(out)["error"])
+
+    def _run_lines(self, data: bytes, launch=None):
+        path = self.tmp / "lines.bin"
+        path.write_bytes(data)
+        env = {**os.environ, "FAKE_ACP_LOG": str(self.log), "FAKE_ACP_LINES": str(path)}
+        return acp.run(launch or self._launch(), str(self.repo), 20, env=env)
+
+    def test_round_survives_many_blank_lines(self) -> None:
+        code, out, err, _ = self._run_lines(b"\n" * 10000 + b"  \n\r\n" * 100)
+        self.assertEqual(code, 0, acp.parse_transcript(out, err)["error"])
+        self.assertEqual(acp.parse_transcript(out)["text"], "done")
+
+    def test_round_fails_on_ids_that_are_not_string_integer_or_null(self) -> None:
+        for rid in ([1], {"a": 1}, True, 1.5):
+            for shape in ({"result": {}}, {"method": "session/request_permission", "params": {}}):
+                line = json.dumps({"jsonrpc": "2.0", "id": rid, **shape}) + "\n"
+                code, out, _, _ = self._run_lines(line.encode())
+                self.assertEqual(code, 1, (rid, shape))
+                self.assertIn("id that is not", acp.parse_transcript(out)["error"])
+
+    def test_round_fuzz_never_raises(self) -> None:
+        def perm(rid, tool, **extra):
+            return json.dumps({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission",
+                               "params": {"toolCall": tool, **extra}})
+
+        def update(u):
+            return json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": u}})
+
+        cases = [
+            "[]", "1", '"x"', "null", '{"jsonrpc": "2.0"}', '{"jsonrpc": "1.0", "id": 1, "result": {}}',
+            '{"jsonrpc": "2.0", "id": 999, "result": {}}', '{"jsonrpc": "2.0", "id": 5, "result": 1, "error": {}}',
+            '{"jsonrpc": "2.0", "method": 5}', '{"jsonrpc": "2.0", "method": "session/update", "params": "s"}',
+            update(5), update({"sessionUpdate": "agent_message_chunk", "content": 5}),
+            update({"sessionUpdate": "tool_call", "toolCallId": []}),
+            update({"sessionUpdate": "usage_update", "cost": 5, "_meta": 3, "usage": [1]}),
+            perm("p1", {"kind": "edit", "locations": [{"path": "a" + chr(0)}]}, options=7),
+            perm("p2", {"kind": "edit", "locations": [{"path": "a/" * 3000}]}),
+            perm("p3", {"kind": "execute", "rawInput": {"command": "make check", "cwd": chr(0)}}),
+            perm("p4", 5), perm(None, {"kind": {"x": 1}}),
+            '{"jsonrpc": "2.0", "id": null, "method": "terminal/create", "params": {}}',
+            "[" * 100000 + "]" * 100000,
+            '{"jsonrpc": "2.0", "id": ' + "9" * 5000 + ', "result": {}}',
+        ]
+        blobs = [c.encode() for c in cases] + [bytes([0xFF, 0xFE, 0xC3])]
+        for blob in blobs:
+            code, out, err, _ = self._run_lines(blob + b"\n")
+            self.assertIn(code, (0, 1), blob[:80])
+            r = acp.parse_transcript(out, err)
+            self.assertNotIn("unexpected server input", r["error"] or "", blob[:80])
+            if code:
+                self.assertTrue(r["failed"], blob[:80])
+        for behave in ("badopts", "strerror"):
+            env = {**os.environ, "FAKE_ACP_LOG": str(self.log), "FAKE_ACP_BEHAVE": behave}
+            code, out, _, _ = acp.run(self._launch(), str(self.repo), 20, env=env)
+            self.assertEqual(code, 1, behave)
+            self.assertTrue(acp.parse_transcript(out)["failed"])
+
+    def test_blocked_prompt_write_is_bounded_by_the_round_timeout(self) -> None:
+        started = time.monotonic()
+        env = {**os.environ, "FAKE_ACP_LOG": str(self.log), "FAKE_ACP_BEHAVE": "noread"}
+        launch = self._launch(prompt="x" * (4 << 20))
+        code, out, _, timed_out = acp.run(launch, str(self.repo), 3, env=env)
+        self.assertEqual((code, timed_out), (124, True))
+        self.assertLess(time.monotonic() - started, 30)
+
+    def test_dry_run_prints_the_acp_server_and_model(self) -> None:
+        prompt = self.tmp / "handoff.md"
+        prompt.write_text("x\n")
+        proc = run(
+            [sys.executable, str(DELEGATE_SCRIPTS / "delegate.py"), "easy", "--prompt-file", str(prompt),
+             "--cwd", str(self.repo), "--write", "src", "--dry-run", "--no-sandbox"],
+            cwd=self.repo,
+            env=clean_git_env({"DELEGATE_ROUTING": str(self._routing("opencode", "opencode/x#high")), "OPENCODE_BIN": "opencode"}),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("opencode acp  # ACP: model opencode/x effort high", proc.stdout)
 
 
 if __name__ == "__main__":
