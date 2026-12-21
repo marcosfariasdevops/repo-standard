@@ -16,5 +16,6 @@ Add an opt-in `transport = "acp"` per routing provider, accepted only for `openc
 
 - OpenCode over ACP no longer runs with `--auto`: edits and commands are decided per request, and each rejection lands in the ledger and the run report.
 - One transcript format feeds the ledger for both engines; the CLI parsers stay for the default transport.
-- `agy acp` has no `--settings` or `--json-schema`: the session settings are written into the sandbox's own `settings.json`, and agy reports over ACP are parsed from text, so a sandbox is required for agy's settings to apply.
+- `agy acp` has no `--settings` or `--json-schema`: the session settings (Default mode, `request-review`, no allow rules, so every edit and command is asked) go from a `0600` file in the private stage into the sandbox's own `settings.json`, and agy reports over ACP are parsed from text, so a sandbox is required for agy's settings to apply.
+- OpenCode's host config is still loaded; the inline config repeats the rules on the `build` agent and makes it the default, because agent rules come last and the last match wins.
 - Each round pays the server start-up again, and a later round resumes the session through `session/resume` or `session/load`.
