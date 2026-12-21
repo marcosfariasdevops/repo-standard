@@ -65,13 +65,15 @@ def ask(method, params):
             return msg
 def update(sid, u):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
-def options(model="m", effort="default"):
+cur = {"model": "m", "effort": "default", "mode": "plan"}
+def options(model=None, effort=None):
+    model, effort = model or cur["model"], effort or cur["effort"]
     return [
         {"id": "model", "category": "model", "type": "select", "currentValue": model,
          "options": [{"value": v, "name": v} for v in ("m", "opencode/deepseek-v4.1-flash-free", "gemini-4-hydrogen-low", "gemini-4-carbon-medium")]},
         {"id": "effort", "category": "thought_level", "type": "select", "currentValue": effort,
          "options": [{"value": v, "name": v} for v in ("default", "low", "high")]},
-        {"id": "mode", "category": "mode", "type": "select", "currentValue": "plan",
+        {"id": "mode", "category": "mode", "type": "select", "currentValue": cur["mode"],
          "options": [{"value": v, "name": v} for v in ("build", "default", "plan", "accept-edits")]},
     ]
 def edit(sid, call, path, allowed_text):
@@ -115,7 +117,9 @@ while True:
     elif method == "session/resume":
         send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options()}})
     elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options(params["value"]) if params["configId"] == "model" else options(effort=params["value"])}})
+        if not (behave == "sticky" and params["configId"] == "mode"):
+            cur[params["configId"]] = params["value"]
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options()}})
     elif method == "session/cancel":
         note({"cancelled": True})
     elif method == "session/prompt":
@@ -126,6 +130,14 @@ while True:
                 pass
             note({"cancelled": True})
             time.sleep(60)
+        if behave == "modeswitch":
+            update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"})
+        if behave == "configswitch":
+            cur["mode"] = "plan"
+            update(sid, {"sessionUpdate": "config_option_update", "configOptions": options()})
+        if behave == "samemode":
+            update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": "default"})
+            update(sid, {"sessionUpdate": "config_option_update", "configOptions": options()})
         if os.environ.get("FAKE_ACP_LINES"):
             with open(os.environ["FAKE_ACP_LINES"], "rb") as fh:
                 sys.stdout.buffer.write(fh.read())
@@ -4306,7 +4318,15 @@ class AcpTransportTest(unittest.TestCase):
         self.assertEqual(settings["theme"], "dark-secret")
         # Default mode with nothing pre-approved: every edit and command goes to session/request_permission.
         self.assertEqual(settings["agentMode"], "")
-        self.assertEqual(settings["toolPermission"], "request-review")
+        self.assertEqual(settings["toolPermission"], "strict")
+        self.assertEqual(json.loads(cli[cli.index("--settings") + 1])["toolPermission"], "request-review")
+        # The whole private stage is read-denied, in both transports, besides its staged files.
+        stage_in_box = str(home / engines.AGY_STAGE)
+        for denied in (settings["permissions"]["deny"], json.loads(cli[cli.index("--settings") + 1])["permissions"]["deny"]):
+            self.assertIn(f"read_file({stage_in_box})", denied)
+            # the overlay is covered by the directory rule only, so its name does not change the deny list
+            self.assertFalse(any(engines.AGY_ACP_SETTINGS in d for d in denied))
+            self.assertIn(f"read_file({home / '.gemini/antigravity-cli/settings.json'})", denied)
         self.assertEqual(settings["permissions"]["allow"], [])
         self.assertIn("mcp(*)", settings["permissions"]["deny"])
         # A later build of the same round reuses the file and does not deny-list it as a staged token.
@@ -4430,6 +4450,28 @@ class AcpTransportTest(unittest.TestCase):
         self.assertFalse(r["failed"], r["error"])
         self.assertEqual([d["allow"] for d in r["permissions"]], [True, False])
         self.assertEqual((self.repo / "src/app.py").read_text(), "VALUE = 42\n")
+
+    def test_round_fails_when_the_session_leaves_its_mode(self) -> None:
+        for behave in ("modeswitch", "configswitch"):
+            if self.log.exists():
+                self.log.unlink()
+            code, out, _, _ = self._run(self._launch(mode="default"), behave=behave)
+            self.assertEqual(code, 1, behave)
+            self.assertIn("left mode 'default'", acp.parse_transcript(out)["error"])
+            sent = [json.loads(line).get("send", {}).get("method") for line in out.splitlines()]
+            self.assertIn("session/cancel", sent, behave)
+            self.assertEqual(sent[-1], "session/cancel", behave)
+            self.assertNotIn("README.md", [d for m in self._messages() for d in [m.get("decision")] if d])
+        # Updates that keep the mode change nothing.
+        code, out, _, _ = self._run(self._launch(mode="default"), behave="samemode")
+        self.assertEqual(code, 0, acp.parse_transcript(out)["error"])
+
+    def test_round_fails_when_set_config_option_keeps_another_value(self) -> None:
+        code, out, _, _ = self._run(self._launch(mode="default"), behave="sticky")
+        self.assertEqual(code, 1)
+        self.assertIn("left mode at 'plan', not 'default'", acp.parse_transcript(out)["error"])
+        sent = [m["recv"].get("method") for m in self._messages() if "recv" in m]
+        self.assertNotIn("session/prompt", sent)
 
     def test_round_selects_effort_and_refuses_an_unoffered_model(self) -> None:
         code, _, _, _ = self._run(self._launch(effort="high"))

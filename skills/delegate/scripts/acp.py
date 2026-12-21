@@ -73,6 +73,10 @@ SESSION_MODES = {"opencode": OPENCODE_AGENT, "agy": "default"}
 WRITE_TIMEOUT = 120  # seconds for one write to the server when the round has no timeout of its own
 
 
+class ModeChanged(RuntimeError):
+    """The session left the mode delegate selected: requests may no longer reach session/request_permission."""
+
+
 class ProtocolError(RuntimeError):
     """The server broke the protocol or a bound, or a request failed: the round fails and its group is killed."""
 
@@ -368,9 +372,29 @@ class Round:
         self.session: str | None = None
         self.rejected = 0
         self.cancelled = False
+        self.locked = False  # why: set once setup selected the mode; from then on any other mode fails the round
+
+    def watch(self, msg: dict) -> None:
+        """Fail the round when a session/update moves the session off the selected mode."""
+        if not (self.locked and self.launch.mode) or msg.get("method") != "session/update":
+            return
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        update = params.get("update") if isinstance(params.get("update"), dict) else {}
+        if update.get("sessionUpdate") == "current_mode_update":
+            mode = update.get("currentModeId", update.get("modeId"))
+        elif "configOptions" in update:
+            option = _option(update.get("configOptions"), "mode")
+            if option is None:
+                return  # why: an update that lists no mode option does not change the mode
+            mode = option.get("currentValue")
+        else:
+            return
+        if mode != self.launch.mode:
+            raise ModeChanged(f"the session left mode {self.launch.mode!r} for {mode!r}; the round was stopped")
 
     def handle(self, msg: dict) -> None:
         """Answer one request from the server; notifications only land in the transcript."""
+        self.watch(msg)
         method = msg.get("method")
         if method is None or "id" not in msg:
             return
@@ -448,6 +472,7 @@ class Round:
                 self.select_mode(step, modes, self.launch.mode)
             else:
                 self.select(step, options, "mode", self.launch.mode)
+        self.locked = True
 
     def select_mode(self, step, modes: dict, value: str) -> None:
         """The session/set_mode path, for a server that lists modes instead of a mode config option."""
@@ -482,7 +507,12 @@ class Round:
         if option.get("currentValue") == value:
             return options
         result = step("session/set_config_option", {"sessionId": self.session, "configId": option.get("id"), "value": value})
-        return result.get("configOptions") if isinstance(result.get("configOptions"), list) else options
+        # why: a server that answers but keeps another value (a mode above all) must not run the prompt
+        current = _option(result.get("configOptions"), category)
+        if current is None or current.get("currentValue") != value:
+            got = current.get("currentValue") if isinstance(current, dict) else None
+            raise ProtocolError(f"session/set_config_option left {category} at {got!r}, not {value!r}")
+        return result["configOptions"]
 
     def prompt(self, until) -> dict | None:
         """Send the prompt and serve the server until its answer; None when the round timed out."""
@@ -593,6 +623,16 @@ def run(launch: Launch, cwd: str, timeout: int | None = None, env: dict | None =
     except TimeoutError as step:
         channel.record("timeout", str(step))
         code, timed_out = 124, True
+    except ModeChanged as error:
+        channel.record("error", str(error))
+        # why: stop the turn first, so nothing runs in the new mode while the group is killed
+        if rnd.session:
+            channel.deadline = time.monotonic() + 2
+            try:
+                channel.notify("session/cancel", {"sessionId": rnd.session})
+            except (ProtocolError, TimeoutError):
+                pass
+        code = 1
     except ProtocolError as error:
         channel.record("error", str(error))
         if error.retry_after:

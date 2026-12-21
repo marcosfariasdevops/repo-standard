@@ -2335,7 +2335,9 @@ def agy_settings(
         allow = []
     return {
         "agentMode": "" if acp else "accept-edits",
-        "toolPermission": "request-review",
+        # why: agy 1.6.1's changelog: "A `Tool Permission` setting of `strict` now also takes precedence over Auto and
+        # accept-edits modes, so file edits still ask for approval under `strict`"; ACP rounds use it on top of Default
+        "toolPermission": "strict" if acp else "request-review",
         # why: agy's terminal sandbox has no effect nested in bubblewrap (tested with agy 1.6.1)
         "enableTerminalSandbox": False,
         "allowNonWorkspaceAccess": False,
@@ -2455,7 +2457,10 @@ def agy_command(
         n for n in os.listdir(stage) if os.path.isfile(os.path.join(stage, n)) and not n.startswith(AGY_ACP_SETTINGS)
     ) if stage else []
     # why: every staged file (token, settings, db) and any token agy_token_files found stays out of the file tools
+    # why: the stage holds the host settings overlay too; deny the whole directory, which keeps the deny list (and
+    # the overlay's content-addressed name) stable across rounds
     tokens = [os.path.join(root, n) for n in staged for root in (state, agy_stage_path(home))]
+    tokens += [agy_stage_path(home)] if stage else []
     tokens += [t for t in (agy_token_files(home) if stage else []) if t not in tokens]
     model, effort = agy_model(spec)
     settings = agy_settings(cwd, plan=plan, write=write, check=check, git_dirs=git_dirs, token_files=tokens, acp=acp)
