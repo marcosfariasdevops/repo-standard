@@ -106,6 +106,21 @@ def _write_conversation(db: Path, rows: list[str], extra_sql: str = "") -> None:
         con.close()
 
 
+
+def _write_with_wal(db: Path, rows: list[str], wal_rows: list[str]) -> None:
+    """A conversation db whose last commits (`wal_rows`) are only in its -wal, as a host db between checkpoints."""
+    _write_conversation(db, rows)
+    con = sqlite3.connect(db)
+    con.execute("PRAGMA wal_autocheckpoint=0")
+    con.executemany("INSERT INTO steps (step_payload) VALUES (?)", [(r,) for r in wal_rows])
+    con.commit()
+    files = {suffix: Path(f"{db}{suffix}").read_bytes() for suffix in ("", "-wal")}
+    con.close()
+    for suffix, data in files.items():
+        Path(f"{db}{suffix}").write_bytes(data)
+    Path(f"{db}-shm").unlink(missing_ok=True)
+
+
 def _read_conversation(db: Path) -> list[str]:
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
@@ -1238,7 +1253,12 @@ class EnginesAdapterTest(unittest.TestCase):
             "import engines\n"
             "seen = {}\n"
             "def probe(path, allowed, version):\n"
-            "    seen.update(ifaces=[n for _, n in socket.if_nameindex()], root=sorted(os.listdir('/')), inputs=sorted(os.listdir(sys.argv[2])),\n"
+            "    try:\n"
+            "        os.unshare(os.CLONE_NEWUSER)\n"
+            "        userns = True\n"
+            "    except OSError:\n"
+            "        userns = False\n"
+            "    seen.update(userns=userns, ifaces=[n for _, n in socket.if_nameindex()], root=sorted(os.listdir('/')), inputs=sorted(os.listdir(sys.argv[2])),\n"
             "                writable=writable, home=os.path.exists(%r), env=sorted(os.environ),\n"
             "                limits=[resource.getrlimit(getattr(resource, n))[0] for n in ('RLIMIT_AS', 'RLIMIT_CPU', 'RLIMIT_NOFILE')])\n"
             "    return json.dumps(seen)\n"
@@ -1252,6 +1272,8 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertFalse(seen["writable"])
         self.assertFalse(seen["home"])
         self.assertNotIn("home", seen["root"])
+        self.assertNotIn("tmp", seen["root"])
+        self.assertFalse(seen["userns"])
         self.assertEqual(seen["inputs"], ["11111111-1111-4111-8111-111111111111.db"])
         self.assertLessEqual(set(seen["env"]), {"PATH", "PWD", "LC_CTYPE"})  # why: bwrap sets PWD, Python LC_CTYPE
         self.assertEqual(seen["limits"], [engines.AGY_CHECK_LIMITS[n] for n in ("RLIMIT_AS", "RLIMIT_CPU", "RLIMIT_NOFILE")])
@@ -1377,9 +1399,26 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(_tree(state), before)
         # /proc unreadable: nothing can prove the db is closed, so it is kept.
         idle.kill()
-        with mock.patch.object(engines, "_agy_openers", return_value=None):
+        real_listdir = os.listdir
+
+        def no_proc(path, *args):
+            if path == "/proc":
+                raise PermissionError(errno.EACCES, "denied")
+            return real_listdir(path, *args)
+
+        with mock.patch.object(engines.os, "listdir", side_effect=no_proc):
             self.assertIn("/proc is not readable", engines.agy_copy_back(box).kept[0])
         self.assertEqual(_tree(state), before)
+        # In a nested PID namespace host processes are not listed: nothing proves the db closed.
+        real_open = open
+        status = "Name:\tpython3\nNSpid:\t4242\t7\n"
+        with mock.patch.object(engines, "open", create=True, side_effect=lambda p, *a, **k: io.StringIO(status) if p == "/proc/self/status" else real_open(p, *a, **k)):
+            self.assertIn("nested PID namespace", engines.agy_copy_back(box).kept[0])
+        self.assertEqual(_tree(state), before)
+        # A host db this user cannot open read-write is kept and named as such, not as open elsewhere.
+        os.chmod(db, 0o444)
+        self.assertEqual(engines.agy_copy_back(box).kept, [f"conversations/{conv}.db ({conv}.db on the host: Permission denied)"])
+        os.chmod(db, 0o644)
         # A new conversation id a host session creates during the copy-back is never replaced.
         home, state = self._agy_home("appearhome")
         box = self._box(home)
@@ -1398,6 +1437,85 @@ class EnginesAdapterTest(unittest.TestCase):
         self.assertEqual(result.kept, [f"conversations/{conv}.db (appeared on the host during the copy-back)"])
         self.assertEqual(_read_conversation(state / f"conversations/{conv}.db"), ["host"])
         self.assertEqual([n for n in os.listdir(state / "conversations") if "delegate" in n], [])
+
+    def test_agy_rollback_that_cannot_restore_the_db_keeps_every_backup_and_fails(self) -> None:
+        conv = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        home, state = self._agy_home("eiohome")
+        db = state / f"conversations/{conv}.db"
+        _write_with_wal(db, ["first"], ["in wal"])
+        self.assertGreater(Path(f"{db}-wal").stat().st_size, 0)
+        box = self._box(home, session=conv)
+        _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
+        scans: list[int] = []
+        real_openers, real_rename = engines._agy_openers, os.rename
+
+        def openers(fds, name):
+            scans.append(1)
+            return ([424242], "") if len(scans) > 1 else real_openers(fds, name)  # a host open raced the rename
+
+        def rename(src, dst, *args, **kwargs):
+            if isinstance(src, str) and src.startswith(f".{conv}.db.delegate-old-"):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(engines, "_agy_openers", side_effect=openers), mock.patch.object(engines.os, "rename", side_effect=rename):
+            result = engines.agy_copy_back(box)
+        self.assertEqual((result.refused, result.kept), ([], []))
+        self.assertIn("restoring the host copy failed, so the run's db is in place", result.failed[0])
+        self.assertNotIn("host copy was restored", " ".join(result.failed))
+        self.assertEqual(result.copied, [f"conversations/{conv}.db"])  # so the run names it as replaced
+        backups = sorted(n for n in os.listdir(state / "conversations") if "delegate-old" in n)
+        self.assertEqual(sorted(n.split(".delegate-old-")[0] for n in backups), [f".{conv}.db", f".{conv}.db-wal"])
+        self.assertEqual(len(result.failed), 3, result.failed)
+        for name in backups:
+            self.assertTrue(any(f"conversations/{name} (the host {conv}" in f for f in result.failed), (name, result.failed))
+        self.assertIn("Input/output error", result.failed[1])
+        # The old WAL is never put back beside a different db.
+        self.assertFalse(Path(f"{db}-wal").exists())
+        self.assertEqual(_read_conversation(db), ["first", "in wal", "sandbox"])  # the run's resumed copy
+        # The backups together still hold the host copy, its WAL-only commit included.
+        rescue = self.tmp / "rescue.db"
+        for name in backups:
+            shutil.copyfile(state / "conversations" / name, f"{rescue}{'-wal' if '.db-wal.' in name else ''}")
+        self.assertEqual(_read_conversation(rescue), ["first", "in wal"])
+
+    def test_agy_copy_back_settles_what_a_killed_copy_back_left(self) -> None:
+        conv = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        # Killed after the old -wal was removed and before the rename: the backup -wal is the only copy of the
+        # host's last commit, so it goes back, and the host copy (now changed) is kept.
+        home, state = self._agy_home("killedhome")
+        conversations = state / "conversations"
+        db = conversations / f"{conv}.db"
+        _write_with_wal(db, ["first"], ["in wal"])
+        box = self._box(home, session=conv)
+        _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
+        stamp = f"delegate-old-{dead.pid}-1"
+        os.link(db, conversations / f".{conv}.db.{stamp}")
+        os.link(f"{db}-wal", conversations / f".{conv}.db-wal.{stamp}")
+        os.unlink(f"{db}-wal")
+        (conversations / f".{conv}.db.delegate-{dead.pid}-2").write_bytes(b"a temp db the killed run was writing")
+        result = engines.agy_copy_back(box)
+        self.assertEqual(result.kept, [f"conversations/{conv}.db (changed on the host during the run)"])
+        self.assertEqual(sorted(os.listdir(conversations)), [f"{conv}.db", f"{conv}.db-wal"])
+        self.assertEqual(_read_conversation(db), ["first", "in wal"])
+        # Killed after the rename: the old set is superseded and goes; the copy-back goes on.
+        home, state = self._agy_home("supersededhome")
+        conversations = state / "conversations"
+        db = conversations / f"{conv}.db"
+        _write_conversation(db, ["installed"])
+        (conversations / f".{conv}.db.delegate-old-{dead.pid}-3").write_bytes(b"old db")
+        (conversations / f".{conv}.db-wal.delegate-old-{dead.pid}-3").write_bytes(b"old wal")
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (live.kill(), live.wait()))
+        (conversations / f".{conv}.db.delegate-old-{live.pid}-4").write_bytes(b"a live run's backup")
+        box = self._box(home, session=conv)
+        _write_conversation(Path(box.path) / f"conversations/{conv}.db", ["sandbox"])
+        result = engines.agy_copy_back(box)
+        self.assertEqual((result.kept, result.failed), ([], []))
+        self.assertEqual(sorted(os.listdir(conversations)), [f".{conv}.db.delegate-old-{live.pid}-4", f"{conv}.db"])
+        self.assertEqual(_read_conversation(db), ["installed", "sandbox"])
 
     def test_agy_copy_back_never_writes_through_a_host_symlink(self) -> None:
         home, state = self._agy_home("hostlinkhome")
@@ -3853,6 +3971,9 @@ class DelegateFlowTest(unittest.TestCase):
         self.assertEqual(os.listdir(state / "conversations"), [])
 
     def test_agy_no_sandbox_env_uses_keyring_and_sets_git_env(self) -> None:
+        # why: users export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 for host agy; the test must not inherit it
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
         home = self.tmp / "nosbhome"
         (home / ".gemini/antigravity-cli").mkdir(parents=True)
         prompt = self.tmp / "agy-nosb.md"
