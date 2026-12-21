@@ -929,6 +929,7 @@ def acp_launch(engine: str, argv, spec: dict, message: str, session, cwd: str, p
         prompt=message + acp.rules(check, write),
         model=model,
         effort=effort,
+        mode=acp.SESSION_MODES.get(engine),
         session=session,
         write=write,
         check=check,

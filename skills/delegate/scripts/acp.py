@@ -38,6 +38,7 @@ CLIENT_INFO = {"name": "delegate", "title": "delegate", "version": "1"}
 CLIENT_CAPABILITIES = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
 PATH_KINDS = {"edit", "delete"}
 COMMAND_KINDS = {"execute"}
+CWD_KEYS = ("cwd", "workdir", "Cwd", "workingDirectory", "working_directory", "directory")
 PATH_KEYS = ("path", "filePath", "filepath", "file_path", "file", "absolutePath", "absolute_path", "target", "TargetFile")
 COMMAND_KEYS = ("command", "cmd", "CommandLine", "commandLine")
 # why: OpenCode auto-approves every tool by default; "ask" routes edits and shell commands to
@@ -53,7 +54,23 @@ OPENCODE_PERMISSIONS = {
     "skill": "deny",
     "doom_loop": "deny",
 }
-OPENCODE_CONFIG = json.dumps({"mcp": {}, "permission": OPENCODE_PERMISSIONS}, separators=(",", ":"))
+# why: OpenCode 2.5.1 appends agent-level rules after the top-level ones and the last match wins, so a host
+# agent.build.permission (or a host default_agent) could turn "ask" back into "allow"; the inline config names the
+# agent and repeats the rules there, where they land after the host's agent rules
+OPENCODE_AGENT = "build"
+OPENCODE_CONFIG = json.dumps(
+    {
+        "mcp": {},
+        "permission": OPENCODE_PERMISSIONS,
+        "default_agent": OPENCODE_AGENT,
+        "agent": {OPENCODE_AGENT: {"permission": OPENCODE_PERMISSIONS}},
+    },
+    separators=(",", ":"),
+)
+# The session mode each engine's server must run in: on agy, "default" sends every file edit to
+# session/request_permission ("accept-edits" and "auto" approve edits on their own); on OpenCode, the agent above.
+SESSION_MODES = {"opencode": OPENCODE_AGENT, "agy": "default"}
+WRITE_TIMEOUT = 120  # seconds for one write to the server when the round has no timeout of its own
 
 
 class ProtocolError(RuntimeError):
@@ -72,6 +89,7 @@ class Launch:
     prompt: str
     model: str
     effort: str | None = None
+    mode: str | None = None
     session: str | None = None
     write: bool = True
     check: str | None = None
@@ -115,10 +133,20 @@ def _inside(path: str, roots) -> bool:
     return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
 
 
-def _real(cwd: str, raw) -> str | None:
+def _real(cwd: str, raw) -> list | None:
+    """The entry itself (its parent resolved, the last part not) and what it resolves to, or None when malformed.
+
+    why: a delete or a replacing edit acts on a symlink itself, so a link outside the scope that points into it is
+    outside; an edit through it acts on the target, so both must be in scope."""
     if not isinstance(raw, str) or not raw or "\0" in raw:
         return None
-    return os.path.realpath(os.path.join(cwd, raw))
+    try:
+        path = os.path.join(cwd, raw)
+        parent, base = os.path.split(os.path.normpath(path))
+        entry = os.path.normpath(os.path.join(os.path.realpath(parent), base))
+        return [entry, os.path.realpath(path)]
+    except (OSError, ValueError):
+        return None
 
 
 def _tool_paths(tool: dict) -> list | None:
@@ -179,11 +207,11 @@ def decide(launch: Launch, cwd: str, params) -> dict:
             out["reason"] = "names no path"
             return out
         for raw in paths:
-            real = _real(cwd, raw)
-            if real is None:
+            reals = _real(cwd, raw)
+            if reals is None:
                 out["reason"] = f"bad path {raw!r}"
                 return out
-            if _inside(real, launch.deny_roots) or not _inside(real, launch.write_roots):
+            if any(_inside(r, launch.deny_roots) or not _inside(r, launch.write_roots) for r in reals):
                 out["reason"] = f"outside the write scope: {raw}"
                 return out
         out["allow"] = True
@@ -191,10 +219,15 @@ def decide(launch: Launch, cwd: str, params) -> dict:
     if kind in COMMAND_KINDS:
         command = _tool_command(tool)
         out["command"] = command[:500] if command else None
+        raw = tool.get("rawInput") if isinstance(tool.get("rawInput"), dict) else {}
+        where = [raw[k] for k in CWD_KEYS if k in raw]
         if command is None:
             out["reason"] = "unparseable command"
         elif not launch.check or command.strip() != launch.check.strip():
             out["reason"] = "not the unit's check"
+        elif any(_real(cwd, w) is None or os.path.realpath(os.path.join(cwd, w)) != os.path.realpath(cwd) for w in where):
+            # why: the check is only the check when it runs at the unit root, as delegate runs it
+            out["reason"] = "the check must run in the unit root"
         else:
             out["allow"] = True
         return out
@@ -234,13 +267,29 @@ class Channel:
         self.transcript.append(json.dumps({kind: value}, separators=(",", ":"), sort_keys=True) + "\n")
 
     def write(self, msg: dict) -> None:
+        """Send one message; a write the server does not take before the deadline ends the round as timed out.
+
+        why: a review prompt carries the whole diff, and a server that stops reading would block a plain write
+        past any timeout; the write runs in a thread, and the caller kills the process group on timeout."""
         self.record("send", msg)
         data = (json.dumps(msg, separators=(",", ":")) + "\n").encode()
-        try:
-            self.proc.stdin.write(data)
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError, ValueError) as error:
-            raise ProtocolError(f"the ACP server closed its input: {error}") from None
+        failure: list = []
+
+        def send() -> None:
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except (OSError, ValueError) as error:
+                failure.append(error)
+
+        writer = threading.Thread(target=send, daemon=True)
+        writer.start()
+        limit = WRITE_TIMEOUT if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+        writer.join(limit)
+        if writer.is_alive():
+            raise TimeoutError("write to the ACP server")
+        if failure:
+            raise ProtocolError(f"the ACP server closed its input: {failure[0]}")
 
     def request(self, method: str, params: dict) -> int:
         self.next_id += 1
@@ -258,6 +307,13 @@ class Channel:
 
     def receive(self, until: float | None) -> dict | None:
         """The next message, or None when until passes; raises ProtocolError on EOF or a malformed message."""
+        while True:
+            msg = self._next_line(until)
+            if msg is not False:
+                return msg
+
+    def _next_line(self, until: float | None):
+        """One parsed message, None on timeout, or False for a blank line."""
         fd = self.proc.stdout.fileno()
         while b"\n" not in self.buffer:
             if len(self.buffer) > MAX_MESSAGE_BYTES:
@@ -280,16 +336,21 @@ class Channel:
         if len(line) > MAX_MESSAGE_BYTES:
             raise ProtocolError(f"an ACP message is over {MAX_MESSAGE_BYTES} bytes")
         if not line.strip():
-            return self.receive(until)
+            return False
         try:
             msg = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             self.record("malformed", line[:500].decode("utf-8", "replace"))
             raise ProtocolError("the ACP server wrote a line that is not JSON") from None
         self.record("recv", msg)
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             raise ProtocolError("the ACP server wrote a message that is not JSON-RPC 2.0")
         has_method, has_id = isinstance(msg.get("method"), str), "id" in msg
+        if "method" in msg and not has_method:
+            raise ProtocolError("the ACP server sent a method that is not a string")
+        if has_id and not _valid_id(msg["id"]):
+            # why: JSON-RPC ids are strings, integers or null; a list or object is unhashable, and true == 1
+            raise ProtocolError("the ACP server sent an id that is not a string, an integer or null")
         if not has_method:
             if not has_id or ("result" in msg) == ("error" in msg):
                 raise ProtocolError("the ACP server wrote a malformed JSON-RPC message")
@@ -342,8 +403,8 @@ class Round:
     def setup(self, until) -> None:
         def step(method, params):
             result, error = self.call(method, params, min(until, time.monotonic() + HANDSHAKE_TIMEOUT) if until else time.monotonic() + HANDSHAKE_TIMEOUT)
-            if error:
-                if error.get("timeout"):
+            if error is not None:
+                if isinstance(error, dict) and error.get("timeout") is True and set(error) == {"timeout"}:
                     raise TimeoutError(method)
                 raise ProtocolError(f"{method} failed: {_error_text(error)}", _retry_after(error))
             if not isinstance(result, dict):
@@ -380,11 +441,27 @@ class Round:
         else:
             options = self.select(step, options, "model", self.launch.model)
         if self.launch.effort:
-            self.select(step, options, "thought_level", self.launch.effort)
+            options = self.select(step, options, "thought_level", self.launch.effort)
+        if self.launch.mode:
+            modes = opened.get("modes")
+            if not _option(options, "mode") and isinstance(modes, dict):
+                self.select_mode(step, modes, self.launch.mode)
+            else:
+                self.select(step, options, "mode", self.launch.mode)
+
+    def select_mode(self, step, modes: dict, value: str) -> None:
+        """The session/set_mode path, for a server that lists modes instead of a mode config option."""
+        listed = modes.get("availableModes")
+        offered = [m.get("id") for m in listed if isinstance(m, dict)] if isinstance(listed, list) else []
+        if value not in offered:
+            raise ProtocolError(f"the ACP server does not offer mode {value!r}; it offers: {', '.join(map(str, offered)) or 'none'}")
+        if modes.get("currentModeId") != value:
+            step("session/set_mode", {"sessionId": self.session, "modeId": value})
 
     def select_model(self, step, models: dict, value: str) -> None:
         """The older session/set_model path, for a server that lists models instead of a model config option."""
-        offered = [m.get("modelId") for m in models.get("availableModels") or [] if isinstance(m, dict)]
+        listed = models.get("availableModels")
+        offered = [m.get("modelId") for m in listed if isinstance(m, dict)] if isinstance(listed, list) else []
         if value not in offered:
             raise ProtocolError(f"the ACP server does not offer model {value!r}; it offers: {', '.join(map(str, offered)) or 'none'}")
         if models.get("currentModelId") != value:
@@ -396,7 +473,8 @@ class Round:
         option = _option(options, category)
         if option is None:
             raise ProtocolError(f"the ACP server offers no {category} option, so {value!r} cannot be chosen")
-        values = [v.get("value") for v in option.get("options") or [] if isinstance(v, dict)]
+        listed = option.get("options")
+        values = [v.get("value") for v in listed if isinstance(v, dict)] if isinstance(listed, list) else []
         if value not in values:
             raise ProtocolError(
                 f"the ACP server does not offer {category} {value!r}; it offers: {', '.join(map(str, values)) or 'none'}"
@@ -422,8 +500,9 @@ class Round:
             self.handle(msg)
         self.ch.record("timeout", True)
         self.cancelled = True
-        self.ch.notify("session/cancel", {"sessionId": self.session})
         grace = time.monotonic() + CANCEL_GRACE
+        self.ch.deadline = grace
+        self.ch.notify("session/cancel", {"sessionId": self.session})
         while True:
             msg = self.ch.receive(grace)
             if msg is None:
@@ -431,6 +510,10 @@ class Round:
             if msg.get("id") == rid and "method" not in msg:
                 return None
             self.handle(msg)
+
+
+def _valid_id(value) -> bool:
+    return value is None or isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
 
 
 def _option(options, category: str) -> dict | None:
@@ -488,9 +571,9 @@ def run(launch: Launch, cwd: str, timeout: int | None = None, env: dict | None =
 
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
-    channel = Channel(proc, None)
-    rnd = Round(launch, cwd, channel)
     until = time.monotonic() + timeout if timeout else None
+    channel = Channel(proc, until)
+    rnd = Round(launch, cwd, channel)
     code, timed_out = 0, False
     try:
         rnd.setup(until)
@@ -514,6 +597,9 @@ def run(launch: Launch, cwd: str, timeout: int | None = None, env: dict | None =
         channel.record("error", str(error))
         if error.retry_after:
             channel.record("retry_after", error.retry_after)
+        code = 1
+    except Exception as error:  # noqa: BLE001 - why: no server input may crash delegate past the round's report
+        channel.record("error", f"the ACP round failed on unexpected server input: {type(error).__name__}: {error}"[:500])
         code = 1
     finally:
         _kill(proc)
