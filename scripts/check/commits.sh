@@ -1,6 +1,7 @@
 #!/bin/sh
 # Fails when a non-merge commit in the range has a bad header, no issue reference (#n)
 # or an invalid/missing Co-Authored-By trailer when required.
+# Commits by Dependabot need only the header: it cannot name an issue or add the trailer.
 # Usage: sh scripts/check/commits.sh [base..head]   (default: origin/dev..HEAD)
 set -eu
 cd "$(git rev-parse --show-toplevel)"
@@ -14,6 +15,7 @@ for sha in $(git rev-list --no-merges "$range"); do
         bad=1
         continue
     fi
+    case $(git log -1 --format=%ae "$sha") in *'+dependabot[bot]@users.noreply.github.com') continue ;; esac
     body=$(git log -1 --format=%B "$sha")
     if printf '%s\n' "$body" | grep -Eiq '^Co-Authored-By:' || [ "$require_attr" = true ]; then
         if ! printf '%s\n' "$body" | grep -Eiq '^Co-Authored-By: [^<>]+ <[^ <>@]+@[^ <>@]+\.[^ <>@]+>$'; then

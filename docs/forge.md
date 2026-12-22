@@ -44,17 +44,24 @@ It compares repository settings, labels and the `repo-standard` / `repo-standard
 
 ## Private GitHub Free repositories
 
-Private repositories on GitHub Free do not support repository rulesets: the rulesets API returns HTTP 403. Set these optional keys in `.standard.toml` to use the standard without rulesets or auto-merge:
+Private repositories on GitHub Free do not support repository rulesets: the rulesets API returns HTTP 403. Set these optional keys in `.standard.toml` to use the standard without rulesets, auto-merge or automatic branch deletion:
 
 ```toml
 rulesets = false
 auto_merge = false
+delete_head_branch = false
 ```
 
 `rulesets = false` makes `github.sh setup` and `github.sh audit` skip all `/rulesets` API calls. Repository settings, the default branch and labels are still applied and audited. Without the key, `rulesets` defaults to `true`.
+
+Without rulesets nothing protects `integration_branch` from deletion, and it is the head branch of every release pull request. Set `delete_head_branch = false` too, or the merge of a release deletes it. Merged branches then stay on GitHub until someone deletes them.
 
 `auto_merge = false` makes `finish.sh` wait for the required checks and merge the pull request directly instead of queuing a GitHub auto-merge. Without `--wait`, it exits with an error if checks are still pending. Without the key, `auto_merge` defaults to `true`.
 
 ## What GitHub cannot enforce alone
 
-Rulesets cannot check branch names or PR body text. The required `check` job runs `scripts/check/pr_policy.py` for the branch pattern, base branch, `Closes #n` and optional tool attribution. Commit headers and `Refs #n` are checked by `scripts/check/commits.sh`. The `review` status is published by `.github/workflows/review.yml` from the base commit's copy of the tier logic.
+Rulesets cannot check branch names or PR body text. The required `check` job runs `scripts/check/pr_policy.py` for the branch pattern, base branch, `Closes #n` and optional tool attribution. Commit headers and `Refs #n` are checked by `scripts/check/commits.sh`.
+
+Dependabot cannot follow those rules. `pr_policy.py` accepts a `dependabot/...` branch into `integration_branch` when GitHub names Dependabot as the author of the pull request, and `commits.sh` asks only for a valid header in its commits, so set `commit-message.prefix` in `dependabot.yml`. The review gate applies as usual. Dependabot opens security updates against the default branch, and those fail: apply them to `integration_branch`. An update of an action in a managed workflow fails as drift: make it in the standard.
+
+ The `review` status is published by `.github/workflows/review.yml` from the base commit's copy of the tier logic.

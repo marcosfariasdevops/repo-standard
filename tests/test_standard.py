@@ -832,6 +832,18 @@ class NewRepoTest(unittest.TestCase):
         old_release = dict(env, PR_HEAD_REF="dev", PR_BASE_REF="main")
         self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=old_release).returncode, 0)
 
+        # Dependabot branches pass only when GitHub names Dependabot as the author.
+        bot = dict(env, PR_HEAD_REF="dependabot/npm_and_yarn/dev/astro-1", PR_BODY="Bumps astro.")
+        self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=bot).returncode, 0)
+        someone = dict(bot, PR_AUTHOR="someone")
+        self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=someone).returncode, 0)
+        dependabot = dict(bot, PR_AUTHOR="dependabot[bot]")
+        self.assertEqual(run([sys.executable, str(script)], cwd=self.repo, env=dependabot).returncode, 0)
+        security = dict(dependabot, PR_BASE_REF="master")
+        self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=security).returncode, 0)
+        other_branch = dict(dependabot, PR_HEAD_REF="feature/thing")
+        self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=other_branch).returncode, 0)
+
         # require_attribution = true enforces trailing tool line.
         cfg = self.repo / ".standard.toml"
         cfg.write_text(cfg.read_text().replace("require_attribution = false", "require_attribution = true"))
@@ -1025,6 +1037,25 @@ class HookTest(unittest.TestCase):
             check_bad = run(["sh", "scripts/check/commits.sh", "HEAD~1..HEAD"], cwd=repo)
             self.assertNotEqual(check_bad.returncode, 0)
             self.assertIn("Co-Authored-By", check_bad.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_commits_by_dependabot_need_only_the_header(self) -> None:
+        tmp, repo = self.make_repo()
+        try:
+            bot = "dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
+            cases = [
+                (bot, "chore(deps): bump astro", True),
+                (bot, "Bump astro", False),
+                ("Someone <someone@example.com>", "chore(deps): bump astro", False),
+            ]
+            for author, header, ok in cases:
+                run(
+                    ["git", "commit", "-q", "--no-verify", "--allow-empty", "--author", author, "-m", header],
+                    cwd=repo,
+                )
+                check = run(["sh", "scripts/check/commits.sh", "HEAD~1..HEAD"], cwd=repo)
+                self.assertEqual(check.returncode == 0, ok, f"{author} {header}: {check.stdout}{check.stderr}")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
