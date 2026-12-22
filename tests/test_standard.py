@@ -850,6 +850,7 @@ class NewRepoTest(unittest.TestCase):
         cfg = self.repo / ".standard.toml"
         cfg.write_text(cfg.read_text().replace("require_attribution = false", "require_attribution = true"))
         self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=env).returncode, 0)
+        self.assertEqual(run([sys.executable, str(script)], cwd=self.repo, env=dependabot).returncode, 0)
         with_tool = dict(env, PR_BODY="Closes #12\n\nGenerated with Test")
         self.assertEqual(run([sys.executable, str(script)], cwd=self.repo, env=with_tool).returncode, 0)
 
@@ -1051,7 +1052,8 @@ class HookTest(unittest.TestCase):
                 (bot, "Bump astro", False),
                 ("Someone <someone@example.com>", "chore(deps): bump astro", False),
             ]
-            run(["git", "commit", "-q", "--allow-empty", "-m", "chore: base"], cwd=repo)
+            base = run(["git", "commit", "-q", "--no-verify", "--allow-empty", "-m", "chore: base"], cwd=repo)
+            self.assertEqual(base.returncode, 0, base.stderr)
             # The exemption also holds when every other commit needs the trailer.
             cfg = repo / ".standard.toml"
             cfg.write_text(cfg.read_text().replace("require_attribution = false", "require_attribution = true"))
