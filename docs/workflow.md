@@ -54,7 +54,7 @@ flowchart TD
     I -->|sweep| K["Done without issue close"]
 ```
 
-Remote branch deletion comes from GitHub's `delete_branch_on_merge` setting. `finish.sh` never runs `git push --delete`; `git fetch --prune` removes the stale remote-tracking reference. Local cleanup skips `dev`, `master` and `milestone/*` branches.
+Remote branch deletion comes from GitHub's `delete_branch_on_merge` setting. `finish.sh` never runs `git push --delete`; `git fetch --prune` removes the stale remote-tracking reference. With `delete_head_branch = false` (see [forge.md](forge.md)) the remote branches stay, so `finish.sh --sweep` finds nothing until someone deletes them. Local cleanup skips `dev`, `master` and `milestone/*` branches.
 
 ## Milestones
 

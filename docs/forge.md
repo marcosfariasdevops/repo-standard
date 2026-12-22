@@ -60,8 +60,6 @@ Without rulesets nothing protects `integration_branch` from deletion, and it is 
 
 ## What GitHub cannot enforce alone
 
-Rulesets cannot check branch names or PR body text. The required `check` job runs `scripts/check/pr_policy.py` for the branch pattern, base branch, `Closes #n` and optional tool attribution. Commit headers and `Refs #n` are checked by `scripts/check/commits.sh`.
+Rulesets cannot check branch names or PR body text. The required `check` job runs `scripts/check/pr_policy.py` for the branch pattern, base branch, `Closes #n` and optional tool attribution. Commit headers and `Refs #n` are checked by `scripts/check/commits.sh`. The `review` status is published by `.github/workflows/review.yml` from the base commit's copy of the tier logic.
 
 Dependabot cannot follow those rules. `pr_policy.py` accepts a `dependabot/...` branch into `integration_branch` when GitHub names Dependabot as the author of the pull request, and `commits.sh` asks only for a valid header in its commits, so set `commit-message.prefix` in `dependabot.yml`. The review gate applies as usual. Dependabot opens security updates against the default branch, and those fail: apply them to `integration_branch`. An update of an action in a managed workflow fails as drift: make it in the standard.
-
- The `review` status is published by `.github/workflows/review.yml` from the base commit's copy of the tier logic.

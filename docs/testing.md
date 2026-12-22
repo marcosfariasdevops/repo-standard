@@ -1,6 +1,6 @@
 # Testing and checks
 
-CI is the gate. The workflow is `.github/workflows/ci.yml`; a pull request merges only when every check in `required_checks` of `.standard.toml` passes, at least these two:
+CI is the gate. The workflow is `.github/workflows/ci.yml`; merge a pull request only when every check in `required_checks` of `.standard.toml` passes, at least these two:
 
 - `check`: commit policy, PR policy, secret scan, docs links, lint, standard drift and the stack gate.
 - `review`: the review gate in `.github/workflows/review.yml`, which reads `review_tier.py` and verifies a verdict on the current head.

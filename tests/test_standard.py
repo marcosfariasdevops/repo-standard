@@ -839,6 +839,8 @@ class NewRepoTest(unittest.TestCase):
         self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=someone).returncode, 0)
         dependabot = dict(bot, PR_AUTHOR="dependabot[bot]")
         self.assertEqual(run([sys.executable, str(script)], cwd=self.repo, env=dependabot).returncode, 0)
+        workflow = (self.repo / ".github/workflows/ci.yml").read_text()
+        self.assertIn("PR_AUTHOR: ${{ github.event.pull_request.user.login }}", workflow)
         security = dict(dependabot, PR_BASE_REF="master")
         self.assertNotEqual(run([sys.executable, str(script)], cwd=self.repo, env=security).returncode, 0)
         other_branch = dict(dependabot, PR_HEAD_REF="feature/thing")
@@ -1049,6 +1051,10 @@ class HookTest(unittest.TestCase):
                 (bot, "Bump astro", False),
                 ("Someone <someone@example.com>", "chore(deps): bump astro", False),
             ]
+            run(["git", "commit", "-q", "--allow-empty", "-m", "chore: base"], cwd=repo)
+            # The exemption also holds when every other commit needs the trailer.
+            cfg = repo / ".standard.toml"
+            cfg.write_text(cfg.read_text().replace("require_attribution = false", "require_attribution = true"))
             for author, header, ok in cases:
                 run(
                     ["git", "commit", "-q", "--no-verify", "--allow-empty", "--author", author, "-m", header],

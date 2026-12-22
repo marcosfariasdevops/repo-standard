@@ -2,6 +2,7 @@
 # Fails when a non-merge commit in the range has a bad header, no issue reference (#n)
 # or an invalid/missing Co-Authored-By trailer when required.
 # Commits by Dependabot need only the header: it cannot name an issue or add the trailer.
+# A commit author can be forged, so this skips only those two rules, never the header or the review.
 # Usage: sh scripts/check/commits.sh [base..head]   (default: origin/dev..HEAD)
 set -eu
 cd "$(git rev-parse --show-toplevel)"
