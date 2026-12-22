@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Checks a pull request's branch, base and body against the standard.
 
-Reads PR_HEAD_REF, PR_BASE_REF and PR_BODY from the environment, or --head/--base/--body-file.
+Reads PR_HEAD_REF, PR_BASE_REF, PR_AUTHOR and PR_BODY from the environment, or
+--head/--base/--author/--body-file.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ TYPES = "feat|fix|docs|chore|refactor|test|perf|build|ci|style|revert"
 BRANCH = re.compile(rf"^({TYPES})/([0-9]+)-[a-z0-9][a-z0-9-]*$")
 MILESTONE = re.compile(r"^milestone/([0-9]+)-[a-z0-9][a-z0-9-]*$")
 CLOSE = re.compile(r"(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\s+#([0-9]+)\b")
+DEPENDABOT = "dependabot[bot]"
 TOOL = re.compile(r"(?i)(generated (with|by)|tool:|authored (with|by)|🤖 generated with)")
 
 
@@ -31,6 +33,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--head", default=os.environ.get("PR_HEAD_REF", ""))
     parser.add_argument("--base", default=os.environ.get("PR_BASE_REF", ""))
+    parser.add_argument("--author", default=os.environ.get("PR_AUTHOR", ""))
     parser.add_argument("--body-file")
     args = parser.parse_args()
     body = Path(args.body_file).read_text() if args.body_file else os.environ.get("PR_BODY", "")
@@ -42,6 +45,13 @@ def main() -> int:
     head, base = args.head, args.base
     if not head or not base:
         return fail("head/base ref is empty")
+    # Dependabot cannot follow the branch and body rules. The author comes from GitHub, so a
+    # person cannot use the branch name to skip them.
+    if args.author == DEPENDABOT and head.startswith("dependabot/"):
+        if base != integration:
+            return fail(f"{head} must target {integration}, not {base}; apply the update there")
+        print(f"pr-policy: ok ({head} -> {base}, Dependabot)")
+        return 0
     if head in (integration, release) or head.startswith("milestone/"):
         if not base:
             return fail("missing base")

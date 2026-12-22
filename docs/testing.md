@@ -1,6 +1,6 @@
 # Testing and checks
 
-CI is the gate. The workflow is `.github/workflows/ci.yml`; branch protection requires two checks on every protected branch:
+CI is the gate. The workflow is `.github/workflows/ci.yml`; merge a pull request only when every check in `required_checks` of `.standard.toml` passes, at least these two:
 
 - `check`: commit policy, PR policy, secret scan, docs links, lint, standard drift and the stack gate.
 - `review`: the review gate in `.github/workflows/review.yml`, which reads `review_tier.py` and verifies a verdict on the current head.
@@ -31,4 +31,4 @@ Hooks in `scripts/hooks/` run the equivalent fast checks on commit and push. `gi
 
 Paths match `.standard.toml` `[review]` arrays first; a path above the request's tier wins. Unknown paths count as standard. After an approving verdict names a commit, the next round reviews only the diff since that commit at the tier of what changed, at least light. `skip` is available only when a repo configures `[review] skip`; it is off by default.
 
-The gate posts a commit status `review` for the current head. A new push needs a new verdict. `scripts/dev/finish.sh` checks the same state before queuing auto-merge; branch protection enforces `check` and `review` on GitHub.
+The gate posts a commit status `review` for the current head. A new push needs a new verdict. `scripts/dev/finish.sh` checks the same state before merging. With rulesets, GitHub refuses a merge without the required checks. With `rulesets = false` GitHub enforces nothing, so do not merge by hand before they pass.
